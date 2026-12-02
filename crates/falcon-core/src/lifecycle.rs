@@ -1,9 +1,5 @@
-//! Application lifecycle management.
-//!
-//! The runtime moves through explicit states; illegal transitions are
-//! errors, never silent no-ops. Later phases attach components to
-//! these transitions (hardware detection on initialise, backend
-//! shutdown on shutdown); Phase 1 only tracks the state itself.
+//! Runtime lifecycle: explicit states, illegal transitions are
+//! errors. Components hook into these transitions in later phases.
 
 use std::time::Instant;
 
@@ -25,10 +21,8 @@ pub enum RuntimeState {
     Stopped,
 }
 
-/// The FALCON runtime: owns the config and the lifecycle state.
-/// Components are added in later phases; this struct is the place
-/// they will be assembled, so that no component initialises an
-/// unrelated subsystem on its own.
+/// The FALCON runtime: config plus lifecycle state. Components
+/// get assembled here in later phases.
 #[derive(Debug)]
 pub struct Runtime {
     config: FalconConfig,
@@ -39,7 +33,7 @@ pub struct Runtime {
 
 impl Runtime {
     /// Create a runtime in the `Initializing` state. Does not
-    /// initialise anything yet — call [`Runtime::initialize`].
+    /// initialise anything yet - call [`Runtime::initialize`].
     pub fn new(config: FalconConfig) -> Self {
         Self {
             config,
@@ -59,8 +53,7 @@ impl Runtime {
         &self.config
     }
 
-    /// Events recorded since creation, in order. Kept small and
-    /// in-memory; persistence (if any) is a Phase 11 decision.
+    /// Events recorded since creation, in order.
     pub fn events(&self) -> &[FalconEvent] {
         &self.events
     }
@@ -87,10 +80,8 @@ impl Runtime {
         }
     }
 
-    /// Shut the runtime down gracefully: `Running` -> `ShuttingDown`
-    /// -> `Stopped`. Shutting down an already-stopped runtime is a
-    /// no-op success (idempotent, so cleanup code can call it freely).
-    /// Shutting down before initialising is an error.
+    /// Graceful shutdown: `Running` -> `ShuttingDown` -> `Stopped`.
+    /// Idempotent once stopped; an error before initialising.
     pub fn shutdown(&mut self) -> Result<()> {
         match self.state {
             RuntimeState::Running => {

@@ -1,12 +1,8 @@
-//! Runtime configuration.
+//! Runtime configuration (TOML).
 //!
-//! Format: TOML. Location: an explicit `--config` path, otherwise
-//! `~/.config/falcon/config.toml` when it exists, otherwise built-in
-//! defaults — a config file is never required.
-//!
-//! Invalid config is a startup error with file, key, and reason.
-//! FALCON never silently falls back to defaults when a config file
-//! exists but is wrong.
+//! Explicit `--config` path, else `~/.config/falcon/config.toml`
+//! when it exists, else built-in defaults. A bad config file is a
+//! startup error, not a silent fallback to defaults.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,13 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FalconError, Result};
 
-/// Default API bind address: localhost only. External access requires
-/// an explicit config change (Phase 9).
+/// Default API bind address: localhost only.
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
 /// Default API port.
 pub const DEFAULT_API_PORT: u16 = 8080;
-/// Default OS memory headroom: 1 GiB. FALCON never assumes it may use
-/// all available RAM (see `ARCHITECTURE.md` §8).
+/// Default OS memory headroom: 1 GiB.
 pub const DEFAULT_OS_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default log level.
 pub const DEFAULT_LOG_LEVEL: &str = "info";
@@ -41,11 +35,10 @@ fn default_data_dir() -> PathBuf {
     }
 }
 
-/// API (Phase 9) configuration. Present from Phase 1 so the shape is
-/// stable; the server itself does not exist yet.
+/// API configuration (the server itself lands in Phase 9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiConfig {
-    /// Bind address. Default `127.0.0.1` — never `0.0.0.0` by default.
+    /// Bind address. Default `127.0.0.1` - never `0.0.0.0` by default.
     #[serde(default = "default_api_host")]
     pub host: String,
     /// Bind port. Must be 1..=65535.
@@ -145,8 +138,8 @@ impl Default for FalconConfig {
 }
 
 impl FalconConfig {
-    /// Validate the config. Called after every load/parse, including
-    /// for the built-in defaults, so a bad default is caught in tests.
+    /// Validate the config. Runs after every load, including for
+    /// the built-in defaults.
     pub fn validate(&self, source: Option<&Path>) -> Result<()> {
         if self.model_dir.as_os_str().is_empty() {
             return Err(FalconError::invalid_config(

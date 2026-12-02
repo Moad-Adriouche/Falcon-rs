@@ -1,6 +1,6 @@
-# FALCON.rs — ARCHITECTURE
+# FALCON.rs - ARCHITECTURE
 
-**Status:** Phase 0 proposal — for architectural review. Not yet implemented.
+**Status:** Phase 0 proposal - for architectural review. Not yet implemented.
 **Date:** 2026-12-02
 
 ---
@@ -11,7 +11,7 @@ FALCON is a local AI inference **orchestrator** and runtime, not a new transform
 
 It owns: hardware discovery, backend selection, model lifecycle, inference orchestration, memory accounting, workload scheduling, API exposure, performance monitoring.
 
-It does **not** own: the mathematics of inference. That lives in the backend (first: llama.cpp via `llama-cpp-2`). FALCON must be able to swap or add a backend without a rewrite — that is the single most important architectural property, and every boundary below serves it.
+It does **not** own: the mathematics of inference. That lives in the backend (first: llama.cpp via `llama-cpp-2`). Swapping or adding a backend without a rewrite is the point of the boundaries below.
 
 Genesis is a separate project. FALCON must run without it. Future integration is through the local API or a stable internal interface, never a shared crate dependency in either direction.
 
@@ -27,12 +27,12 @@ Genesis is a separate project. FALCON must run without it. Future integration is
 
 Consequences:
 
-- All target-hardware acceptance criteria (Phases 2, 4, 10, 11) must be re-verified on the real ThinkPad or equivalent. This VM validates logic, CPU fallback, and API behaviour — not target performance.
+- All target-hardware acceptance criteria (Phases 2, 4, 10, 11) must be re-verified on the real ThinkPad or equivalent. This VM validates logic, CPU fallback, and API behaviour - not target performance.
 - Never hardcode CPU features, core counts, or memory sizes. Detect at runtime, every run.
 - For integrated GPUs, dedicated VRAM and shared system memory are different numbers. Report them separately; never report shared RAM as VRAM.
 - The CPU backend must always work standalone. GPU acceleration is optional at build time and at runtime.
 
-## 3. Workspace layout — proposed, phased
+## 3. Workspace layout - proposed, phased
 
 The plan's full diagram lists 10 crates plus a tokenizer crate. Creating all of them in Phase 1 would produce empty shells and violate the plan's own rule ("create crates only when they have real responsibilities").
 
@@ -65,11 +65,11 @@ falcon/
 | `falcon-api` | Phase 9 | axum server, routes, streaming, shutdown |
 | `falcon-telemetry` | Phase 11 | Metrics, benchmarks, diagnostics (lightweight counters from Phase 4 onward, formalised here) |
 
-**Deliberately deferred:**
+**Deferred for now:**
 
-- `falcon-tokenizer` — do not create. Tokenization is delegated to the backend (llama.cpp owns the model-specific tokenizer). Revisit only if a second backend needs a shared tokenizer abstraction.
-- Separate Borrow & Return crate — stays inside scheduler + memory until the code justifies a split.
-- `falcon-models` before Phase 5 — model loading in Phase 4 goes through the backend adapter directly; the registry/state machine is Phase 5 work, not Phase 4 work.
+- `falcon-tokenizer` - do not create. Tokenization is delegated to the backend (llama.cpp owns the model-specific tokenizer). Revisit only if a second backend needs a shared tokenizer abstraction.
+- Separate Borrow & Return crate - stays inside scheduler + memory until the code justifies a split.
+- `falcon-models` before Phase 5 - model loading in Phase 4 goes through the backend adapter directly; the registry/state machine is Phase 5 work, not Phase 4 work.
 
 ### Dependency direction (must stay acyclic)
 
@@ -137,7 +137,7 @@ Rules:
               MODEL OUTPUT
 ```
 
-(As in the plan. The diagram is a logical view; the crate view above is the physical view. The two must not be confused: e.g. "CPU backend" and "llama.cpp adapter" are the same adapter in Phase 4 — llama.cpp *is* the CPU execution path initially, with GPU offload as a build-time option inside that adapter.)
+(As in the plan. The diagram is a logical view; the crate view above is the physical view. The two must not be confused: e.g. "CPU backend" and "llama.cpp adapter" are the same adapter in Phase 4 - llama.cpp *is* the CPU execution path initially, with GPU offload as a build-time option inside that adapter.)
 
 ## 5. Key interfaces (design sketches, not code)
 
@@ -176,7 +176,7 @@ Detection must not initialise any inference backend. GPU enumeration failure is 
 Requirements: object-safe, `Send + Sync`, no backend-specific types in the signature, fallible operations returning `FalconError`, explicit lifecycle.
 
 ```rust
-// Illustrative — exact form decided in Phase 3 (see TECHNICAL_DECISIONS.md, D-02).
+// Illustrative - exact form decided in Phase 3 (see TECHNICAL_DECISIONS.md, D-02).
 pub trait InferenceBackend: Send + Sync {
     fn id(&self) -> BackendId;
     fn capabilities(&self) -> BackendCapabilities;
@@ -229,7 +229,7 @@ Rules: no unloading a Running model; no generation against a non-Loaded model; a
 ### 5.5 Memory reservations
 
 ```rust
-// Sketch — Phase 7.
+// Sketch - Phase 7.
 pub struct Reservation { pub id: ReservationId, pub bytes_ram: u64, pub bytes_vram: u64, /* owner, expiry */ }
 ```
 
@@ -240,7 +240,7 @@ Flow: snapshot → estimate (labelled as estimate) → check budget + OS headroo
 Decision D-01 (for review): **synchronous inference on dedicated worker threads; async only at the API boundary.**
 
 - llama.cpp generation is blocking. Wrapping it in `async` does not make it non-blocking; it only moves the block onto a Tokio worker and risks starving the HTTP server.
-- Therefore: the API (`axum`/`tokio`, Phase 9) receives requests, hands them to the scheduler, and the scheduler runs generation on a bounded blocking-thread pool (`tokio::task::spawn_blocking` or a plain thread pool — decided in Phase 8/9, not Phase 1).
+- Therefore: the API (`axum`/`tokio`, Phase 9) receives requests, hands them to the scheduler, and the scheduler runs generation on a bounded blocking-thread pool (`tokio::task::spawn_blocking` or a plain thread pool - decided in Phase 8/9, not Phase 1).
 - Cancellation is cooperative: a cancellation token is checked between tokens, never by killing a thread mid-kernel.
 - Initial scheduler policy is strictly sequential per loaded model (one generation at a time). Parallel inference is not a Phase 8 goal; the scheduler coordinates *queueing and resources*, and must respect each backend's actual concurrency guarantees.
 
@@ -257,7 +257,7 @@ Decision D-01 (for review): **synchronous inference on dedicated worker threads;
 3. Never report shared GPU memory as dedicated VRAM.
 4. No `panic!` as error handling in library code. Structured errors (`thiserror`) in libraries; contextual errors at the application boundary.
 5. No global mutable state. State lives in the runtime struct, passed explicitly.
-6. Native code can still crash the process (a segfault inside llama.cpp is not catchable in Rust). Mitigation is process-level: validate inputs before FFI, keep the FFI surface minimal, and (Phase 12) consider isolating the backend in a worker process — explicitly *not* a Phase 1–4 goal.
+6. Native code can still crash the process (a segfault inside llama.cpp is not catchable in Rust). Mitigation is process-level: validate inputs before FFI, keep the FFI surface minimal, and (Phase 12) consider isolating the backend in a worker process - explicitly *not* a Phase 1-4 goal.
 
 ## 9. API (Phase 9, sketched now so the engine shapes fit it)
 
@@ -279,6 +279,6 @@ GET  /metrics
 - Streaming via SSE; client disconnect cancels the generation (cooperatively).
 - Admin endpoints (`/models/load`, `/models/unload`) need an auth decision before Phase 9 (see D-06): localhost-only is a mitigation, not authentication.
 
-## 10. What is deliberately not in the architecture yet
+## 10. Not in the architecture yet
 
 Vision, audio, multimodal execution, continuous batching, prefix caching, speculative decoding, and agent integration (Part VI of the plan) are explicitly post-core. No crate, trait, or config key is created for them now. The backend trait and scheduler are the extension points they will use later; that is enough for now.

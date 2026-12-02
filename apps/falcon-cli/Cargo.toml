@@ -13,4 +13,6 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 falcon-core = { path = "../../crates/falcon-core", version = "0.1.0" }
+falcon-hardware = { path = "../../crates/falcon-hardware", version = "0.1.0" }
+serde_json.workspace = true
 tracing.workspace = true

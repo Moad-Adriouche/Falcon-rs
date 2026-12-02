@@ -8,7 +8,7 @@
 # model_dir = "/home/moad/models"
 
 [api]
-# Bind address — localhost only by default. Do not set 0.0.0.0
+# Bind address - localhost only by default. Do not set 0.0.0.0
 # unless you understand the exposure (Phase 9).
 host = "127.0.0.1"
 port = 8080

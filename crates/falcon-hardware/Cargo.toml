@@ -1,0 +1,18 @@
+[package]
+name = "falcon-hardware"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FALCON.rs hardware detection: CPU, memory, and GPU discovery (no inference backend is initialised)"
+
+[dependencies]
+falcon-core = { path = "../falcon-core", version = "0.1.0" }
+raw-cpuid.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

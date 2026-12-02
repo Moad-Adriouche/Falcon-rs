@@ -1,10 +1,10 @@
-# FALCON.rs — PHASE 0 REPORT
+# FALCON.rs - PHASE 0 REPORT
 
-**Phase:** 0 — Repository Audit and Technical Planning
-**Status:** Completed (audit + plan only — no implementation)
+**Phase:** 0 - Repository Audit and Technical Planning
+**Status:** Completed (audit + plan only - no implementation)
 **Date:** 2026-12-02
-**Author:** Muse (lead implementation engineer, Phase 0)
-**Gate:** STOP — architectural review required before Phase 1. No implementation files were created or modified.
+**Author:** FALCON.rs contributors
+**Gate:** STOP - architectural review required before Phase 1. No implementation files were created or modified.
 
 ---
 
@@ -14,14 +14,14 @@ Phase 0 produces planning documents only. Nothing in this phase is a working eng
 
 - Repository audit (Task 1): searched the home directory and workspace for an existing FALCON repository.
 - Component mapping (Task 2): mapped the (non-existent) codebase against the proposed architecture.
-- Architecture validation (Task 3): identified missing interfaces, conflicts, and unnecessary complexity — see `ARCHITECTURE.md` and `TECHNICAL_DECISIONS.md`.
-- Dependency evaluation (Task 4): researched the actual Rust crates and native integrations named in the plan — see `DEPENDENCIES.md`. Versions below are the versions found in live search results on 2026-12-02, not recalled from training data.
-- Implementation plan (Task 5): concrete, ordered task breakdown for Phases 1–12 — see `DEVELOPMENT_PLAN.md`.
+- Architecture validation (Task 3): identified missing interfaces, conflicts, and unnecessary complexity - see `ARCHITECTURE.md` and `TECHNICAL_DECISIONS.md`.
+- Dependency evaluation (Task 4): researched the actual Rust crates and native integrations named in the plan - see `DEPENDENCIES.md`. Versions below are the versions found in live search results on 2026-12-02, not recalled from training data.
+- Implementation plan (Task 5): concrete, ordered task breakdown for Phases 1-12 - see `DEVELOPMENT_PLAN.md`.
 - Phase 0 report (Task 6): this document.
 
 ## 2. Files changed
 
-Created (all under `~/workspace/falcon/docs/` — documentation only, no code):
+Created (all under `falcon/docs/` - documentation only, no code):
 
 | File | Purpose |
 |---|---|
@@ -32,7 +32,7 @@ Created (all under `~/workspace/falcon/docs/` — documentation only, no code):
 | `TECHNICAL_DECISIONS.md` | Decisions made in Phase 0, open questions for review |
 
 Created: 5 files. Modified: 0 files. Removed: 0 files.
-No `Cargo.toml`, `Cargo.lock`, `src/`, crate, or test file exists yet. That is intentional and required by the Phase 0 gate.
+No `Cargo.toml`, `Cargo.lock`, `src/`, crate, or test file exists yet, as the Phase 0 gate requires.
 
 ## 3. Architecture
 
@@ -52,11 +52,11 @@ Headline verdicts (full table in `DEPENDENCIES.md`):
 
 | Dependency | Verdict |
 |---|---|
-| `llama-cpp-2` (utilityai/llama-cpp-rs) | **Adopt as Phase 4 candidate, verify in a spike first.** v0.1.161, published 2026-11-03, last commit 2026-11-19, ~976k downloads / 90d. The maintained llama.cpp binding; `llama_cpp` (edgenai) is archived/dormant and `llm` (rustformers) is archived — do not use either. |
-| `sysinfo` | **Adopt for Phase 2.** v0.39.6 (2026-07-09), MSRV 1.95. Covers RAM/swap/CPU/processes; does not cover CPUID feature flags or GPU VRAM — those need separate mechanisms. |
+| `llama-cpp-2` (utilityai/llama-cpp-rs) | **Adopt as Phase 4 candidate, verify in a spike first.** v0.1.161, published 2026-11-03, last commit 2026-11-19, ~976k downloads / 90d. The maintained llama.cpp binding; `llama_cpp` (edgenai) is archived/dormant and `llm` (rustformers) is archived - do not use either. |
+| `sysinfo` | **Adopt for Phase 2.** v0.39.6 (2026-07-09), MSRV 1.95. Covers RAM/swap/CPU/processes; does not cover CPUID feature flags or GPU VRAM - those need separate mechanisms. |
 | `raw-cpuid` | **Adopt for Phase 2, behind a std fallback.** Use `std::is_x86_feature_detected!` as the primary check; `raw-cpuid` for richer brand/cache/feature data. Verify exact version at `cargo add` time. |
 | `gguf-rs-lib` | **Adopt for metadata-only parsing (Phase 5), not inference.** v0.3.2 (2026-10-06), GGUF v3 + little-endian only, explicitly does not execute models. |
-| `axum` + `tokio` | **Adopt for Phase 9.** axum 0.8.9 (2026-04-14), MSRV 1.80; tokio 1.54.x. Do not pull these into Phase 1 — the core must not depend on the HTTP stack. |
+| `axum` + `tokio` | **Adopt for Phase 9.** axum 0.8.9 (2026-04-14), MSRV 1.80; tokio 1.54.x. Do not pull these into Phase 1 - the core must not depend on the HTTP stack. |
 | `clap`, `serde`/`serde_json`, `thiserror`, `tracing` | **Adopt in Phase 1** (CLI, config/serialization, structured errors, logging). Pin exact versions in `Cargo.lock` at that time; none were assumed here. |
 | Candle / mistral.rs | **Do not adopt as the first backend.** Pure-Rust path is a valid fallback / second backend, but it is not the shortest path to real GGUF inference on the target hardware. Re-evaluate only if the `llama-cpp-2` spike fails. |
 | CUDA / Vulkan SDKs | **Optional, Phase 10 only.** No CUDA on the target machine (Intel UHD 620, no NVIDIA GPU). Vulkan is the plausible GPU path for that iGPU; it must be proven by a real run, not assumed. |
@@ -68,9 +68,9 @@ Build prerequisites verified present in this VM: `rustc`/`cargo` 1.100.1, `gcc`/
 Phase 0 has no code, so there are no test runs to report. The audit commands actually executed were:
 
 ```bash
-# Repository search — no FALCON repo, no Cargo.toml, no *.rs files found
+# Repository search - no FALCON repo, no Cargo.toml, no *.rs files found
 find ~ -maxdepth 3 -type d -name "*falcon*"
-find ~/workspace -maxdepth 3 -iname "Cargo.toml" -o -iname "*.rs"
+find . -maxdepth 3 -iname "Cargo.toml" -o -iname "*.rs"
 
 # Toolchain (via $HOME/.cargo/bin, which is not on the default PATH in this shell)
 rustc --version   # rustc 1.100.1 (20ddd0171 2026-11-25)
@@ -84,7 +84,7 @@ df -h ~           # 149 GiB available
 which cmake g++   # present; ninja / clang / lspci / nvidia-smi / vulkaninfo absent
 ```
 
-No `cargo check`, `cargo test`, or `cargo fmt` run exists yet — there is no workspace to check. Those gates belong to Phase 1.
+No `cargo check`, `cargo test`, or `cargo fmt` run exists yet - there is no workspace to check. Those gates belong to Phase 1.
 
 ## 6. Performance
 
@@ -104,21 +104,21 @@ No performance data. No engine, no model, no benchmark exists yet. Any token/s n
 
 | Criterion (Phase 0) | Result |
 |---|---|
-| Existing functionality is documented | **Passed** — documented as: none exists (greenfield). |
-| No existing code is overwritten unnecessarily | **Passed** — nothing was modified; only docs were created. |
-| Major architectural decisions are identified | **Passed** — see `TECHNICAL_DECISIONS.md`. |
-| Dependencies have been evaluated | **Passed** — see `DEPENDENCIES.md`, with live-checked versions where the search returned them. |
-| A concrete implementation sequence exists | **Passed** — see `DEVELOPMENT_PLAN.md`. |
+| Existing functionality is documented | **Passed** - documented as: none exists (greenfield). |
+| No existing code is overwritten unnecessarily | **Passed** - nothing was modified; only docs were created. |
+| Major architectural decisions are identified | **Passed** - see `TECHNICAL_DECISIONS.md`. |
+| Dependencies have been evaluated | **Passed** - see `DEPENDENCIES.md`, with live-checked versions where the search returned them. |
+| A concrete implementation sequence exists | **Passed** - see `DEVELOPMENT_PLAN.md`. |
 | Phase gate: present audit + plan for review before implementing | **This report is that presentation.** |
 
 ## 9. Next phase
 
-Phase 1 — Rust Workspace and Core Foundation. Exact task breakdown in `DEVELOPMENT_PLAN.md`, § Phase 1. In order:
+Phase 1 - Rust Workspace and Core Foundation. Exact task breakdown in `DEVELOPMENT_PLAN.md`, § Phase 1. In order:
 
-1. Create the workspace at `~/workspace/falcon/` (`Cargo.toml` with `[workspace]`, workspace-level dependencies, `Cargo.lock`, edition 2024, MSRV note).
+1. Create the workspace at `falcon/` (`Cargo.toml` with `[workspace]`, workspace-level dependencies, `Cargo.lock`, edition 2024, MSRV note).
 2. Create `falcon-core` only (error types with `thiserror`, config loading, lifecycle, logging with `tracing`).
-3. Create `apps/falcon-cli` with `--version`, `--help`, `doctor` (doctor reports toolchain + config validity only — it must not claim hardware/inference capability it does not yet have).
-4. Gates: `cargo check --workspace`, `cargo test --workspace`, `cargo fmt --all -- --check` — all must pass.
+3. Create `apps/falcon-cli` with `--version`, `--help`, `doctor` (doctor reports toolchain + config validity only - it must not claim hardware/inference capability it does not yet have).
+4. Gates: `cargo check --workspace`, `cargo test --workspace`, `cargo fmt --all -- --check` - all must pass.
 5. Do **not** start Phase 2 (hardware) or Phase 4 (llama.cpp) inside Phase 1, and do not add `axum`/`tokio`/`llama-cpp-2` to the workspace yet.
 
-**Awaiting review.** Do not proceed to Phase 1 until the architecture, the reduced initial crate list, and decisions D-01/D-02 are approved — or explicitly amended.
+**Awaiting review.** Do not proceed to Phase 1 until the architecture, the reduced initial crate list, and decisions D-01/D-02 are approved - or explicitly amended.

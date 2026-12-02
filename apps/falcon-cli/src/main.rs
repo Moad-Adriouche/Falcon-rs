@@ -1,8 +1,4 @@
-//! `falcon` — the FALCON.rs command-line interface.
-//!
-//! Phase 1 commands only: `--version`, `--help`, `doctor`.
-//! No command may pretend to perform functionality that has not
-//! been implemented yet (no `hardware`, `models`, `run`, `serve`).
+//! `falcon` - the FALCON.rs command-line interface.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,7 +7,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use falcon_core::error::{FalconError, Result};
 use falcon_core::{Runtime, init_logging, load_config};
 
-/// FALCON.rs — a local AI inference engine (CPU-first, GPU optional).
+/// FALCON.rs - a local AI inference engine (CPU-first, GPU optional).
 #[derive(Debug, Parser)]
 #[command(name = "falcon", version, about, long_about = None)]
 struct Cli {
@@ -27,10 +23,16 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Check the installation: load and validate the config,
-    /// initialise logging and the runtime, then shut down cleanly.
-    /// Reports toolchain and runtime status. Does not touch hardware
-    /// detection or inference — those do not exist yet.
+    /// initialise logging and the runtime, then shut it down cleanly.
     Doctor,
+
+    /// Report detected hardware (CPU, memory, GPUs). Detection only,
+    /// no inference backend is initialised.
+    Hardware {
+        /// Print the hardware profile as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Commands::Doctor) => doctor(cli.config.as_deref()),
+        Some(Commands::Hardware { json }) => hardware(json),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -61,7 +64,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 1 — core foundation only");
+    println!("  status:  Phase 2 - core foundation + hardware detection");
     println!();
 
     // 1. Configuration.
@@ -95,9 +98,122 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
         runtime.state()
     );
     println!();
-    println!("doctor: OK — no problems found.");
-    println!(
-        "note: hardware detection, backends, models, inference and the API are not implemented yet (Phases 2-9)."
-    );
+    println!("doctor: OK - no problems found.");
+    println!("note: backends, models, inference and the API are not implemented yet (Phases 3-9).");
     Ok(())
+}
+
+fn hardware(json: bool) -> Result<()> {
+    let profile = falcon_hardware::detect()?;
+    if json {
+        let text = serde_json::to_string_pretty(&profile)
+            .map_err(|e| FalconError::Internal(format!("failed to render hardware JSON: {e}")))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    let cpu = &profile.cpu;
+    println!("FALCON.rs hardware");
+    println!();
+    println!("CPU");
+    println!("  vendor:         {}", cpu.vendor);
+    println!("  brand:          {}", cpu.brand);
+    println!("  logical cores:  {}", cpu.logical_cores);
+    match cpu.physical_cores {
+        Some(n) => println!("  physical cores: {n}"),
+        None => println!("  physical cores: unknown"),
+    }
+    match cpu.cache_size_bytes {
+        Some(bytes) => println!("  cache size:     {}", falcon_hardware::format_bytes(bytes)),
+        None => println!("  cache size:     unknown"),
+    }
+    let f = &cpu.features;
+    println!("  features:");
+    println!(
+        "    SSE SSE2 SSE3 SSSE3: {} {} {} {}",
+        yes_no(f.sse),
+        yes_no(f.sse2),
+        yes_no(f.sse3),
+        yes_no(f.ssse3)
+    );
+    println!(
+        "    SSE4.1 SSE4.2 AVX AVX2: {} {} {} {}",
+        yes_no(f.sse4_1),
+        yes_no(f.sse4_2),
+        yes_no(f.avx),
+        yes_no(f.avx2)
+    );
+    println!(
+        "    FMA F16C AES POPCNT: {} {} {} {}",
+        yes_no(f.fma),
+        yes_no(f.f16c),
+        yes_no(f.aes),
+        yes_no(f.popcnt)
+    );
+    println!(
+        "    AVX-512F/BW/DQ/VL: {} {} {} {}",
+        yes_no(f.avx512f),
+        yes_no(f.avx512bw),
+        yes_no(f.avx512dq),
+        yes_no(f.avx512vl)
+    );
+    println!("    BMI1 BMI2: {} {}", yes_no(f.bmi1), yes_no(f.bmi2));
+    println!();
+
+    let mem = &profile.memory;
+    println!("Memory");
+    println!(
+        "  total:     {}",
+        falcon_hardware::format_bytes(mem.total_bytes)
+    );
+    println!(
+        "  available: {}",
+        falcon_hardware::format_bytes(mem.available_bytes)
+    );
+    println!(
+        "  used:      {}",
+        falcon_hardware::format_bytes(mem.used_bytes)
+    );
+    println!(
+        "  free:      {}",
+        falcon_hardware::format_bytes(mem.free_bytes)
+    );
+    println!(
+        "  swap:      {} total, {} used",
+        falcon_hardware::format_bytes(mem.swap_total_bytes),
+        falcon_hardware::format_bytes(mem.swap_used_bytes)
+    );
+    println!();
+
+    println!("GPUs");
+    if profile.gpus.is_empty() {
+        println!("  none detected (no GPU, or GPU enumeration found nothing).");
+        println!("  FALCON runs CPU-only on this machine.");
+    } else {
+        for (i, gpu) in profile.gpus.iter().enumerate() {
+            println!("  [{}] {}", i, gpu.name);
+            if let Some(pci) = &gpu.pci_address {
+                println!("      PCI: {pci}");
+            }
+            match gpu.dedicated_memory_bytes {
+                Some(bytes) => println!(
+                    "      dedicated VRAM: {}",
+                    falcon_hardware::format_bytes(bytes)
+                ),
+                None => println!("      dedicated VRAM: unknown (shared memory is not VRAM)"),
+            }
+            match gpu.shared_memory_bytes {
+                Some(bytes) => println!(
+                    "      shared memory:  {}",
+                    falcon_hardware::format_bytes(bytes)
+                ),
+                None => println!("      shared memory:  unknown"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
