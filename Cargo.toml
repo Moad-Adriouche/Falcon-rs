@@ -3,6 +3,7 @@ members = [
     "crates/falcon-core",
     "crates/falcon-hardware",
     "crates/falcon-backends",
+    "crates/falcon-inference",
     "apps/falcon-cli",
 ]
 resolver = "2"

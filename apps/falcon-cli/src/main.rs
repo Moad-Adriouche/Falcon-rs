@@ -40,6 +40,29 @@ enum Commands {
         #[command(subcommand)]
         action: Option<BackendCommands>,
     },
+
+    /// Generate text from a GGUF model, one shot. Loads the model,
+    /// generates, prints the text, unloads.
+    Run {
+        /// Path to a GGUF model file.
+        #[arg(long, value_name = "PATH")]
+        model: PathBuf,
+        /// Prompt text.
+        #[arg(long)]
+        prompt: String,
+        /// Max tokens to generate.
+        #[arg(long, default_value_t = 128)]
+        max_tokens: u32,
+        /// Sampling temperature (0 = greedy).
+        #[arg(long, default_value_t = 0.7)]
+        temperature: f32,
+        /// Context window in tokens.
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Layers to offload to the GPU. 0 forces CPU-only.
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -74,6 +97,14 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Doctor) => doctor(cli.config.as_deref()),
         Some(Commands::Hardware { json }) => hardware(json),
         Some(Commands::Backends { action }) => backends(action),
+        Some(Commands::Run {
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+            context,
+            gpu_layers,
+        }) => run_model(model, &prompt, max_tokens, temperature, context, gpu_layers),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -88,7 +119,9 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 3 - backend abstraction + selection");
+    println!(
+        "  status:  Phase 4 - first real GGUF inference (adapter complete, end-to-end check needs a model)"
+    );
     println!();
 
     // 1. Configuration.
@@ -123,7 +156,7 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     );
     println!();
     println!("doctor: OK - no problems found.");
-    println!("note: models, inference and the API are not implemented yet (Phases 4-9).");
+    println!("note: the API is not implemented yet (Phase 9).");
     Ok(())
 }
 
@@ -273,9 +306,7 @@ fn backends(action: Option<BackendCommands>) -> Result<()> {
                 );
             }
             println!();
-            println!(
-                "note: Phase 3 - the CPU path is a stand-in until the llama.cpp adapter lands in Phase 4."
-            );
+
             Ok(())
         }
         Some(BackendCommands::Select {
@@ -301,6 +332,47 @@ fn backends(action: Option<BackendCommands>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn run_model(
+    model: PathBuf,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f32,
+    context: u32,
+    gpu_layers: Option<u32>,
+) -> Result<()> {
+    use falcon_backends::{GenerationRequest, ModelFormat, ModelSpec};
+    use falcon_inference::InferenceEngine;
+
+    let hardware = falcon_hardware::detect()?;
+    let mut engine = InferenceEngine::with_default_backends();
+    let spec = ModelSpec {
+        path: model,
+        format: ModelFormat::Gguf,
+        context_tokens: context,
+        gpu_layers,
+    };
+    let backend_id = engine.load(&spec, &hardware)?;
+    eprintln!("loaded model on backend '{backend_id}'");
+    let req = GenerationRequest {
+        prompt: prompt.to_string(),
+        max_tokens,
+        temperature,
+        top_k: 40,
+        top_p: 0.9,
+        repeat_penalty: 1.1,
+        stop_sequences: Vec::new(),
+        context_limit: None,
+    };
+    let out = engine.generate(&req)?;
+    print!("{}", out.text);
+    println!();
+    if !out.finished {
+        eprintln!("note: generation ended before finishing");
+    }
+    engine.shutdown()?;
+    Ok(())
 }
 
 fn yes_no(value: bool) -> &'static str {

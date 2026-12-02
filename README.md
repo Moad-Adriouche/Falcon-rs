@@ -6,10 +6,11 @@ Principles: **SPEED, EFFICIENCY, RELIABILITY.**
 
 FALCON is an inference *orchestrator*, not a new transformer kernel library and not a GUI for llama.cpp or Ollama. It owns hardware discovery, backend selection, model lifecycle, inference orchestration, memory accounting, workload scheduling, API exposure, and performance monitoring. The mathematics of inference live in a backend (first candidate: llama.cpp via `llama-cpp-2`, Phase 4), behind a stable trait, so a backend can be swapped without a rewrite.
 
-> **Status: Phase 3 - Backend Abstraction and Selection.**
-> Phases 0-2 are complete; see `docs/PHASE_0_REPORT.md`, `docs/PHASE_1_REPORT.md`, `docs/PHASE_2_REPORT.md`.
-> What works now: workspace, core runtime (config, lifecycle, errors, logging), hardware detection, backend trait + registry + selector (CPU path only), and the CLI (`--version`, `--help`, `doctor`, `hardware`, `backends`).
-> What does **not** work yet: real backends, model loading, inference, API. No command pretends to do those things.
+> **Status: Phase 4 - First Real GGUF Inference (adapter complete).**
+> Phases 0-3 are complete; see `docs/PHASE_0_REPORT.md` through `docs/PHASE_3_REPORT.md`.
+> What works now: workspace, core runtime, hardware detection, backend trait + registry + selector, the llama.cpp adapter (`llama-cpp` backend), the inference engine, and the CLI (`--version`, `--help`, `doctor`, `hardware`, `backends`, `run`).
+> End-to-end generation (real model, real prompt, real text) is **not yet verified on this VM** - no GGUF model exists here yet. See `docs/PHASE_4_REPORT.md`.
+> What does **not** work yet: the API. No command pretends to do things it cannot.
 
 ## Target
 
@@ -19,7 +20,7 @@ FALCON is an inference *orchestrator*, not a new transformer kernel library and 
 
 ## Build
 
-Prerequisites: Rust stable (1.85+; verified with 1.100.1), a C/C++ toolchain, CMake (needed later, for the native backend in Phase 4 - not for Phase 1).
+Prerequisites: Rust stable (1.85+; verified with 1.100.1), a C/C++ toolchain, CMake, and libclang (the llama.cpp bindings generate FFI code with bindgen at build time; on Ubuntu: `libclang-dev`).
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"   # if cargo is not on PATH yet
@@ -39,6 +40,7 @@ cargo run -p falcon-cli -- hardware
 cargo run -p falcon-cli -- hardware --json
 cargo run -p falcon-cli -- backends
 cargo run -p falcon-cli -- backends select --context 4096 --size-mib 512
+cargo run -p falcon-cli -- run --model /path/to/model.gguf --prompt "The capital of France is"
 ```
 
 `doctor` loads and validates the config, initialises logging and the runtime, then shuts it down cleanly, and reports the result. It does not claim hardware or inference capability.
@@ -53,7 +55,8 @@ falcon/
 ├── crates/
 │   ├── falcon-core/            # errors, config, lifecycle, events, logging
 │   ├── falcon-hardware/        # CPU / memory / GPU discovery
-│   └── falcon-backends/        # backend trait, registry, selector, mocks
+│   ├── falcon-backends/        # backend trait, registry, selector, llama.cpp adapter
+│   └── falcon-inference/       # engine, request validation, generation
 ├── apps/
 │   └── falcon-cli/             # falcon CLI
 └── docs/                       # architecture, plan, phase reports

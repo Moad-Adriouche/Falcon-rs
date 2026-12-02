@@ -264,17 +264,6 @@ impl InferenceBackend for FailingBackend {
     }
 }
 
-/// The registry the engine starts with: the CPU path only. A GPU
-/// backend joins it when an adapter exists (Phase 10); until then
-/// there is nothing accelerated to register.
-pub fn default_registry() -> crate::registry::BackendRegistry {
-    let mut registry = crate::registry::BackendRegistry::new();
-    registry
-        .register(Box::new(MockBackend::cpu()))
-        .expect("mock CPU backend has a unique id");
-    registry
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,8 +339,8 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_has_only_the_cpu_path() {
-        let registry = default_registry();
-        assert_eq!(registry.ids(), vec![BackendId::new("cpu")]);
+    fn default_registry_has_the_llama_cpp_backend() {
+        let registry = crate::default_registry();
+        assert_eq!(registry.ids(), vec![BackendId::new("llama-cpp")]);
     }
 }

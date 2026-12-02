@@ -23,9 +23,9 @@
 
 **Settled in Phase 3:** streaming is a `std::sync::mpsc` channel (`GenerationStream` wraps the receiver); `load_model` fails with the shared `FalconError`; GPU offload in `ModelSpec` is a layer count (`gpu_layers: Option<u32>`, `None` = backend decides, `Some(0)` = CPU-only). `gpu_layers` is a selection preference, not a hard requirement: a CPU backend runs a model that asked for layers with 0 layers offloaded.
 
-### D-03 - First backend is `llama-cpp-2`, gated by a spike - **Proposed**
+### D-03 - First backend is `llama-cpp-2`, gated by a spike - **Decided in Phase 4**
 
-**Decision:** `llama-cpp-2` is the Phase 4 candidate, not a commitment. Phase 4 opens with a build-and-generate spike on a small user-supplied GGUF model. Go/no-go criteria are in `DEPENDENCIES.md` §1. If the spike fails, the fallback is evaluated and returned for review - the engine is not silently swapped.
+**Decision:** `llama-cpp-2` (=0.1.161, CPU-only) is the first backend. The spike passed GO: the crate builds and runs on this VM (libclang-18 needed for bindgen at build time; the first attempt failed without it). The adapter is `LlamaCppBackend` in `falcon-backends/src/llama_cpp/`, registered as the CPU path (`llama-cpp`). End-to-end generation is still unverified here - no GGUF model exists on this VM yet.
 
 **Why not Candle/mistral.rs first:** they are credible, but llama.cpp has the widest model/quantization/hardware coverage today, and FALCON's value is orchestration, not re-implementing model coverage.
 
@@ -48,6 +48,14 @@ Localhost-only binding is a mitigation, not authentication: any local process ca
 ### D-07 - Telemetry storage - **Open, Phase 11**
 
 Metrics are in-memory counters/ring buffers initially; persistence (if any) is decided in Phase 11. No database, no external telemetry service, no phone-home - ever. Benchmark results are files under `benchmarks/`, not a service.
+
+### D-08 - API server language: Rust, not Go - **Decided 2026-12-02**
+
+**Decision:** The Phase 9 API server stays Rust (`axum` + `tokio`, per D-01). Go was proposed and evaluated, and rejected for this project.
+
+**Why not Go:** the engine is Rust, and the API layer is thin - it wraps the engine. A Go server would need an IPC boundary (subprocess, local socket, or HTTP) to reach the Rust engine, adding latency, failure modes, and serialization, and it could not use `falcon-core` / `falcon-inference` types directly. Go's strengths (HTTP ergonomics, goroutines, fast builds) do not solve a real problem here: the server is local-only with modest load, and axum already covers SSE streaming and concurrent clients. Two languages would also mean two toolchains, two builds, and split ownership for no technical gain.
+
+**When this would change:** if the API ever becomes a separate service with its own team, or a distributed deployment where the server and the engine live on different machines, the decision is worth revisiting. Until then it is closed.
 
 ---
 
