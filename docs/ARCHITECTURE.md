@@ -176,12 +176,13 @@ Detection must not initialise any inference backend. GPU enumeration failure is 
 Requirements: object-safe, `Send + Sync`, no backend-specific types in the signature, fallible operations returning `FalconError`, explicit lifecycle.
 
 ```rust
-// Illustrative - exact form decided in Phase 3 (see TECHNICAL_DECISIONS.md, D-02).
+// Finalised in Phase 3 (see TECHNICAL_DECISIONS.md, D-02).
 pub trait InferenceBackend: Send + Sync {
     fn id(&self) -> BackendId;
+    fn kind(&self) -> BackendKind;
     fn capabilities(&self) -> BackendCapabilities;
     fn health(&self) -> BackendHealth;
-    fn load_model(&mut self, spec: &ModelSpec) -> Result<LoadedModel, FalconError>;
+    fn load_model(&mut self, spec: &ModelSpec) -> Result<ModelHandle, FalconError>;
     fn unload_model(&mut self, handle: ModelHandle) -> Result<(), FalconError>;
     fn generate(&mut self, handle: ModelHandle, req: &GenerationRequest)
         -> Result<GenerationStream, FalconError>;

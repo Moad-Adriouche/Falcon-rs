@@ -146,10 +146,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "falcon-backends"
+version = "0.1.0"
+dependencies = [
+ "falcon-core",
+ "falcon-hardware",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "falcon-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "falcon-backends",
  "falcon-core",
  "falcon-hardware",
  "serde_json",

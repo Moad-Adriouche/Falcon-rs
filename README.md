@@ -6,10 +6,10 @@ Principles: **SPEED, EFFICIENCY, RELIABILITY.**
 
 FALCON is an inference *orchestrator*, not a new transformer kernel library and not a GUI for llama.cpp or Ollama. It owns hardware discovery, backend selection, model lifecycle, inference orchestration, memory accounting, workload scheduling, API exposure, and performance monitoring. The mathematics of inference live in a backend (first candidate: llama.cpp via `llama-cpp-2`, Phase 4), behind a stable trait, so a backend can be swapped without a rewrite.
 
-> **Status: Phase 2 - Hardware Detection Engine.**
-> Phase 0 (audit + plan) and Phase 1 (workspace + core) are complete; see `docs/PHASE_0_REPORT.md` and `docs/PHASE_1_REPORT.md`.
-> What works now: workspace, core runtime (config, lifecycle, errors, logging), hardware detection, and the CLI (`--version`, `--help`, `doctor`, `hardware`).
-> What does **not** work yet: backends, model loading, inference, API. No command pretends to do those things.
+> **Status: Phase 3 - Backend Abstraction and Selection.**
+> Phases 0-2 are complete; see `docs/PHASE_0_REPORT.md`, `docs/PHASE_1_REPORT.md`, `docs/PHASE_2_REPORT.md`.
+> What works now: workspace, core runtime (config, lifecycle, errors, logging), hardware detection, backend trait + registry + selector (CPU path only), and the CLI (`--version`, `--help`, `doctor`, `hardware`, `backends`).
+> What does **not** work yet: real backends, model loading, inference, API. No command pretends to do those things.
 
 ## Target
 
@@ -37,6 +37,8 @@ cargo run -p falcon-cli -- doctor
 cargo run -p falcon-cli -- --config /path/to/config.toml doctor
 cargo run -p falcon-cli -- hardware
 cargo run -p falcon-cli -- hardware --json
+cargo run -p falcon-cli -- backends
+cargo run -p falcon-cli -- backends select --context 4096 --size-mib 512
 ```
 
 `doctor` loads and validates the config, initialises logging and the runtime, then shuts it down cleanly, and reports the result. It does not claim hardware or inference capability.
@@ -50,13 +52,14 @@ falcon/
 ├── Cargo.toml                  # workspace, workspace-level dependencies
 ├── crates/
 │   ├── falcon-core/            # errors, config, lifecycle, events, logging
-│   └── falcon-hardware/        # CPU / memory / GPU discovery
+│   ├── falcon-hardware/        # CPU / memory / GPU discovery
+│   └── falcon-backends/        # backend trait, registry, selector, mocks
 ├── apps/
 │   └── falcon-cli/             # falcon CLI
 └── docs/                       # architecture, plan, phase reports
 ```
 
-More crates (`falcon-backends`, `falcon-inference`, `falcon-models`, `falcon-memory`, `falcon-scheduler`, `falcon-api`, `falcon-telemetry`) get added when their phase starts - not before. See `docs/ARCHITECTURE.md`.
+More crates (`falcon-inference`, `falcon-models`, `falcon-memory`, `falcon-scheduler`, `falcon-api`, `falcon-telemetry`) get added when their phase starts - not before. See `docs/ARCHITECTURE.md`.
 
 ## Licence
 

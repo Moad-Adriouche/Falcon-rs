@@ -33,6 +33,29 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// List registered inference backends, or pick one for a model.
+    /// No model is loaded here; `select` only runs the selector.
+    Backends {
+        #[command(subcommand)]
+        action: Option<BackendCommands>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BackendCommands {
+    /// Pick a backend for a model with these requirements.
+    Select {
+        /// Context window the model needs, in tokens.
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Estimated model size, in MiB.
+        #[arg(long)]
+        size_mib: Option<u64>,
+        /// Layers to offload to the GPU. 0 forces CPU-only.
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -50,6 +73,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Commands::Doctor) => doctor(cli.config.as_deref()),
         Some(Commands::Hardware { json }) => hardware(json),
+        Some(Commands::Backends { action }) => backends(action),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -64,7 +88,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 2 - core foundation + hardware detection");
+    println!("  status:  Phase 3 - backend abstraction + selection");
     println!();
 
     // 1. Configuration.
@@ -99,7 +123,7 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     );
     println!();
     println!("doctor: OK - no problems found.");
-    println!("note: backends, models, inference and the API are not implemented yet (Phases 3-9).");
+    println!("note: models, inference and the API are not implemented yet (Phases 4-9).");
     Ok(())
 }
 
@@ -212,6 +236,71 @@ fn hardware(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn backends(action: Option<BackendCommands>) -> Result<()> {
+    use falcon_backends::{
+        ModelFormat, ModelRequirements, SelectionRequest, WorkloadKind, default_registry, select,
+    };
+
+    let registry = default_registry();
+    match action {
+        None => {
+            println!("FALCON.rs backends");
+            println!();
+            for backend in registry.backends() {
+                let caps = backend.capabilities();
+                println!("  {}", backend.id());
+                println!("    kind:       {}", backend.kind());
+                println!("    health:     {:?}", backend.health());
+                println!(
+                    "    formats:    {}",
+                    caps.formats
+                        .iter()
+                        .map(|f| f.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                match caps.max_context_tokens {
+                    Some(n) => println!("    max ctx:    {n} tokens"),
+                    None => println!("    max ctx:    unlimited"),
+                }
+                println!(
+                    "    streaming:  {}, cancellation: {}, gpu offload: {}",
+                    yes_no(caps.streaming),
+                    yes_no(caps.cancellation),
+                    yes_no(caps.gpu_offload)
+                );
+            }
+            println!();
+            println!(
+                "note: Phase 3 - the CPU path is a stand-in until the llama.cpp adapter lands in Phase 4."
+            );
+            Ok(())
+        }
+        Some(BackendCommands::Select {
+            context,
+            size_mib,
+            gpu_layers,
+        }) => {
+            let hardware = falcon_hardware::detect()?;
+            let req = SelectionRequest {
+                model: ModelRequirements {
+                    format: ModelFormat::Gguf,
+                    context_tokens: context,
+                    estimated_size_bytes: size_mib.map(|m| m * 1024 * 1024),
+                    gpu_layers,
+                },
+                hardware: &hardware,
+                workload: WorkloadKind::Interactive,
+            };
+            let selection = select(&registry, &req)?;
+            println!("selected backend: {}", selection.backend_id);
+            println!("score:            {}", selection.score);
+            println!("reason:           {:?}", selection.reason);
+            Ok(())
+        }
+    }
 }
 
 fn yes_no(value: bool) -> &'static str {

@@ -1,0 +1,22 @@
+[package]
+name = "falcon-backends"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FALCON.rs inference backends: trait, registry, selector"
+
+[dependencies]
+falcon-core = { path = "../falcon-core", version = "0.1.0" }
+falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = []
+# GPU acceleration inside the llama.cpp adapter. Declared now so the
+# feature names are stable; the code behind them lands in Phase 10.
+cuda = []
+vulkan = []

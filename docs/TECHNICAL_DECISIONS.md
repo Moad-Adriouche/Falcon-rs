@@ -17,11 +17,11 @@
 
 **Implication:** The backend trait is sync. Cancellation is cooperative (token checked between generated tokens). The scheduler hands work to a bounded blocking pool.
 
-### D-02 - Backend trait shape - **Proposed, to be finalised in Phase 3**
+### D-02 - Backend trait shape - **Decided in Phase 3**
 
-**Decision:** One object-safe trait (`InferenceBackend: Send + Sync`) with `id / capabilities / health / load_model / unload_model / generate (streaming) / memory_usage / shutdown`. No backend-specific types cross the trait. Mock backends implement the same trait for tests.
+**Decision:** One object-safe trait (`InferenceBackend: Send + Sync`) with `id / kind / capabilities / health / load_model / unload_model / generate (streaming) / memory_usage / shutdown`. No backend-specific types cross the trait. Mock backends implement the same trait for tests.
 
-**Open sub-questions for Phase 3:** exact streaming type (channel vs. `impl Stream` vs. callback), whether `load_model` is fallible with a typed `BackendError` or the shared `FalconError`, and how partial GPU offload is expressed in `ModelSpec` (layer count vs. fraction vs. backend-chosen).
+**Settled in Phase 3:** streaming is a `std::sync::mpsc` channel (`GenerationStream` wraps the receiver); `load_model` fails with the shared `FalconError`; GPU offload in `ModelSpec` is a layer count (`gpu_layers: Option<u32>`, `None` = backend decides, `Some(0)` = CPU-only). `gpu_layers` is a selection preference, not a hard requirement: a CPU backend runs a model that asked for layers with 0 layers offloaded.
 
 ### D-03 - First backend is `llama-cpp-2`, gated by a spike - **Proposed**
 
