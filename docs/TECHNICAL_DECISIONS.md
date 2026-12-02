@@ -1,0 +1,73 @@
+# FALCON.rs — TECHNICAL DECISIONS
+
+**Status:** Phase 0. Decisions marked **Proposed** need review approval; **Decided** items follow directly from the plan or from verified facts.
+
+---
+
+## Decisions
+
+### D-01 — Execution model: sync inference, async API boundary — **Proposed**
+
+**Decision:** Inference generation runs synchronously on dedicated blocking worker threads. `tokio`/async exists only in `falcon-api` (Phase 9) and in the scheduler's signalling, not in the core, backend trait, or model manager.
+
+**Alternatives considered:**
+- (a) Fully async engine (`async fn generate`) — rejected: llama.cpp is blocking C++; `async` would only relocate the block onto a Tokio worker and risk starving HTTP handling. It also forces `async` through every trait and test for no benefit.
+- (b) Fully sync, including the API (e.g. a sync HTTP server or `std::net`) — rejected: axum/tokio is the standard, well-tested choice for SSE streaming and concurrent clients.
+- (c) Backend in a separate worker process — deferred to Phase 12: it isolates native crashes, but doubles IPC complexity. Not justified before stable in-process inference exists.
+
+**Implication:** The backend trait is sync. Cancellation is cooperative (token checked between generated tokens). The scheduler hands work to a bounded blocking pool.
+
+### D-02 — Backend trait shape — **Proposed, to be finalised in Phase 3**
+
+**Decision:** One object-safe trait (`InferenceBackend: Send + Sync`) with `id / capabilities / health / load_model / unload_model / generate (streaming) / memory_usage / shutdown`. No backend-specific types cross the trait. Mock backends implement the same trait for tests.
+
+**Open sub-questions for Phase 3:** exact streaming type (channel vs. `impl Stream` vs. callback), whether `load_model` is fallible with a typed `BackendError` or the shared `FalconError`, and how partial GPU offload is expressed in `ModelSpec` (layer count vs. fraction vs. backend-chosen).
+
+### D-03 — First backend is `llama-cpp-2`, gated by a spike — **Proposed**
+
+**Decision:** `llama-cpp-2` is the Phase 4 candidate, not a commitment. Phase 4 opens with a build-and-generate spike on a small user-supplied GGUF model. Go/no-go criteria are in `DEPENDENCIES.md` §1. If the spike fails, the fallback is evaluated and returned for review — the engine is not silently swapped.
+
+**Why not Candle/mistral.rs first:** they are credible, but llama.cpp has the widest model/quantization/hardware coverage today, and FALCON's value is orchestration, not re-implementing model coverage.
+
+### D-04 — Reduced initial crate list — **Proposed**
+
+**Decision:** Phase 1 creates `falcon-core` + `falcon-cli` only. `falcon-tokenizer` is not created at all (tokenization stays in the backend adapter); Borrow & Return stays inside scheduler + memory. See `ARCHITECTURE.md` §3 for the phased list.
+
+**Rationale:** the plan itself says to create crates only when they have real responsibilities. Empty crates create dependency churn and false progress.
+
+### D-05 — Config format and location — **Proposed**
+
+**Decision:** TOML, default `~/.config/falcon/config.toml`, `--config` override, env overrides for API bind address/port only. No config file required — sane defaults (CPU backend, localhost API, conservative RAM budget). Invalid config fails startup with file/key/reason.
+
+**Undecided:** model directory default (`~/models` vs. `~/.local/share/falcon/models` vs. `./models`). Decide in Phase 5 when the registry exists; do not guess now.
+
+### D-06 — API admin-endpoint auth — **Open, must be decided before Phase 9**
+
+Localhost-only binding is a mitigation, not authentication: any local process can call `/models/load`. Options: (a) localhost-only and document the risk; (b) a per-install bearer token in the config file, required for admin endpoints; (c) a Unix socket with filesystem permissions instead of TCP. Recommendation: (b) or (c); (a) alone is insufficient once FALCON is "regular use" software (Phase 12). No decision needed in Phase 1.
+
+### D-07 — Telemetry storage — **Open, Phase 11**
+
+Metrics are in-memory counters/ring buffers initially; persistence (if any) is decided in Phase 11. No database, no external telemetry service, no phone-home — ever. Benchmark results are files under `benchmarks/`, not a service.
+
+---
+
+## Risks (ranked)
+
+| # | Risk | Likelihood / Impact | Mitigation |
+|---|---|---|---|
+| R-01 | `llama-cpp-2` build fails or is too heavy on constrained hardware (C++ build, RAM, time) | Medium / High — blocks Phase 4 | Spike first; check RAM before building; pin version; keep CPU-only features minimal |
+| R-02 | Target hardware (i5-8350U / UHD 620 / 16 GB) unavailable for verification | High / Medium — acceptance criteria can't be proven here | Validate logic on this VM; explicitly mark target-only criteria "not tested here"; verify on the real machine before claiming them |
+| R-03 | `llama-cpp-2` API churn (0.1.x, tracks upstream weekly) | High / Low–Medium | Pin exact version; isolate all llama types inside the adapter; budget upgrade time per phase |
+| R-04 | Memory estimates wrong → OOM on a 16 GB (or smaller) machine | Medium / High | Estimates labelled as estimates; OS headroom reserved; budgets enforced before load; never treat all RAM as available |
+| R-05 | Native crash inside llama.cpp takes down the whole runtime | Low / High | Minimal FFI surface; validate inputs before FFI; consider worker-process isolation in Phase 12 |
+| R-06 | Over-async design / over-segmented crates slow the project down | Medium / Medium | D-01 + D-04; review gate after each phase |
+| R-07 | GitHub / crates.io unreachable from this VM (an earlier unrelated clone failed with HTTP 403) | Unknown / High for Phase 4 | Establish connectivity in Phase 1 (`cargo fetch` on a scratch project); do not assume it |
+| R-08 | Scope creep: vision/audio/multimodal/advanced optimisation pulled forward | Medium / Medium | Part VI is explicitly post-core; any such request returns here for re-planning |
+
+## Assumptions (challenge these in review)
+
+1. The user can supply a small GGUF model file path for Phase 4 testing; FALCON will not auto-download models.
+2. Linux x86_64 is the only target for Phases 1–12. macOS/Windows are not goals.
+3. Rust edition 2024, stable toolchain (1.100.1 verified here). No nightly features.
+4. The project licence is undecided — default proposal is MIT OR Apache-2.0 (matches `llama-cpp-2`, `sysinfo`, `axum`).
+5. "ThinkPad" in the plan = the i5-8350U / UHD 620 / 16 GB machine in Part III. If the actual machine differs, Phase 2's hardware report is the correction point.

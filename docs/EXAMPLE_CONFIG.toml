@@ -1,0 +1,24 @@
+# FALCON.rs example configuration.
+# Copy to ~/.config/falcon/config.toml to use it.
+# Every key is optional; omitted keys use the built-in defaults.
+# Run `falcon doctor` to validate a config file.
+
+# Directory where local GGUF models are discovered (Phase 5).
+# Default: ~/.local/share/falcon/models
+# model_dir = "/home/moad/models"
+
+[api]
+# Bind address — localhost only by default. Do not set 0.0.0.0
+# unless you understand the exposure (Phase 9).
+host = "127.0.0.1"
+port = 8080
+
+[memory]
+# Optional hard cap on RAM FALCON may reserve, in bytes.
+# max_ram_bytes = 8589934592
+# RAM kept free for the OS, in bytes. Must be > 0.
+os_headroom_bytes = 1073741824
+
+[logging]
+# One of: trace, debug, info, warn, error.
+level = "info"
