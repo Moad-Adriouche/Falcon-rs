@@ -24,7 +24,9 @@ fn default_model_dir() -> PathBuf {
     default_data_dir().join("models")
 }
 
-fn default_data_dir() -> PathBuf {
+/// The FALCON data dir: `~/.local/share/falcon` (XDG), or `.falcon`
+/// next to the working directory when HOME is not set.
+pub fn default_data_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         PathBuf::from(home)
             .join(".local")

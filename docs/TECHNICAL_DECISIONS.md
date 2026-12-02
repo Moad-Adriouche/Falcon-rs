@@ -39,7 +39,7 @@
 
 **Decision:** TOML, default `~/.config/falcon/config.toml`, `--config` override, env overrides for API bind address/port only. No config file required - sane defaults (CPU backend, localhost API, conservative RAM budget). Invalid config fails startup with file/key/reason.
 
-**Undecided:** model directory default (`~/models` vs. `~/.local/share/falcon/models` vs. `./models`). Decide in Phase 5 when the registry exists; do not guess now.
+**Decided in Phase 5:** model directory default is `~/.local/share/falcon/models` (XDG data dir), overridable via config `model_dir`. It was already the default in `falcon-core` since Phase 1; Phase 5 confirmed it and the registry file lives next to it at `~/.local/share/falcon/registry.toml`.
 
 ### D-06 - API admin-endpoint auth - **Open, must be decided before Phase 9**
 

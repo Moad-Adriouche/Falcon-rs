@@ -63,6 +63,40 @@ enum Commands {
         #[arg(long)]
         gpu_layers: Option<u32>,
     },
+
+    /// Manage local GGUF models: list, inspect, load, unload.
+    Models {
+        #[command(subcommand)]
+        action: ModelCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommands {
+    /// List models found in the model directory, with state.
+    List,
+    /// Show metadata for one model, from its GGUF header.
+    Inspect {
+        /// Model name (file stem) or path to a GGUF file.
+        model: String,
+    },
+    /// Load a model through the manager. One-shot CLI: the model
+    /// is unloaded again before exit.
+    Load {
+        /// Model name (file stem) or path to a GGUF file.
+        model: String,
+        /// Context window in tokens.
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Layers to offload to the GPU. 0 forces CPU-only.
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+    },
+    /// Unload a loaded model.
+    Unload {
+        /// Model name (file stem) or path to a GGUF file.
+        model: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -105,6 +139,7 @@ fn run(cli: Cli) -> Result<()> {
             context,
             gpu_layers,
         }) => run_model(model, &prompt, max_tokens, temperature, context, gpu_layers),
+        Some(Commands::Models { action }) => models(cli.config.as_deref(), action),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -119,9 +154,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!(
-        "  status:  Phase 4 - first real GGUF inference (adapter complete, end-to-end check needs a model)"
-    );
+    println!("  status:  Phase 5 - model management (end-to-end check needs a model)");
     println!();
 
     // 1. Configuration.
@@ -373,6 +406,125 @@ fn run_model(
     }
     engine.shutdown()?;
     Ok(())
+}
+
+fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Result<()> {
+    use falcon_models::{ModelManager, ModelRegistry, default_registry_path};
+
+    let config = load_config(config_path)?;
+    let registry_path = default_registry_path();
+    let registry = ModelRegistry::load(&registry_path)?;
+    let mut manager = ModelManager::with_default_backends(registry);
+    // Discover every run so files added to the model dir show up.
+    manager.discover(&config.model_dir)?;
+
+    match action {
+        ModelCommands::List => {
+            println!("FALCON.rs models (dir: {})", config.model_dir.display());
+            println!();
+            if manager.records().is_empty() {
+                println!("  no models found.");
+            }
+            for record in manager.records().values() {
+                println!(
+                    "  {} [{}]",
+                    record.name,
+                    format!("{:?}", record.state).to_lowercase()
+                );
+                println!("    {}", record.path.display());
+                if let Some(err) = &record.last_error {
+                    println!("    last error: {err}");
+                }
+            }
+            Ok(())
+        }
+        ModelCommands::Inspect { model } => {
+            let path = resolve_model_path(&manager, &config.model_dir, &model)?;
+            let meta = manager.inspect(&path)?;
+            println!("  name:         {}", meta.name);
+            println!("  path:         {}", meta.path.display());
+            println!("  format:       {}", meta.format);
+            println!(
+                "  size:         {}",
+                falcon_hardware::format_bytes(meta.size_bytes)
+            );
+            println!(
+                "  architecture: {}",
+                meta.architecture.as_deref().unwrap_or("unknown")
+            );
+            println!(
+                "  quantization: {}",
+                meta.quantization.as_deref().unwrap_or("unknown")
+            );
+            match meta.context_length {
+                Some(n) => println!("  context:      {n} tokens"),
+                None => println!("  context:      unknown"),
+            }
+            Ok(())
+        }
+        ModelCommands::Load {
+            model,
+            context,
+            gpu_layers,
+        } => {
+            let path = resolve_model_path(&manager, &config.model_dir, &model)?;
+            let name = manager.register(&path)?;
+            let hardware = falcon_hardware::detect()?;
+            let backend = manager.load(&name, context, gpu_layers, &hardware)?;
+            println!("loaded '{name}' via backend '{backend}'");
+            println!(
+                "note: one-shot CLI, unloading on exit; persistent serving comes with the API in Phase 9."
+            );
+            manager.unload(&name)?;
+            println!("unloaded '{name}'.");
+            manager.registry().save(&registry_path)?;
+            Ok(())
+        }
+        ModelCommands::Unload { model } => {
+            let name = resolve_model_name(&manager, &config.model_dir, &model)?;
+            manager.unload(&name)?;
+            println!("unloaded '{name}'.");
+            Ok(())
+        }
+    }
+}
+
+/// Resolve a model argument to a file path: an existing path wins,
+/// then a registered name, then `<model_dir>/<name>[.gguf]`.
+fn resolve_model_path(
+    manager: &falcon_models::ModelManager,
+    model_dir: &PathBuf,
+    arg: &str,
+) -> Result<PathBuf> {
+    let as_path = PathBuf::from(arg);
+    if as_path.exists() {
+        return Ok(as_path);
+    }
+    if let Some(record) = manager.records().get(arg) {
+        return Ok(record.path.clone());
+    }
+    for candidate in [model_dir.join(arg), model_dir.join(format!("{arg}.gguf"))] {
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(FalconError::Internal(format!(
+        "unknown model '{arg}' (no such file or registered name)"
+    )))
+}
+
+fn resolve_model_name(
+    manager: &falcon_models::ModelManager,
+    model_dir: &PathBuf,
+    arg: &str,
+) -> Result<String> {
+    let path = resolve_model_path(manager, model_dir, arg)?;
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            FalconError::Internal(format!("file '{}' has no usable name", path.display()))
+        })
 }
 
 fn yes_no(value: bool) -> &'static str {
