@@ -17,6 +17,7 @@ falcon-core = { path = "../../crates/falcon-core", version = "0.1.0" }
 falcon-inference = { path = "../../crates/falcon-inference", version = "0.1.0" }
 falcon-models = { path = "../../crates/falcon-models", version = "0.1.0" }
 falcon-memory = { path = "../../crates/falcon-memory", version = "0.1.0" }
+falcon-scheduler = { path = "../../crates/falcon-scheduler", version = "0.1.0" }
 falcon-hardware = { path = "../../crates/falcon-hardware", version = "0.1.0" }
 serde_json.workspace = true
 tracing.workspace = true

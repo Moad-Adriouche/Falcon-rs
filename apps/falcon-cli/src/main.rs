@@ -95,6 +95,15 @@ enum Commands {
         #[command(subcommand)]
         action: MemoryCommands,
     },
+
+    /// Scheduler policy and status: how queued workloads are
+    /// admitted, and what a fresh scheduler holds. A one-shot CLI
+    /// process holds no workloads, so this reports policy and
+    /// budgets, not live queue state.
+    Scheduler {
+        #[command(subcommand)]
+        action: SchedulerCommands,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -138,6 +147,13 @@ enum MemoryCommands {
         batch: u32,
     },
     /// Show this machine's memory snapshot and FALCON's budgets.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum SchedulerCommands {
+    /// Show the scheduler policy and budgets. A one-shot process
+    /// holds no workloads, so the queue is always empty here.
     Status,
 }
 
@@ -207,7 +223,14 @@ fn run(cli: Cli) -> Result<()> {
             context,
             gpu_layers,
             sampling,
-        }) => run_model(model, &prompt, sampling, context, gpu_layers),
+        }) => run_model(
+            cli.config.as_deref(),
+            model,
+            &prompt,
+            sampling,
+            context,
+            gpu_layers,
+        ),
         Some(Commands::Chat {
             model,
             system,
@@ -215,9 +238,18 @@ fn run(cli: Cli) -> Result<()> {
             context,
             gpu_layers,
             sampling,
-        }) => chat_model(model, system, &user, sampling, context, gpu_layers),
+        }) => chat_model(
+            cli.config.as_deref(),
+            model,
+            system,
+            &user,
+            sampling,
+            context,
+            gpu_layers,
+        ),
         Some(Commands::Models { action }) => models(cli.config.as_deref(), action),
         Some(Commands::Memory { action }) => memory(cli.config.as_deref(), action),
+        Some(Commands::Scheduler { action }) => scheduler(cli.config.as_deref(), action),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -232,7 +264,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 7 - memory management (budgets, reservations, eviction)");
+    println!("  status:  Phase 8 - scheduler and borrow and return");
     println!();
 
     // 1. Configuration.
@@ -456,6 +488,7 @@ fn backends(action: Option<BackendCommands>) -> Result<()> {
 }
 
 fn run_model(
+    config_path: Option<&std::path::Path>,
     model: PathBuf,
     prompt: &str,
     sampling: SamplingArgs,
@@ -465,8 +498,13 @@ fn run_model(
     use falcon_backends::{GenerationRequest, ModelFormat, ModelSpec};
     use falcon_inference::InferenceEngine;
 
+    let config = load_config(config_path)?;
     let hardware = falcon_hardware::detect()?;
     let mut engine = InferenceEngine::with_default_backends();
+    // Loads reserve memory first, as `models load` does; a load
+    // that does not fit the budget is refused before the backend
+    // sees the model.
+    engine.set_memory_manager(falcon_memory::MemoryManager::new(config.memory.clone()));
     let spec = ModelSpec {
         path: model,
         format: ModelFormat::Gguf,
@@ -504,6 +542,7 @@ fn run_model(
 }
 
 fn chat_model(
+    config_path: Option<&std::path::Path>,
     model: PathBuf,
     system: Option<String>,
     user: &str,
@@ -514,8 +553,11 @@ fn chat_model(
     use falcon_backends::{ChatMessage, GenerationRequest, ModelFormat, ModelSpec};
     use falcon_inference::InferenceEngine;
 
+    let config = load_config(config_path)?;
     let hardware = falcon_hardware::detect()?;
     let mut engine = InferenceEngine::with_default_backends();
+    // Loads reserve memory first, as `models load` does.
+    engine.set_memory_manager(falcon_memory::MemoryManager::new(config.memory.clone()));
     let spec = ModelSpec {
         path: model,
         format: ModelFormat::Gguf,
@@ -785,6 +827,48 @@ fn resolve_model_name(
         .ok_or_else(|| {
             FalconError::Internal(format!("file '{}' has no usable name", path.display()))
         })
+}
+
+fn scheduler(config_path: Option<&std::path::Path>, action: SchedulerCommands) -> Result<()> {
+    use falcon_memory::MemoryManager;
+    use falcon_scheduler::Scheduler;
+
+    let config = load_config(config_path)?;
+    match action {
+        SchedulerCommands::Status => {
+            let profile = falcon_hardware::detect()?;
+            let snapshot = MemoryManager::snapshot(&profile);
+            let scheduler = Scheduler::new(MemoryManager::new(config.memory.clone()), snapshot);
+            let policy = scheduler.config();
+            let status = scheduler.status();
+            println!("FALCON.rs scheduler");
+            println!();
+            println!("Policy");
+            println!(
+                "  sequential per model: {} generation at a time",
+                policy.max_running_per_model
+            );
+            println!("  eviction policy:    {:?}", policy.eviction_policy);
+            println!(
+                "  aging:              +1 level per {}s waiting, priority floor after {}s",
+                policy.aging.aging_interval.as_secs(),
+                policy.aging.floor.as_secs()
+            );
+            println!();
+            println!("This process");
+            println!("  queued:             {}", status.queued);
+            println!("  running:            {}", status.running);
+            println!(
+                "  reserved:           {}",
+                falcon_hardware::format_bytes(status.reserved_ram_bytes)
+            );
+            println!("  models loaded:      {}", status.models_loaded);
+            println!(
+                "note: a one-shot CLI process holds no workloads; the scheduler runs in the API in Phase 9."
+            );
+            Ok(())
+        }
+    }
 }
 
 fn yes_no(value: bool) -> &'static str {

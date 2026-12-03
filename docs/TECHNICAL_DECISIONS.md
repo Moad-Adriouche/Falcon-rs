@@ -88,6 +88,57 @@ Failed with the reason kept.
 pressure). A Running model is never evicted. Phase 7 defines the
 policies; Phase 8 wires them into scheduling.
 
+### D-11 - Phase 8 scheduler - **Decided 2026-12-03**
+
+**Concurrency:** one generation at a time per model
+(`max_running_per_model: 1`). A backend's claimed max
+concurrency is ignored for now: no backend has proven parallel
+inference safe, and the llama.cpp backend caps it at 1. Different
+models can run side by side in principle, but on this VM the
+backends are CPU-bound and memory is the real limit, so admission
+is what decides. Real parallel execution is a Phase 10 or later
+question, gated by a backend proving it safe.
+
+**Admission:** a workload is admitted only when a reservation for
+it fits the budget. The scheduler calls the Phase 7 memory
+manager directly and the reservation is held by the lease, so
+admission and accounting cannot drift apart. A workload that
+cannot fit even after evicting everything evictable fails with
+the memory reason kept, instead of sitting queued forever. That
+includes memory held by running work: the scheduler does not
+wait for a lease to return, it fails fast and the caller (Phase
+9) retries. A failed workload carries the reason, so the
+failure is diagnosable, not silent.
+
+**Eviction as a decision:** the scheduler picks names, the caller
+unloads, then calls `note_unloaded` and re-admits. The scheduler
+never unloads anything itself: it does not own the models or the
+backends, so it cannot safely touch them. A Running model is
+never named for eviction, so a model is never unloaded under a
+running generation.
+
+**Leases:** a lease is the scheduler's record of a running
+workload: owner, model, reservation, expiry. Expiry is a
+safety bound separate from the Phase 6 request timeout; an
+expired lease is reaped and its reservation released. The
+return procedure is fixed order: release reservation, update
+accounting, notify the scheduler, admit waiting workloads,
+restore model availability.
+
+**Starvation:** aging raises a workload's effective priority one
+level per 10 seconds waiting, and any workload waiting 60
+seconds gets the floor: no newer workload is admitted ahead of
+it, regardless of priority. Simple, documented, and enough for a
+local single-user server. The numbers are defaults in
+`AgingConfig`, not tuned measurements.
+
+**Engine reservation:** the Phase 7 gap on the engine path is
+closed here: `falcon run` and `falcon chat` now reserve memory
+through a `MemoryManager` on the engine before the backend
+loads, and release on unload or load failure. The refusal
+happens before the old model is unloaded, so a refused load
+leaves the previous model intact.
+
 ### D-08 - API server language: Rust, not Go - **Decided 2026-12-02**
 
 **Decision:** The Phase 9 API server stays Rust (`axum` + `tokio`, per D-01). Go was proposed and evaluated, and rejected for this project.

@@ -245,9 +245,9 @@ Flow: snapshot → estimate (labelled as estimate) → check budget + OS headroo
 Decision D-01 (for review): **synchronous inference on dedicated worker threads; async only at the API boundary.**
 
 - llama.cpp generation is blocking. Wrapping it in `async` does not make it non-blocking; it only moves the block onto a Tokio worker and risks starving the HTTP server.
-- Therefore: the API (`axum`/`tokio`, Phase 9) receives requests, hands them to the scheduler, and the scheduler runs generation on a bounded blocking-thread pool (`tokio::task::spawn_blocking` or a plain thread pool - decided in Phase 8/9, not Phase 1).
+- Therefore: the API (`axum`/`tokio`, Phase 9) receives requests, hands them to the scheduler, and the scheduler runs generation on a bounded blocking-thread pool (`tokio::task::spawn_blocking` or a plain thread pool - decided in Phase 9, not Phase 8).
 - Cancellation is cooperative: a cancellation token is checked between tokens, never by killing a thread mid-kernel.
-- Initial scheduler policy is strictly sequential per loaded model (one generation at a time). Parallel inference is not a Phase 8 goal; the scheduler coordinates *queueing and resources*, and must respect each backend's actual concurrency guarantees.
+- Scheduler policy (Phase 8, D-11): strictly sequential per loaded model (one generation at a time). Parallel inference is not a Phase 8 goal; the scheduler coordinates *queueing and resources*, and respects each backend's actual concurrency guarantees (an unreported backend is treated as sequential).
 
 ## 7. Configuration
 

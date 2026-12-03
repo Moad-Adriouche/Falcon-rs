@@ -8,6 +8,7 @@ use falcon_backends::{
 };
 use falcon_core::{FalconError, Result};
 use falcon_hardware::HardwareProfile;
+use falcon_memory::{EstimateInputs, MemoryManager, ReservationId};
 
 use crate::context::ContextWindow;
 use crate::generation::GeneratedText;
@@ -18,6 +19,10 @@ struct Loaded {
     backend_id: BackendId,
     handle: ModelHandle,
     context_tokens: u32,
+    /// Reservation held while the model is loaded; released on
+    /// unload and on load failure. `None` when no memory manager
+    /// is attached.
+    reservation: Option<ReservationId>,
 }
 
 /// Owns the backends and the currently loaded model, if any.
@@ -25,6 +30,9 @@ pub struct InferenceEngine {
     registry: BackendRegistry,
     loaded: Option<Loaded>,
     window: ContextWindow,
+    /// Memory manager, when attached. Without one, loads run with
+    /// no budget check, as in Phases 4-7.
+    memory: Option<MemoryManager>,
 }
 
 impl InferenceEngine {
@@ -33,7 +41,20 @@ impl InferenceEngine {
             registry,
             loaded: None,
             window: ContextWindow::new(0),
+            memory: None,
         }
+    }
+
+    /// Attach a memory manager. Loads from here on reserve memory
+    /// before touching the backend; unloads release it. This closes
+    /// the Phase 7 gap on the engine path: `falcon run` / `falcon
+    /// chat` now enforce the same budget as `models load`.
+    pub fn set_memory_manager(&mut self, memory: MemoryManager) {
+        self.memory = Some(memory);
+    }
+
+    pub fn memory_manager(&self) -> Option<&MemoryManager> {
+        self.memory.as_ref()
     }
 
     /// Engine with the default backends (llama.cpp as the CPU path).
@@ -55,8 +76,37 @@ impl InferenceEngine {
 
     /// Select a backend for the model and load it. Replaces any
     /// model already loaded. Returns the backend that was picked.
+    /// With a memory manager attached, the load reserves memory
+    /// first; a load that does not fit is refused before the old
+    /// model is unloaded and before the backend sees the new one.
     pub fn load(&mut self, spec: &ModelSpec, hardware: &HardwareProfile) -> Result<BackendId> {
-        self.unload()?;
+        let mut reservation = None;
+        if let Some(memory) = &self.memory {
+            let inputs = EstimateInputs {
+                file_size_bytes: std::fs::metadata(&spec.path)
+                    .ok()
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                architecture: None,
+                quantization: None,
+                context_tokens: spec.context_tokens,
+                batch_tokens: 512,
+                gpu_layers: spec.gpu_layers,
+                gpu_offload_fraction: None,
+                kv_bytes_per_token: None,
+            };
+            let snapshot = MemoryManager::snapshot(hardware);
+            reservation = Some(memory.reserve("model", &inputs, &snapshot)?);
+        }
+        // Releasing the old reservation happens inside unload; if
+        // the backend load below fails, the new reservation is
+        // released too, so a failed load holds nothing.
+        if let Err(e) = self.unload() {
+            if let (Some(memory), Some(res)) = (&self.memory, reservation) {
+                memory.release(res.id);
+            }
+            return Err(e);
+        }
         let estimated_size_bytes = std::fs::metadata(&spec.path).ok().map(|m| m.len());
         let req = SelectionRequest {
             model: ModelRequirements {
@@ -78,11 +128,20 @@ impl InferenceEngine {
                     selection.backend_id
                 ))
             })?;
-        let handle = backend.load_model(spec)?;
+        let handle = match backend.load_model(spec) {
+            Ok(handle) => handle,
+            Err(e) => {
+                if let (Some(memory), Some(res)) = (&self.memory, reservation) {
+                    memory.release(res.id);
+                }
+                return Err(e);
+            }
+        };
         self.loaded = Some(Loaded {
             backend_id: selection.backend_id.clone(),
             handle,
             context_tokens: spec.context_tokens,
+            reservation: reservation.map(|r| r.id),
         });
         self.window = ContextWindow::new(spec.context_tokens);
         Ok(selection.backend_id)
@@ -139,11 +198,17 @@ impl InferenceEngine {
     }
 
     /// Unload the current model, if any. Never errors when nothing
-    /// is loaded.
+    /// is loaded. The reservation is released whether the backend
+    /// unload succeeds or not: the model is gone either way, and
+    /// holding budget for a dropped handle would leak it.
     pub fn unload(&mut self) -> Result<()> {
         let Some(loaded) = self.loaded.take() else {
             return Ok(());
         };
+        let reservation = loaded.reservation;
+        if let (Some(memory), Some(id)) = (&self.memory, reservation) {
+            memory.release(id);
+        }
         let backend = self.registry.get_mut(&loaded.backend_id).ok_or_else(|| {
             FalconError::Internal(format!(
                 "loaded backend '{}' is not registered",
@@ -405,5 +470,59 @@ mod tests {
     fn unload_when_nothing_is_loaded_is_fine() {
         let mut engine = engine_with_mock();
         assert!(engine.unload().is_ok());
+    }
+
+    #[test]
+    fn load_with_a_tiny_budget_is_refused_before_the_backend_runs() {
+        use falcon_core::config::MemoryConfig;
+        use falcon_memory::MemoryManager;
+
+        let mut engine = engine_with_mock();
+        let mut config = MemoryConfig::default();
+        config.max_ram_bytes = Some(1024 * 1024);
+        engine.set_memory_manager(MemoryManager::new(config));
+        let hardware = detect().unwrap();
+        let file = model_file();
+        let err = engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("insufficient memory"));
+        assert!(!engine.is_loaded());
+    }
+
+    #[test]
+    fn load_holds_a_reservation_until_unload() {
+        use falcon_memory::MemoryManager;
+
+        let mut engine = engine_with_mock();
+        engine.set_memory_manager(MemoryManager::new(
+            falcon_core::config::MemoryConfig::default(),
+        ));
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        assert_eq!(engine.memory_manager().unwrap().reservation_count(), 1);
+        assert!(engine.memory_manager().unwrap().reserved_ram() > 0);
+        engine.unload().unwrap();
+        assert_eq!(engine.memory_manager().unwrap().reservation_count(), 0);
+        assert_eq!(engine.memory_manager().unwrap().reserved_ram(), 0);
     }
 }

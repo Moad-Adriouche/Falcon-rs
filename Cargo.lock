@@ -254,6 +254,7 @@ dependencies = [
  "falcon-inference",
  "falcon-memory",
  "falcon-models",
+ "falcon-scheduler",
  "serde_json",
  "tracing",
 ]
@@ -291,6 +292,7 @@ dependencies = [
  "falcon-backends",
  "falcon-core",
  "falcon-hardware",
+ "falcon-memory",
  "tempfile",
  "tracing",
 ]
@@ -316,6 +318,15 @@ dependencies = [
  "tempfile",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "falcon-scheduler"
+version = "0.1.0"
+dependencies = [
+ "falcon-backends",
+ "falcon-core",
+ "falcon-memory",
 ]
 
 [[package]]

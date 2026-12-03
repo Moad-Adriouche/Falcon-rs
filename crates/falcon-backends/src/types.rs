@@ -110,7 +110,7 @@ impl ChatMessage {
 }
 
 /// A backend's unique id, e.g. `cpu` or `llama-cpp`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BackendId(String);
 
 impl BackendId {
