@@ -74,27 +74,47 @@ fn as_u32(value: &MetadataValue) -> Option<u32> {
     }
 }
 
-/// Labels for the `general.file_type` values llama.cpp defines.
-/// Unknown values map to `None`, never to a guessed label.
+/// Labels for the `general.file_type` values llama.cpp defines
+/// (`llama_ftype` in llama.h). Unknown or removed values (4, 5, 6,
+/// 33-35) map to `None`, never to a guessed label.
 fn file_type_label(file_type: u32) -> Option<String> {
     let label = match file_type {
         0 => "F32",
         1 => "F16",
         2 => "Q4_0",
         3 => "Q4_1",
-        5 => "Q8_0",
-        6 => "Q4_K",
-        7 => "Q4_K",
-        8 => "Q4_K_M",
-        9 => "Q4_K_S",
-        10 => "Q5_0",
-        11 => "Q5_1",
-        12 => "Q5_K",
-        13 => "Q5_K",
-        14 => "Q5_K_M",
-        15 => "Q5_K_S",
-        16 => "Q6_K",
-        19 => "Q2_K",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4_MOE",
+        39 => "NVFP4",
+        40 => "Q1_0",
+        41 => "Q2_0",
         _ => return None,
     };
     Some(label.to_string())
@@ -153,7 +173,7 @@ mod tests {
                 MetadataValue::String("llama".into()),
             ),
             ("llama.context_length", MetadataValue::U32(4096)),
-            ("general.file_type", MetadataValue::U32(8)),
+            ("general.file_type", MetadataValue::U32(15)),
             ("general.name", MetadataValue::String("test-1b".into())),
         ]);
         let file = write_fixture(&bytes);
@@ -162,9 +182,29 @@ mod tests {
         assert_eq!(info.tensor_count, 0);
         assert_eq!(info.architecture.as_deref(), Some("llama"));
         assert_eq!(info.context_length, Some(4096));
-        assert_eq!(info.file_type, Some(8));
+        assert_eq!(info.file_type, Some(15));
         assert_eq!(info.quantization.as_deref(), Some("Q4_K_M"));
         assert_eq!(info.name.as_deref(), Some("test-1b"));
+    }
+
+    #[test]
+    fn file_type_labels_match_llama_cpp() {
+        // Values from llama_ftype in llama.h; 15 is Q4_K_M, not Q5_K_S.
+        assert_eq!(file_type_label(0).as_deref(), Some("F32"));
+        assert_eq!(file_type_label(2).as_deref(), Some("Q4_0"));
+        assert_eq!(file_type_label(7).as_deref(), Some("Q8_0"));
+        assert_eq!(file_type_label(8).as_deref(), Some("Q5_0"));
+        assert_eq!(file_type_label(14).as_deref(), Some("Q4_K_S"));
+        assert_eq!(file_type_label(15).as_deref(), Some("Q4_K_M"));
+        assert_eq!(file_type_label(16).as_deref(), Some("Q5_K_S"));
+        assert_eq!(file_type_label(18).as_deref(), Some("Q6_K"));
+        assert_eq!(file_type_label(32).as_deref(), Some("BF16"));
+        // Removed values have no label.
+        assert_eq!(file_type_label(4), None);
+        assert_eq!(file_type_label(5), None);
+        assert_eq!(file_type_label(6), None);
+        assert_eq!(file_type_label(33), None);
+        assert_eq!(file_type_label(99), None);
     }
 
     #[test]

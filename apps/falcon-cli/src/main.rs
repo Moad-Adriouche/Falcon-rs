@@ -154,7 +154,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 5 - model management (end-to-end check needs a model)");
+    println!("  status:  Phase 5 - model management (verified end to end with a real model)");
     println!();
 
     // 1. Configuration.

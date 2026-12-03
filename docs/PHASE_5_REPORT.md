@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-02
 **Author:** FALCON.rs contributors
-**Status:** Complete (on this VM; real-model verification still open)
+**Status:** Complete, verified with a real model 2026-12-02 (see Gate)
 
 ## What was built
 
@@ -25,9 +25,29 @@ The model-directory default is `~/.local/share/falcon/models` (XDG data dir), ov
 
 Discovery failed the whole command when one `.gguf` file in the directory was invalid (bad magic aborted `list`/`inspect`/`load` for every model). Fixed: discovery skips bad files with a warning and carries on. Found by running the CLI against a directory holding a good synthetic GGUF next to a bad one.
 
+## Corrections found by real-model testing (2026-12-02)
+
+- `general.file_type` labels were wrong. The table in `gguf.rs`
+  mapped 8 to Q4_K_M and 15 to Q5_K_S; the real file (type 15) was
+  reported as Q5_K_S while its name says Q4_K_M. Checked against
+  `llama_ftype` in llama.cpp's own `llama.h`: 8 is Q5_0, 15 is
+  Q4_K_M, and most other values were shifted too. The table now
+  matches llama.h exactly (0-3, 7-32, 36-41; removed values 4-6,
+  33-35 map to no label). Covered by `file_type_labels_match_llama_cpp`
+  and the corrected synthetic-header tests. `falcon models inspect`
+  now reports Q4_K_M for the Qwen file.
+- `falcon models load` failed the second time with "already
+  registered": the CLI registers unconditionally, and the manager
+  treated any already-registered record as an error. Registering
+  the same file at the same path is now a no-op in states
+  Registered/Failed/Unloaded, so a model loads as many times as
+  needed; a different file under the same name, or registering
+  while loaded, is still an error. Covered by the updated
+  `unregister_refuses_loaded_models` test.
+
 ## Tests
 
-25 new tests (99 total in the workspace, 2 ignored):
+25 new tests at implementation time (99 total then, 2 ignored); real-model testing added one more, `file_type_labels_match_llama_cpp`, so the workspace now has 100 tests, 2 ignored:
 
 - Formats: GGUF magic recognised, other magic rejected with the bytes named, empty/missing file errors.
 - GGUF header: synthetic valid v3 header parses (architecture, context, file type label), missing keys are `None`, non-GGUF and missing files are errors.
@@ -69,7 +89,7 @@ falcon --config <cfg> models unload tiny-llama-q4_k_m
 
 ## Gate
 
-Discover, inspect, load, and unload a real local GGUF model through FALCON: **not yet proven here** - no GGUF model exists on this VM. What is verified: registry, state machine (all transitions, mock backend), metadata parsing on synthetic headers, CLI list/inspect on real files, and load/unload error paths through real llama.cpp output. What still needs a user-supplied GGUF (~1B Q4_K_M): the ignored integration test (`FALCON_TEST_MODEL=/path/to/model.gguf cargo test -p falcon-models -- --ignored`) and a successful `falcon models load` plus `falcon run` on it.
+Discover, inspect, load, and unload a real local GGUF model through FALCON: **proven 2026-12-02** with Qwen2.5-0.5B-Instruct Q4_K_M from Hugging Face (491,400,032 bytes, GGUF v3, qwen2, context 32768). `falcon models list` discovers it, `inspect` reads the header, `load` loads it through llama-cpp and unloads cleanly, and the ignored integration test (`FALCON_TEST_MODEL=... cargo test -p falcon-models -- --ignored`) passes. Real-model testing also caught two bugs, both fixed and covered by tests (see "Corrections").
 
 ## Not done / open
 

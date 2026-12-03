@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-02
 **Author:** FALCON.rs contributors
-**Status:** Adapter complete; end-to-end verification pending a model (see Gate)
+**Status:** Complete, end-to-end verified with a real model 2026-12-02 (see Gate)
 
 ## What was built
 
@@ -112,18 +112,19 @@ falcon backends select --context 4096 --size-mib 512
 
 ## Gate
 
-**Not fully passed yet, honestly.** The adapter, the inference crate
-and the CLI are implemented, compile clean, and unit tests pass. The
-missing-file and fake-file paths are verified end to end through the
-CLI with real llama.cpp output. But "real model -> real prompt -> real
-generated text -> clean unload" is **not proven on this VM**, because
-no GGUF model exists here. That needs a user-supplied model
-(~1B, Q4_K_M as the plan suggests) and then the ignored integration
-test plus a `falcon run` against it.
-
-No benchmark numbers exist yet, so none are claimed here and no
-`benchmarks/phase4-baseline.md` was created. It gets written from
-measured runs once a model is available.
+**Passed 2026-12-02, with a real model.** "Real model -> real prompt
+-> real generated text -> clean unload" is now proven on this VM:
+Qwen2.5-0.5B-Instruct Q4_K_M (491,400,032 bytes), downloaded from
+Hugging Face at the user's request. `falcon run --prompt "The capital
+of France is" --max-tokens 32` returned real generated text
+(" Paris. It is located in the center of the country...") and exited
+0; `falcon models load` / unload work against the same file; the
+ignored integration test
+(`FALCON_TEST_MODEL=... cargo test -p falcon-backends -- --ignored`)
+passes. Measured baseline in `benchmarks/phase4-baseline.md`: load
+0.62 s, ~12.6 tokens/s, peak RSS 605 MiB (debug build, this VM, not
+the target ThinkPad). The baseline file was written from those
+measured runs.
 
 ## Build notes
 

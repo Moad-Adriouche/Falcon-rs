@@ -131,8 +131,10 @@ impl ModelManager {
     }
 
     /// Register a model file by path. Returns its name. A file
-    /// already discovered moves Discovered -> Registered; a file
-    /// already registered is an error.
+    /// already discovered moves Discovered -> Registered. A file
+    /// already registered at the same path is a no-op, so loading a
+    /// model twice works; a different file under the same name, or a
+    /// model mid-load, is an error.
     pub fn register(&mut self, path: &Path) -> Result<String> {
         let name = path
             .file_stem()
@@ -142,13 +144,24 @@ impl ModelManager {
             })?
             .to_string();
         if let Some(record) = self.records.get(&name) {
-            if record.state == ModelState::Discovered {
-                self.set_state(&name, ModelState::Registered);
-                return Ok(name);
+            if record.path != path {
+                return Err(FalconError::Internal(format!(
+                    "model '{name}' is already registered at '{}'",
+                    record.path.display()
+                )));
             }
-            return Err(FalconError::Internal(format!(
-                "model '{name}' is already registered"
-            )));
+            match record.state {
+                ModelState::Discovered => {
+                    self.set_state(&name, ModelState::Registered);
+                }
+                ModelState::Registered | ModelState::Failed | ModelState::Unloaded => {}
+                _ => {
+                    return Err(FalconError::Internal(format!(
+                        "model '{name}' is already registered"
+                    )));
+                }
+            }
+            return Ok(name);
         }
         let name = self.registry.register(path)?;
         let stored = self.registry.get(&name).unwrap();
@@ -368,11 +381,18 @@ mod tests {
         assert_eq!(manager.state("one"), Some(ModelState::Discovered));
         assert_eq!(manager.register(&path).unwrap(), "one");
         assert_eq!(manager.state("one"), Some(ModelState::Registered));
-        // Registering the same file again is an error.
-        assert!(manager.register(&path).is_err());
+        // Registering the same file again is a no-op, so a second
+        // load works; a different file under the same name is an error.
+        assert_eq!(manager.register(&path).unwrap(), "one");
+        let other = dir.path().join("sub").join("one.gguf");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        gguf_file(other.parent().unwrap(), "one.gguf");
+        assert!(manager.register(&other).is_err());
         let backend = manager.load("one", 2048, None, &hardware).unwrap();
         assert_eq!(backend.as_str(), "cpu");
         assert_eq!(manager.state("one"), Some(ModelState::Loaded));
+        // Registering while loaded is an error.
+        assert!(manager.register(&path).is_err());
         manager.begin_generation("one").unwrap();
         assert_eq!(manager.state("one"), Some(ModelState::Running));
         manager.end_generation("one").unwrap();

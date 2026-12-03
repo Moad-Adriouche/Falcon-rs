@@ -73,7 +73,7 @@ mod tests {
                 MetadataValue::String("llama".into()),
             ),
             ("llama.context_length", MetadataValue::U32(8192)),
-            ("general.file_type", MetadataValue::U32(16)),
+            ("general.file_type", MetadataValue::U32(18)),
         ]);
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(&bytes).unwrap();
