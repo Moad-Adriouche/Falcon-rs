@@ -70,6 +70,13 @@ pub fn run(
             window
         )));
     }
+    // Report the count the backend itself tokenized, so callers can
+    // show real prompt usage instead of leaving it blank. This is
+    // the prompt the backend decoded, including the rendered chat
+    // template for chat requests.
+    let _ = tx.send(GenerationEvent::PromptTokens {
+        count: prompt_tokens.len() as u32,
+    });
     let deadline = req.timeout.map(|t| Instant::now() + t);
     if stopped(req, deadline) {
         let _ = tx.send(GenerationEvent::Cancelled {

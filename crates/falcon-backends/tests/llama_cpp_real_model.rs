@@ -40,6 +40,9 @@ fn load_generate_unload_real_model() {
     while let Some(event) = stream.next() {
         match event {
             GenerationEvent::Token(piece) => text.push_str(&piece),
+            GenerationEvent::PromptTokens { count } => {
+                assert!(count > 0, "prompt token count was zero")
+            }
             GenerationEvent::Finished { .. } => finished = true,
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
         }

@@ -10,6 +10,10 @@ use crate::streaming::drain_controlled;
 pub struct GeneratedText {
     pub text: String,
     pub tokens_generated: u32,
+    /// Tokens the backend counted in the prompt, from its own
+    /// tokenization. `None` when the backend reports none: the
+    /// count is unknown, never guessed.
+    pub prompt_tokens: Option<u32>,
     /// False when the stream ended without a `Finished` event, e.g.
     /// the backend failed mid-generation. The text is still whatever
     /// arrived before that.

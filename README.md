@@ -6,11 +6,11 @@ Principles: **SPEED, EFFICIENCY, RELIABILITY.**
 
 FALCON is an inference *orchestrator*, not a new transformer kernel library and not a GUI for llama.cpp or Ollama. It owns hardware discovery, backend selection, model lifecycle, inference orchestration, memory accounting, workload scheduling, API exposure, and performance monitoring. The mathematics of inference live in a backend (first candidate: llama.cpp via `llama-cpp-2`, Phase 4), behind a stable trait, so a backend can be swapped without a rewrite.
 
-> **Status: Phase 8 - Scheduler and Borrow & Return.**
-> Phases 0-7 are complete; see `docs/PHASE_0_REPORT.md` through `docs/PHASE_7_REPORT.md`.
-> What works now: workspace, core runtime, hardware detection, backend trait + registry + selector, the llama.cpp adapter (`llama-cpp` backend), the inference engine, model lifecycle + registry + GGUF metadata, inference control (cancellation, timeout, chat templates, streaming), memory budgets + reservations + eviction, workload scheduling (queues, priorities, leases, borrow and return), and the CLI (`--version`, `--help`, `doctor`, `hardware`, `backends`, `run`, `chat`, `models`, `memory`, `scheduler`).
-> End-to-end generation (real model, real prompt, real text) is verified on this VM with Qwen2.5-0.5B-Instruct Q4_K_M. See `docs/PHASE_4_REPORT.md` and `docs/PHASE_5_REPORT.md`.
-> What does **not** work yet: the API. No command pretends to do things it cannot.
+> **Status: Phase 9 - Local API.**
+> Phases 0-8 are complete; see `docs/PHASE_0_REPORT.md` through `docs/PHASE_8_REPORT.md`.
+> What works now: workspace, core runtime, hardware detection, backend trait + registry + selector, the llama.cpp adapter (`llama-cpp` backend), the inference engine, model lifecycle + registry + GGUF metadata, inference control (cancellation, timeout, chat templates, streaming), memory budgets + reservations + eviction, workload scheduling (queues, priorities, leases, borrow and return), and the local HTTP API (`falcon serve`: `GET /health /v1/models /hardware /runtime /metrics`, `POST /v1/completions /v1/chat/completions /models/load /models/unload`, SSE streaming, admin endpoints behind a bearer token), and the CLI (`--version`, `--help`, `doctor`, `hardware`, `backends`, `run`, `chat`, `models`, `memory`, `scheduler`, `serve`).
+> End-to-end generation (real model, real prompt, real text) is verified on this VM with Qwen2.5-0.5B-Instruct Q4_K_M, over HTTP as well as the CLI. See `docs/PHASE_4_REPORT.md` and `docs/PHASE_9_REPORT.md`.
+> What does **not** work yet: GPU acceleration (Phase 10), telemetry and measured performance (Phase 11), and distribution (Phase 12). No command pretends to do things it cannot.
 
 ## Target
 
@@ -47,6 +47,8 @@ cargo run -p falcon-cli -- models load <name>
 cargo run -p falcon-cli -- models unload <name>
 cargo run -p falcon-cli -- memory estimate --model /path/to/model.gguf
 cargo run -p falcon-cli -- memory status
+cargo run -p falcon-cli -- serve
+cargo run -p falcon-cli -- serve --port 8080
 ```
 
 `doctor` loads and validates the config, initialises logging and the runtime, then shuts it down cleanly, and reports the result. It does not claim hardware or inference capability.
@@ -65,13 +67,14 @@ falcon/
 │   ├── falcon-inference/       # engine, request validation, generation
 │   ├── falcon-models/          # lifecycle, registry, GGUF metadata
 │   ├── falcon-memory/          # estimation, reservations, budgets, eviction
-│   └── falcon-scheduler/       # queues, priorities, leases, borrow and return
+│   ├── falcon-scheduler/       # queues, priorities, leases, borrow and return
+│   └── falcon-api/             # axum server, routes, SSE streaming
 ├── apps/
 │   └── falcon-cli/             # falcon CLI
 └── docs/                       # architecture, plan, phase reports
 ```
 
-More crates (`falcon-api`, `falcon-telemetry`) get added when their phase starts - not before. See `docs/ARCHITECTURE.md`.
+More crates (`falcon-telemetry`) get added when their phase starts - not before. See `docs/ARCHITECTURE.md`.
 
 ## Licence
 

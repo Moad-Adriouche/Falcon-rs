@@ -25,6 +25,7 @@ pub fn drain_controlled(
     let deadline = timeout.map(|t| Instant::now() + t);
     let mut text = String::new();
     let mut tokens_generated = 0;
+    let mut prompt_tokens = None;
     let mut finished = false;
     let mut cancelled = false;
 
@@ -69,6 +70,9 @@ pub fn drain_controlled(
                 text.push_str(&piece);
                 tokens_generated += 1;
             }
+            GenerationEvent::PromptTokens { count } => {
+                prompt_tokens = Some(count);
+            }
             GenerationEvent::Finished { .. } => {
                 finished = true;
                 break;
@@ -91,6 +95,7 @@ pub fn drain_controlled(
     Ok(GeneratedText {
         text,
         tokens_generated,
+        prompt_tokens,
         finished,
         cancelled,
     })
@@ -108,6 +113,21 @@ mod tests {
         }
         drop(tx);
         GenerationStream::new(rx)
+    }
+
+    #[test]
+    fn prompt_token_count_from_the_backend_is_kept() {
+        let mut stream = stream_with(vec![
+            GenerationEvent::PromptTokens { count: 7 },
+            GenerationEvent::Token("Hello".to_string()),
+            GenerationEvent::Finished {
+                tokens_generated: 1,
+            },
+        ]);
+        let out = drain_controlled(&mut stream, &[], None, None).unwrap();
+        assert_eq!(out.prompt_tokens, Some(7));
+        assert_eq!(out.tokens_generated, 1);
+        assert!(out.finished);
     }
 
     #[test]

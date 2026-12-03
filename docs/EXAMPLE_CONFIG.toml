@@ -12,6 +12,10 @@
 # unless you understand the exposure (Phase 9).
 host = "127.0.0.1"
 port = 8080
+# Bearer token for the admin endpoints (/models/load,
+# /models/unload), D-06. When unset, the server generates one
+# at startup and prints it once to stderr.
+# admin_token = "a-long-random-token-here"
 
 [memory]
 # Optional hard cap on RAM FALCON may reserve, in bytes.

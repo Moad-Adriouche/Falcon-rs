@@ -1,0 +1,252 @@
+//! API errors: every failure is an HTTP status plus a JSON error
+//! body, never a bare status or a stack trace. Internal paths are
+//! redacted from messages before they leave the server.
+
+use std::path::{Path, PathBuf};
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use falcon_core::FalconError;
+use serde_json::json;
+
+/// One API failure, mapped to a status and a JSON body.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    status: StatusCode,
+    kind: &'static str,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    pub fn new(
+        status: StatusCode,
+        kind: &'static str,
+        code: &'static str,
+        message: String,
+    ) -> Self {
+        Self {
+            status,
+            kind,
+            code,
+            message,
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "bad_request",
+            message.into(),
+        )
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "unauthorized",
+            message.into(),
+        )
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "not_found",
+            message.into(),
+        )
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "conflict_error",
+            "conflict",
+            message.into(),
+        )
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable_error",
+            "service_unavailable",
+            message.into(),
+        )
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "internal_error",
+            message.into(),
+        )
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Map a [`FalconError`] to an API error. Messages that name a
+    /// client-side problem (bad request, unknown model, busy model)
+    /// get 4xx; memory pressure gets 503; the rest is a 500.
+    /// Paths in `redact` are replaced before the message is sent.
+    pub fn from_falcon(err: FalconError, redact: &[PathBuf]) -> Self {
+        match &err {
+            FalconError::Memory(_) => Self::unavailable(redact_paths(&err.to_string(), redact)),
+            FalconError::Lifecycle(_) => Self::conflict(redact_paths(&err.to_string(), redact)),
+            FalconError::NotImplemented(_) => Self::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "server_error",
+                "not_implemented",
+                redact_paths(&err.to_string(), redact),
+            ),
+            // Internal errors carry the plain message, without the
+            // "internal error: " prefix: a client mistake reported
+            // as an Internal error (bad prompt, bad sampling) must
+            // not look like a server failure.
+            FalconError::Internal(text) => {
+                let message = redact_paths(text, redact);
+                classify_internal(text, message)
+            }
+            FalconError::Config(_) | FalconError::InvalidConfig { .. } => {
+                Self::internal(redact_paths(&err.to_string(), redact))
+            }
+            FalconError::Io { .. } => Self::internal(redact_paths(&err.to_string(), redact)),
+        }
+    }
+}
+
+/// Sort an internal-error message into a client error when the
+/// text says what the client did wrong, else a 500.
+fn classify_internal(text: &str, message: String) -> ApiError {
+    if text.starts_with("unknown model") {
+        return ApiError::not_found(message);
+    }
+    if text.starts_with("no model is loaded")
+        || text.starts_with("cannot unload model")
+        || text.starts_with("model '")
+        || text.starts_with("cannot unregister model")
+    {
+        return ApiError::conflict(message);
+    }
+    if text.starts_with("prompt must not be empty")
+        || text.starts_with("chat messages must not be empty")
+        || text.starts_with("chat message with role")
+        || text.starts_with("prompt and chat messages cannot both be set")
+        || text.starts_with("max_tokens")
+        || text.starts_with("temperature")
+        || text.starts_with("top_k")
+        || text.starts_with("top_p")
+        || text.starts_with("repeat_penalty")
+        || text.starts_with("timeout must be greater than zero")
+        || text.starts_with("context_limit")
+        || text.starts_with("context overflow")
+    {
+        return ApiError::bad_request(message);
+    }
+    ApiError::internal(message)
+}
+
+/// Replace internal paths in a message with a placeholder, so an
+/// error body never leaks where files live on disk. Only full
+/// paths are replaced: bare words are left alone, so a message
+/// that happens to contain a directory name stays readable.
+pub fn redact_paths(message: &str, redact: &[PathBuf]) -> String {
+    let mut out = message.to_string();
+    for path in redact {
+        let text = path.display().to_string();
+        if !text.is_empty() {
+            out = out.replace(&text, "<path>");
+        }
+    }
+    out
+}
+
+/// Paths that must never appear in an error body: the home
+/// directory and the model directory.
+pub fn redaction_paths(model_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![model_dir.to_path_buf()];
+    if let Some(home) = std::env::var_os("HOME") {
+        paths.push(PathBuf::from(home));
+    }
+    paths
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(json!({
+            "error": {
+                "message": self.message,
+                "type": self.kind,
+                "code": self.code,
+            },
+        }));
+        (self.status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_errors_are_503() {
+        let err = ApiError::from_falcon(FalconError::memory("model needs 2 GiB"), &[]);
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn unknown_model_is_404() {
+        let err = ApiError::from_falcon(
+            FalconError::Internal("unknown model 'foo'".to_string()),
+            &[],
+        );
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn validation_messages_are_400() {
+        let err = ApiError::from_falcon(
+            FalconError::Internal("prompt must not be empty".to_string()),
+            &[],
+        );
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn busy_model_is_409() {
+        let err =
+            ApiError::from_falcon(FalconError::Internal("no model is loaded".to_string()), &[]);
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn other_internal_errors_are_500() {
+        let err = ApiError::from_falcon(
+            FalconError::Internal("selected backend 'x' is not registered".to_string()),
+            &[],
+        );
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn paths_are_redacted_from_messages() {
+        let dir = PathBuf::from("/home/moad/.local/share/falcon/models");
+        let out = redact_paths(
+            "file '/home/moad/.local/share/falcon/models/foo.gguf' is too small",
+            &[dir],
+        );
+        assert!(!out.contains("/home/moad"));
+        assert!(out.contains("<path>/foo.gguf"));
+    }
+}

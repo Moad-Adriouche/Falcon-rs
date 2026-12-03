@@ -67,6 +67,30 @@ impl MemoryManager {
         self.book.reserve(owner, &estimate, snapshot, &self.config)
     }
 
+    /// Reserve the estimate minus memory the caller already holds
+    /// for this model (a loaded model's weights a workload reuses).
+    /// The credit is clamped at the estimate, so the net is never
+    /// negative; a workload on an already-loaded model with the
+    /// same estimate reserves nothing extra. The net is still
+    /// checked against the budget, so a workload whose true need
+    /// does not fit is refused.
+    pub fn reserve_with_credit(
+        &self,
+        owner: &str,
+        inputs: &EstimateInputs,
+        snapshot: &MemorySnapshot,
+        credit_ram_bytes: u64,
+        credit_vram_bytes: u64,
+    ) -> Result<Reservation> {
+        let estimate = estimate(inputs);
+        let ram_bytes = estimate.ram_bytes.saturating_sub(credit_ram_bytes);
+        let vram_bytes = estimate
+            .vram_bytes
+            .map(|v| v.saturating_sub(credit_vram_bytes));
+        self.book
+            .reserve_bytes(owner, ram_bytes, vram_bytes, snapshot, &self.config)
+    }
+
     /// Whether the VRAM part of an estimate was actually checked.
     pub fn vram_check(&self, estimate: &MemoryEstimate, snapshot: &MemorySnapshot) -> VramCheck {
         self.book.vram_check(estimate, snapshot)
@@ -149,6 +173,40 @@ mod tests {
         let snap = MemoryManager::snapshot(&profile());
         let err = manager
             .reserve("a", &inputs(500 * 1024 * 1024), &snap)
+            .unwrap_err();
+        assert!(err.to_string().contains("insufficient memory"));
+        assert_eq!(manager.reservation_count(), 0);
+    }
+
+    #[test]
+    fn reserve_with_credit_counts_only_the_net_bytes() {
+        let manager = MemoryManager::new(MemoryConfig::default());
+        let snap = MemoryManager::snapshot(&profile());
+        // A 300 MiB model estimates 364 MiB (weights + overhead).
+        // Crediting the 364 MiB already held for it reserves nothing.
+        let res = manager
+            .reserve_with_credit("a", &inputs(300 * 1024 * 1024), &snap, 364 * 1024 * 1024, 0)
+            .unwrap();
+        assert_eq!(res.ram_bytes, 0);
+        assert_eq!(manager.reserved_ram(), 0);
+        // A smaller credit leaves only the difference.
+        let res = manager
+            .reserve_with_credit("b", &inputs(300 * 1024 * 1024), &snap, 100 * 1024 * 1024, 0)
+            .unwrap();
+        assert_eq!(res.ram_bytes, 264 * 1024 * 1024);
+        assert_eq!(manager.reserved_ram(), 264 * 1024 * 1024);
+    }
+
+    #[test]
+    fn reserve_with_credit_still_refuses_what_does_not_fit() {
+        let mut config = MemoryConfig::default();
+        config.max_ram_bytes = Some(100 * 1024 * 1024);
+        let manager = MemoryManager::new(config);
+        let snap = MemoryManager::snapshot(&profile());
+        // 500 MiB model, 364 MiB credited: 200 MiB net still does
+        // not fit in a 100 MiB budget.
+        let err = manager
+            .reserve_with_credit("a", &inputs(500 * 1024 * 1024), &snap, 364 * 1024 * 1024, 0)
             .unwrap_err();
         assert!(err.to_string().contains("insufficient memory"));
         assert_eq!(manager.reservation_count(), 0);

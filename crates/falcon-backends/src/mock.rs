@@ -347,6 +347,9 @@ mod tests {
         while let Some(event) = stream.next() {
             match event {
                 GenerationEvent::Token(t) => tokens.push(t),
+                GenerationEvent::PromptTokens { .. } => {
+                    panic!("mock backend sends no prompt count")
+                }
                 GenerationEvent::Finished { tokens_generated } => {
                     assert_eq!(tokens_generated, 3);
                 }
@@ -377,6 +380,9 @@ mod tests {
         while let Some(event) = stream.next() {
             match event {
                 GenerationEvent::Token(_) => tokens += 1,
+                GenerationEvent::PromptTokens { .. } => {
+                    panic!("mock backend sends no prompt count")
+                }
                 GenerationEvent::Finished { .. } => panic!("cancelled request finished"),
                 GenerationEvent::Cancelled { tokens_generated } => {
                     cancelled = true;

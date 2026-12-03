@@ -46,6 +46,11 @@ pub struct ApiConfig {
     /// Bind port. Must be 1..=65535.
     #[serde(default = "default_api_port")]
     pub port: u16,
+    /// Bearer token for the admin endpoints (`/models/load`,
+    /// `/models/unload`), D-06. When unset, the server generates
+    /// one at startup and prints it once to stderr. Never logged.
+    #[serde(default)]
+    pub admin_token: Option<String>,
 }
 
 fn default_api_host() -> String {
@@ -61,6 +66,7 @@ impl Default for ApiConfig {
         Self {
             host: default_api_host(),
             port: default_api_port(),
+            admin_token: None,
         }
     }
 }
@@ -180,6 +186,15 @@ impl FalconConfig {
                 "must not be empty",
                 source.map(Path::to_path_buf),
             ));
+        }
+        if let Some(token) = &self.api.admin_token {
+            if token.trim().is_empty() {
+                return Err(FalconError::invalid_config(
+                    "api.admin_token",
+                    "must not be empty when set",
+                    source.map(Path::to_path_buf),
+                ));
+            }
         }
         if self.memory.os_headroom_bytes == 0 {
             return Err(FalconError::invalid_config(

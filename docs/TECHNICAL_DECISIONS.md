@@ -41,9 +41,42 @@
 
 **Decided in Phase 5:** model directory default is `~/.local/share/falcon/models` (XDG data dir), overridable via config `model_dir`. It was already the default in `falcon-core` since Phase 1; Phase 5 confirmed it and the registry file lives next to it at `~/.local/share/falcon/registry.toml`.
 
-### D-06 - API admin-endpoint auth - **Open, must be decided before Phase 9**
+### D-06 - API admin-endpoint auth - **Decided in Phase 9**
 
-Localhost-only binding is a mitigation, not authentication: any local process can call `/models/load`. Options: (a) localhost-only and document the risk; (b) a per-install bearer token in the config file, required for admin endpoints; (c) a Unix socket with filesystem permissions instead of TCP. Recommendation: (b) or (c); (a) alone is insufficient once FALCON is "regular use" software (Phase 12). No decision needed in Phase 1.
+**Decision:** (b) a per-install bearer token, required for the
+admin endpoints (`POST /models/load`, `POST /models/unload`).
+Read endpoints (`/health`, `/v1/models`, `/hardware`,
+`/runtime`, `/metrics`) and generation endpoints
+(`/v1/completions`, `/v1/chat/completions`) need no token:
+reading state and generating text are what a local app is for;
+loading and unloading models changes shared state and reserves
+large amounts of memory, so those two stay behind the token.
+
+**Token source:** `api.admin_token` in the config file when set;
+otherwise the server generates a random token at startup (24
+bytes from `/dev/urandom`, hex), prints it once to stderr at
+startup, and keeps it in memory only. It is never written to
+disk by the server and never logged again. A missing or wrong
+token gets 401 with a JSON error body; the token is compared
+without leaking timing through a short-circuit string compare.
+
+**Why not (a) localhost-only:** any local process could load or
+unload models, which is a real denial-of-service on a 16 GiB
+machine (one bad load reserves gigabytes). Binding to
+127.0.0.1 stays as the first layer, but it is a boundary, not
+authentication.
+
+**Why not (c) Unix socket:** it would break plain `curl`
+clients and the OpenAI-shaped tooling the API is meant to
+serve, for no gain on a single-user Linux machine where the
+token already lives in the user's own config file.
+
+**Limits, stated plainly:** the token is a shared secret for a
+local server, not a user system; there is no per-client
+identity, no rotation, and no TLS (localhost only, so traffic
+never leaves the machine). If the server ever binds a
+non-localhost address, this decision must be revisited before
+that ships.
 
 ### D-07 - Telemetry storage - **Open, Phase 11**
 

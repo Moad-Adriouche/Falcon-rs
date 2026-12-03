@@ -278,6 +278,15 @@ impl Default for GenerationRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationEvent {
     Token(String),
+    /// How many tokens the backend counted in the prompt, from its
+    /// own tokenization of the prompt it actually processed. Sent
+    /// once, before the first token. Backends without a tokenizer
+    /// send nothing, and the count stays unknown rather than made
+    /// up. For chat requests the backend counts the rendered
+    /// prompt, not the raw messages.
+    PromptTokens {
+        count: u32,
+    },
     Finished {
         tokens_generated: u32,
     },

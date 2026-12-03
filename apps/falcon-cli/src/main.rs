@@ -104,6 +104,18 @@ enum Commands {
         #[command(subcommand)]
         action: SchedulerCommands,
     },
+
+    /// Start the local HTTP API (Phase 9). Binds localhost by
+    /// default; admin endpoints need the bearer token printed at
+    /// startup or set in the config. Runs until Ctrl-C.
+    Serve {
+        /// Bind address. Overrides the config file.
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// Bind port. Overrides the config file.
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -250,6 +262,7 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Models { action }) => models(cli.config.as_deref(), action),
         Some(Commands::Memory { action }) => memory(cli.config.as_deref(), action),
         Some(Commands::Scheduler { action }) => scheduler(cli.config.as_deref(), action),
+        Some(Commands::Serve { host, port }) => serve(cli.config.as_deref(), host, port),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -264,7 +277,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 8 - scheduler and borrow and return");
+    println!("  status:  Phase 9 - local API");
     println!();
 
     // 1. Configuration.
@@ -309,7 +322,7 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     );
     println!();
     println!("doctor: OK - no problems found.");
-    println!("note: the API is not implemented yet (Phase 9).");
+    println!("note: the API runs with `falcon serve` (Phase 9).");
     Ok(())
 }
 
@@ -864,11 +877,28 @@ fn scheduler(config_path: Option<&std::path::Path>, action: SchedulerCommands) -
             );
             println!("  models loaded:      {}", status.models_loaded);
             println!(
-                "note: a one-shot CLI process holds no workloads; the scheduler runs in the API in Phase 9."
+                "note: a one-shot CLI process holds no workloads; the scheduler runs live in the API (`falcon serve`)."
             );
             Ok(())
         }
     }
+}
+
+fn serve(
+    config_path: Option<&std::path::Path>,
+    host: Option<String>,
+    port: Option<u16>,
+) -> Result<()> {
+    let mut config = load_config(config_path)?;
+    if let Some(host) = host {
+        config.api.host = host;
+    }
+    if let Some(port) = port {
+        config.api.port = port;
+    }
+    config.validate(None)?;
+    init_logging(&config.logging.level)?;
+    falcon_api::run_server(config)
 }
 
 fn yes_no(value: bool) -> &'static str {

@@ -81,6 +81,7 @@ pub enum Admission {
 #[derive(Debug, Clone)]
 struct LoadedModel {
     ram_bytes: u64,
+    vram_bytes: u64,
     reservation: Option<ReservationId>,
     last_used: Option<Instant>,
 }
@@ -215,10 +216,25 @@ impl Scheduler {
             {
                 continue;
             }
-            match self
-                .memory
-                .reserve(&candidate.model, &candidate.estimate, &self.snapshot)
-            {
+            // A workload on a model that is already loaded reuses
+            // the loaded reservation: only the estimate above what
+            // is already held is reserved, so the weights are not
+            // counted twice. A workload on an unloaded model
+            // credits nothing and reserves the full estimate.
+            let (credit_ram, credit_vram) = self
+                .loaded
+                .get(&candidate.model)
+                .map(|m| (m.ram_bytes, m.vram_bytes))
+                .unwrap_or((0, 0));
+            let estimate = falcon_memory::estimate(&candidate.estimate);
+            let needed = estimate.ram_bytes.saturating_sub(credit_ram);
+            match self.memory.reserve_with_credit(
+                &candidate.model,
+                &candidate.estimate,
+                &self.snapshot,
+                credit_ram,
+                credit_vram,
+            ) {
                 Ok(reservation) => {
                     let workload = self.queue.remove(id).unwrap();
                     let lease = self.leases.acquire(
@@ -237,7 +253,6 @@ impl Scheduler {
                         self.fail_queued(id, &e.to_string());
                         return Admission::None;
                     }
-                    let needed = candidate.estimated_ram_bytes();
                     let free = self.free_ram_bytes();
                     let shortfall = needed.saturating_sub(free);
                     let names = self.eviction_for(shortfall);
@@ -306,11 +321,12 @@ impl Scheduler {
             )));
         }
         let reservation = self.memory.reserve(model, estimate, &self.snapshot)?;
-        let ram_bytes = falcon_memory::estimate(estimate).ram_bytes;
+        let estimated = falcon_memory::estimate(estimate);
         self.loaded.insert(
             model.to_string(),
             LoadedModel {
-                ram_bytes,
+                ram_bytes: estimated.ram_bytes,
+                vram_bytes: estimated.vram_bytes.unwrap_or(0),
                 reservation: Some(reservation.id),
                 last_used: None,
             },
@@ -729,6 +745,55 @@ mod tests {
         // Now idle again, eviction may name it.
         assert_eq!(s.eviction_for(100 * 1024 * 1024), vec!["idle".to_string()]);
         assert!(s.note_unloaded("idle"));
+    }
+
+    #[test]
+    fn loaded_model_plus_running_generation_reserves_once() {
+        // 2 GiB cap. A loaded 300 MiB model estimates 364 MiB
+        // (weights + overhead, context 0 in this test); a workload
+        // on it with the same estimate used to reserve another
+        // 364 MiB. Now the workload credits the loaded reservation,
+        // so the total stays at 364 MiB.
+        let mut s = scheduler_with_cap(2 * 1024 * 1024 * 1024);
+        s.note_loaded("a", &inputs(300 * 1024 * 1024)).unwrap();
+        assert_eq!(s.reserved_ram(), 364 * 1024 * 1024);
+        let id = s.submit(workload("a", Priority::Normal, 300 * 1024 * 1024));
+        let lease = match s.admit_next_at(now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, id);
+        assert_eq!(s.reserved_ram(), 364 * 1024 * 1024);
+        assert_eq!(s.status().reservation_count, 2);
+        s.complete(lease.id, WorkloadOutcome::Completed).unwrap();
+        // The workload reservation is gone; the loaded one remains.
+        assert_eq!(s.reserved_ram(), 364 * 1024 * 1024);
+        assert!(s.note_unloaded("a"));
+        assert_eq!(s.reserved_ram(), 0);
+    }
+
+    #[test]
+    fn workload_on_a_loaded_model_still_fails_when_it_truly_does_not_fit() {
+        // 500 MiB cap, loaded 300 MiB model (364 MiB held). A
+        // workload on the same model with a 900 MiB file estimates
+        // 964 MiB, 600 MiB above what is held; only 136 MiB is
+        // free, and evicting the loaded model itself cannot cover
+        // the gap, so the workload fails with the memory reason.
+        let mut s = scheduler_with_cap(500 * 1024 * 1024);
+        s.note_loaded("a", &inputs(300 * 1024 * 1024)).unwrap();
+        let id = s.submit(workload("a", Priority::Normal, 900 * 1024 * 1024));
+        assert!(matches!(s.admit_next_at(now()), Admission::None));
+        assert_eq!(s.workload_state(id), Some(WorkloadState::Failed));
+        assert!(
+            s.workload(id)
+                .unwrap()
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("insufficient memory")
+        );
+        // The loaded reservation is untouched by the failure.
+        assert_eq!(s.reserved_ram(), 364 * 1024 * 1024);
     }
 
     #[test]

@@ -57,13 +57,36 @@ impl ReservationBook {
         snapshot: &MemorySnapshot,
         config: &falcon_core::config::MemoryConfig,
     ) -> Result<Reservation> {
+        self.reserve_bytes(
+            owner,
+            estimate.ram_bytes,
+            estimate.vram_bytes,
+            snapshot,
+            config,
+        )
+    }
+
+    /// Check explicit byte counts against the budgets, then record
+    /// the reservation. This is what `reserve` does after reading
+    /// the numbers off an estimate; callers that already hold part
+    /// of the memory (a loaded model a workload reuses) reserve
+    /// only the net bytes here, so the held part is not counted
+    /// twice.
+    pub fn reserve_bytes(
+        &self,
+        owner: &str,
+        ram_bytes: u64,
+        vram_bytes: Option<u64>,
+        snapshot: &MemorySnapshot,
+        config: &falcon_core::config::MemoryConfig,
+    ) -> Result<Reservation> {
         let ram_budget = RamBudget::from_snapshot(snapshot, config);
         let vram_budget = VramBudget::from_snapshot(snapshot, config);
         let mut reservations = self.reservations.lock().unwrap();
         let reserved_ram: u64 = reservations.values().map(|r| r.ram_bytes).sum();
         let reserved_vram: u64 = reservations.values().map(|r| r.vram_bytes).sum();
-        ram_budget.check(estimate.ram_bytes, reserved_ram)?;
-        if let Some(vram) = estimate.vram_bytes {
+        ram_budget.check(ram_bytes, reserved_ram)?;
+        if let Some(vram) = vram_bytes {
             if let Some(budget) = vram_budget {
                 budget.check(vram, reserved_vram)?;
             }
@@ -73,8 +96,8 @@ impl ReservationBook {
         let reservation = Reservation {
             id: ReservationId(*next),
             owner: owner.to_string(),
-            ram_bytes: estimate.ram_bytes,
-            vram_bytes: estimate.vram_bytes.unwrap_or(0),
+            ram_bytes,
+            vram_bytes: vram_bytes.unwrap_or(0),
         };
         reservations.insert(reservation.id, reservation.clone());
         Ok(reservation)

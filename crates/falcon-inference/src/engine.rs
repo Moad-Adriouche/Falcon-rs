@@ -3,8 +3,8 @@
 //! the CLI and (later) the API never touch a backend directly.
 
 use falcon_backends::{
-    BackendId, BackendRegistry, ChatMessage, GenerationRequest, ModelHandle, ModelRequirements,
-    ModelSpec, SelectionRequest, WorkloadKind, default_registry, select,
+    BackendId, BackendRegistry, ChatMessage, GenerationRequest, GenerationStream, ModelHandle,
+    ModelRequirements, ModelSpec, SelectionRequest, WorkloadKind, default_registry, select,
 };
 use falcon_core::{FalconError, Result};
 use falcon_hardware::HardwareProfile;
@@ -197,6 +197,55 @@ impl InferenceEngine {
         self.generate(&req)
     }
 
+    /// Start a generation and hand the caller the live token
+    /// stream, instead of draining it here. The caller drains the
+    /// stream (for example, the API forwards tokens as SSE) and
+    /// then calls `record_generated` with the tokens that actually
+    /// arrived, so the context window stays honest. The model
+    /// stays loaded, and the caller must not start another
+    /// generation on this engine until the stream is done: the
+    /// API holds the engine lock for the whole drain, and the
+    /// scheduler admits one generation per model at a time.
+    pub fn generate_stream(&mut self, req: &GenerationRequest) -> Result<GenerationStream> {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or_else(|| FalconError::Internal("no model is loaded".to_string()))?;
+        validate_request(req, loaded.context_tokens)?;
+        self.window.try_reserve(0, req.max_tokens)?;
+        let backend = self.registry.get_mut(&loaded.backend_id).ok_or_else(|| {
+            FalconError::Internal(format!(
+                "loaded backend '{}' is not registered",
+                loaded.backend_id
+            ))
+        })?;
+        backend.generate(loaded.handle, req)
+    }
+
+    /// Streaming form of `generate_chat`: same template rules,
+    /// returns the live stream instead of the drained text.
+    pub fn generate_chat_stream(
+        &mut self,
+        messages: &[ChatMessage],
+        base: &GenerationRequest,
+    ) -> Result<GenerationStream> {
+        validate_chat_messages(messages)?;
+        if !base.prompt.trim().is_empty() {
+            return Err(FalconError::Internal(
+                "prompt and chat messages cannot both be set".to_string(),
+            ));
+        }
+        let mut req = base.clone();
+        req.chat_messages = messages.to_vec();
+        self.generate_stream(&req)
+    }
+
+    /// Record tokens a streamed generation actually produced.
+    /// Call once, when the stream ends, with the drained count.
+    pub fn record_generated(&mut self, tokens: u32) {
+        self.window.record_generated(tokens);
+    }
+
     /// Unload the current model, if any. Never errors when nothing
     /// is loaded. The reservation is released whether the backend
     /// unload succeeds or not: the model is gone either way, and
@@ -291,6 +340,39 @@ mod tests {
         engine.unload().unwrap();
         assert!(!engine.is_loaded());
         assert!(engine.shutdown().is_ok());
+    }
+
+    #[test]
+    fn generate_stream_yields_tokens_and_records_them() {
+        use crate::streaming::drain_controlled;
+
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let mut stream = engine
+            .generate_stream(&GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        let out = drain_controlled(&mut stream, &[], None, None).unwrap();
+        assert_eq!(out.text, "Hello from");
+        assert!(out.finished);
+        engine.record_generated(out.tokens_generated);
+        assert_eq!(engine.context_window().used_tokens(), 2);
+        engine.unload().unwrap();
     }
 
     #[test]
@@ -409,6 +491,41 @@ mod tests {
         assert_eq!(out.text, "Hello from");
         assert!(out.finished);
         assert!(engine.is_loaded());
+        engine.unload().unwrap();
+    }
+
+    #[test]
+    fn chat_stream_yields_tokens_like_chat_generation() {
+        use crate::streaming::drain_controlled;
+
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let mut stream = engine
+            .generate_chat_stream(
+                &[ChatMessage::user("hi")],
+                &GenerationRequest {
+                    max_tokens: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let out = drain_controlled(&mut stream, &[], None, None).unwrap();
+        assert_eq!(out.text, "Hello from");
+        assert!(out.finished);
+        engine.record_generated(out.tokens_generated);
+        assert_eq!(engine.context_window().used_tokens(), 2);
         engine.unload().unwrap();
     }
 
