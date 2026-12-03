@@ -252,6 +252,7 @@ dependencies = [
  "falcon-core",
  "falcon-hardware",
  "falcon-inference",
+ "falcon-memory",
  "falcon-models",
  "serde_json",
  "tracing",
@@ -295,12 +296,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "falcon-memory"
+version = "0.1.0"
+dependencies = [
+ "falcon-core",
+ "falcon-hardware",
+]
+
+[[package]]
 name = "falcon-models"
 version = "0.1.0"
 dependencies = [
  "falcon-backends",
  "falcon-core",
  "falcon-hardware",
+ "falcon-memory",
  "gguf-rs-lib",
  "serde",
  "tempfile",

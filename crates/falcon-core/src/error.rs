@@ -36,6 +36,12 @@ pub enum FalconError {
     #[error("invalid lifecycle transition: {0}")]
     Lifecycle(String),
 
+    /// A load was refused because it does not fit the configured
+    /// memory budget. The message names the numbers, so the caller
+    /// can tell a too-small budget from a too-large model.
+    #[error("insufficient memory: {0}")]
+    Memory(String),
+
     /// A feature that is not implemented yet. Fails loudly instead
     /// of pretending to work.
     #[error("not implemented: {0}")]
@@ -69,6 +75,11 @@ impl FalconError {
     pub fn lifecycle(message: impl Into<String>) -> Self {
         Self::Lifecycle(message.into())
     }
+
+    /// Build a [`FalconError::Memory`] from a message.
+    pub fn memory(message: impl Into<String>) -> Self {
+        Self::Memory(message.into())
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +111,13 @@ mod tests {
             err.to_string(),
             "invalid lifecycle transition: already running"
         );
+    }
+
+    #[test]
+    fn memory_error_names_the_shortage() {
+        let err = FalconError::memory("model needs 2.00 GiB RAM, budget allows 1.00 GiB");
+        assert!(err.to_string().starts_with("insufficient memory: "));
+        assert!(matches!(err, FalconError::Memory(_)));
     }
 
     #[test]

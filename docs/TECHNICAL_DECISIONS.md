@@ -57,6 +57,37 @@ Metrics are in-memory counters/ring buffers initially; persistence (if any) is d
 
 **Chat templates:** the backend renders conversations through the model's own template (`llama-cpp-2`: `chat_template(None)` + `apply_chat_template`, add_assistant true). FALCON invents no template. A model with no template fails the request with a clear error, and the model stays loaded. Prompt and chat messages are mutually exclusive in validation; the mock backend joins turns as plain lines for tests only and never claims that is a template.
 
+### D-10 - Phase 7 memory management - **Decided 2026-12-03**
+
+**Estimates:** every load estimate is labelled as an estimate and
+records its inputs (file size, architecture, quantization,
+context, batch, offload). File size is exact; KV cache (default
+128 KiB per token), backend overhead (64 MiB) and the compute
+scratch buffer (4 KiB per batch token) are documented
+assumptions, deliberately conservative for small CPU models. The
+real Qwen2.5-0.5B needs about 84 KiB of KV per token, so the
+default overestimates it.
+
+**Budgets:** usable RAM is total RAM minus OS headroom, where the
+headroom is the larger of the configured value and 10% of total
+RAM, capped by `max_ram_bytes` when set. The live `available`
+figure is recorded for diagnostics, not used as the budget,
+because it moves with other processes. VRAM is budgeted only
+when the total is known; an integrated GPU with unknown VRAM is
+never capped by a guessed number, and shared system memory is
+never reported as VRAM.
+
+**Reservations:** accounting records only, not pinned memory. The
+book holds one lock across check-and-insert, so concurrent
+reservations cannot over-commit. A reservation is released on
+unload and on load failure; a load that does not fit is refused
+before the backend sees the model, and the model record goes to
+Failed with the reason kept.
+
+**Eviction:** pure policy (manual, inactive, LRU, memory
+pressure). A Running model is never evicted. Phase 7 defines the
+policies; Phase 8 wires them into scheduling.
+
 ### D-08 - API server language: Rust, not Go - **Decided 2026-12-02**
 
 **Decision:** The Phase 9 API server stays Rust (`axum` + `tokio`, per D-01). Go was proposed and evaluated, and rejected for this project.

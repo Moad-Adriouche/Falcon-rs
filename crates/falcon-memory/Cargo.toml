@@ -1,0 +1,11 @@
+[package]
+name = "falcon-memory"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FALCON.rs memory management: estimation, reservations, budgets, eviction"
+
+[dependencies]
+falcon-core = { path = "../falcon-core", version = "0.1.0" }
+falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }

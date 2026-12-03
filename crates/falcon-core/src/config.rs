@@ -73,9 +73,25 @@ pub struct MemoryConfig {
     /// `None` means "no explicit cap beyond the OS headroom rule".
     #[serde(default)]
     pub max_ram_bytes: Option<u64>,
+    /// Optional hard cap on VRAM FALCON may reserve, in bytes.
+    /// `None` means "no explicit cap". Only checked when the total
+    /// VRAM is known; an integrated GPU with unknown VRAM is never
+    /// capped by guessing a number.
+    #[serde(default)]
+    pub max_vram_bytes: Option<u64>,
     /// RAM kept free for the OS, in bytes. Must be > 0.
     #[serde(default = "default_os_headroom_bytes")]
     pub os_headroom_bytes: u64,
+}
+
+impl MemoryConfig {
+    /// Effective OS headroom for a machine with `total_bytes` of
+    /// RAM: the larger of the configured headroom and 10% of total
+    /// RAM. The 10% floor is the plan's proposal; the configured
+    /// value is a minimum, never a reduction.
+    pub fn os_headroom_for(&self, total_bytes: u64) -> u64 {
+        self.os_headroom_bytes.max(total_bytes / 10)
+    }
 }
 
 fn default_os_headroom_bytes() -> u64 {
@@ -86,6 +102,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             max_ram_bytes: None,
+            max_vram_bytes: None,
             os_headroom_bytes: default_os_headroom_bytes(),
         }
     }
@@ -183,6 +200,15 @@ impl FalconConfig {
                 return Err(FalconError::invalid_config(
                     "memory.max_ram_bytes",
                     "must be greater than memory.os_headroom_bytes",
+                    source.map(Path::to_path_buf),
+                ));
+            }
+        }
+        if let Some(max) = self.memory.max_vram_bytes {
+            if max == 0 {
+                return Err(FalconError::invalid_config(
+                    "memory.max_vram_bytes",
+                    "must be greater than 0 when set",
                     source.map(Path::to_path_buf),
                 ));
             }
@@ -313,6 +339,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("memory.max_ram_bytes"));
+    }
+
+    #[test]
+    fn os_headroom_is_the_larger_of_config_and_ten_percent() {
+        let config = FalconConfig::default();
+        // 16 GiB total: 10% is about 1.6 GiB, above the 1 GiB default.
+        assert_eq!(
+            config.memory.os_headroom_for(16 * 1024 * 1024 * 1024),
+            1_717_986_918
+        );
+        // 4 GiB total: 10% is 0.4 GiB, the 1 GiB default wins.
+        assert_eq!(
+            config.memory.os_headroom_for(4 * 1024 * 1024 * 1024),
+            1_073_741_824
+        );
+    }
+
+    #[test]
+    fn max_vram_zero_is_rejected() {
+        let err = FalconConfig::from_toml("[memory]\nmax_vram_bytes = 0\n", None).unwrap_err();
+        assert!(err.to_string().contains("memory.max_vram_bytes"));
     }
 
     #[test]

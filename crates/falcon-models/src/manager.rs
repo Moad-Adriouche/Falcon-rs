@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use falcon_backends::{BackendId, BackendRegistry, ModelHandle, ModelSpec};
 use falcon_core::{FalconError, Result};
 use falcon_hardware::HardwareProfile;
+use falcon_memory::{EstimateInputs, MemoryManager, ReservationId};
 
 use crate::formats::identify;
 use crate::loader::ModelLoader;
@@ -64,6 +65,10 @@ pub struct ModelRecord {
 struct LoadedModel {
     backend_id: BackendId,
     handle: ModelHandle,
+    /// Reservation held while the model is loaded; released on
+    /// unload and on load failure. `None` when no memory manager
+    /// is attached.
+    reservation: Option<ReservationId>,
 }
 
 /// Owns the registry, the loader, and the lifecycle of every model.
@@ -72,6 +77,9 @@ pub struct ModelManager {
     records: BTreeMap<String, ModelRecord>,
     loader: ModelLoader,
     loaded: BTreeMap<String, LoadedModel>,
+    /// Memory manager, when attached. Without one, loads run with
+    /// no budget check, as in Phases 5-6.
+    memory: Option<MemoryManager>,
 }
 
 impl ModelManager {
@@ -97,7 +105,18 @@ impl ModelManager {
             records,
             loader: ModelLoader::new(backends),
             loaded: BTreeMap::new(),
+            memory: None,
         }
+    }
+
+    /// Attach a memory manager. Loads from here on reserve memory
+    /// before touching the backend; unloads release it.
+    pub fn set_memory_manager(&mut self, memory: MemoryManager) {
+        self.memory = Some(memory);
+    }
+
+    pub fn memory_manager(&self) -> Option<&MemoryManager> {
+        self.memory.as_ref()
     }
 
     /// Manager with the default backends (llama.cpp as the CPU path).
@@ -232,22 +251,40 @@ impl ModelManager {
         self.set_state(name, ModelState::Loading);
         // Any failure from here on lands the record in Failed,
         // including a file that vanished after registration.
-        let result: Result<(BackendId, ModelHandle)> = (|| {
+        // With a memory manager attached, the load reserves memory
+        // first; a load that does not fit the budget is refused
+        // here, before the backend ever sees the model.
+        let result: Result<(BackendId, ModelHandle, Option<ReservationId>)> = (|| {
+            let mut reservation = None;
+            if let Some(memory) = &self.memory {
+                let inputs = estimate_inputs(&record.path, context_tokens, gpu_layers);
+                let snapshot = MemoryManager::snapshot(hardware);
+                reservation = Some(memory.reserve(&record.name, &inputs, &snapshot)?);
+            }
             let spec = ModelSpec {
                 path: record.path.clone(),
                 format: identify(&record.path)?,
                 context_tokens,
                 gpu_layers,
             };
-            self.loader.load(&spec, hardware)
+            match self.loader.load(&spec, hardware) {
+                Ok((backend_id, handle)) => Ok((backend_id, handle, reservation.map(|r| r.id))),
+                Err(e) => {
+                    if let (Some(memory), Some(res)) = (&self.memory, reservation) {
+                        memory.release(res.id);
+                    }
+                    Err(e)
+                }
+            }
         })();
         match result {
-            Ok((backend_id, handle)) => {
+            Ok((backend_id, handle, reservation)) => {
                 self.loaded.insert(
                     name.to_string(),
                     LoadedModel {
                         backend_id: backend_id.clone(),
                         handle,
+                        reservation,
                     },
                 );
                 self.set_state(name, ModelState::Loaded);
@@ -274,7 +311,15 @@ impl ModelManager {
         }
         self.set_state(name, ModelState::Unloading);
         let loaded = self.loaded.remove(name).unwrap();
-        match self.loader.unload(&loaded.backend_id, loaded.handle) {
+        // The reservation is released whether the backend unload
+        // succeeds or not: the model is gone either way, and
+        // holding budget for a dropped handle would leak it.
+        let reservation = loaded.reservation;
+        let result = self.loader.unload(&loaded.backend_id, loaded.handle);
+        if let (Some(memory), Some(id)) = (&self.memory, reservation) {
+            memory.release(id);
+        }
+        match result {
             Ok(()) => {
                 self.set_state(name, ModelState::Unloaded);
                 Ok(())
@@ -348,6 +393,28 @@ fn invalid_transition(record: &ModelRecord, to: &str) -> FalconError {
         "invalid model transition: {:?} -> {to} for model '{}'",
         record.state, record.name
     ))
+}
+
+/// Build estimate inputs for a load. Metadata is best effort: a
+/// file whose header cannot be read still gets an estimate from its
+/// size and the requested context, so a budget check never depends
+/// on header parsing succeeding.
+fn estimate_inputs(path: &Path, context_tokens: u32, gpu_layers: Option<u32>) -> EstimateInputs {
+    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (architecture, quantization) = match read_metadata(path) {
+        Ok(meta) => (meta.architecture, meta.quantization),
+        Err(_) => (None, None),
+    };
+    EstimateInputs {
+        file_size_bytes,
+        architecture,
+        quantization,
+        context_tokens,
+        batch_tokens: 512,
+        gpu_layers,
+        gpu_offload_fraction: None,
+        kv_bytes_per_token: None,
+    }
 }
 
 #[cfg(test)]
@@ -486,5 +553,54 @@ mod tests {
         assert!(manager.unregister("one").is_err());
         manager.unload("one").unwrap();
         assert!(manager.unregister("one").is_ok());
+    }
+
+    #[test]
+    fn load_with_a_tiny_budget_is_refused_and_keeps_the_error() {
+        use falcon_core::config::MemoryConfig;
+        use falcon_memory::MemoryManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        // A 1 MiB cap is far below the estimate for any load.
+        let mut config = MemoryConfig::default();
+        config.max_ram_bytes = Some(1024 * 1024);
+        manager.set_memory_manager(MemoryManager::new(config));
+        let err = manager.load("one", 2048, None, &hardware).unwrap_err();
+        assert!(err.to_string().contains("insufficient memory"));
+        assert_eq!(manager.state("one"), Some(ModelState::Failed));
+        let record = manager.records().get("one").unwrap();
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("insufficient memory")
+        );
+        assert!(!manager.loaded.contains_key("one"));
+    }
+
+    #[test]
+    fn load_holds_a_reservation_until_unload() {
+        use falcon_memory::MemoryManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        manager.set_memory_manager(MemoryManager::new(
+            falcon_core::config::MemoryConfig::default(),
+        ));
+        manager.load("one", 2048, None, &hardware).unwrap();
+        assert_eq!(manager.memory_manager().unwrap().reservation_count(), 1);
+        assert!(manager.memory_manager().unwrap().reserved_ram() > 0);
+        manager.unload("one").unwrap();
+        assert_eq!(manager.memory_manager().unwrap().reservation_count(), 0);
+        assert_eq!(manager.memory_manager().unwrap().reserved_ram(), 0);
+        // The model loads again after the reservation is freed.
+        manager.load("one", 2048, None, &hardware).unwrap();
+        manager.unload("one").unwrap();
     }
 }

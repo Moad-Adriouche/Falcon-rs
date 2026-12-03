@@ -16,7 +16,11 @@ port = 8080
 [memory]
 # Optional hard cap on RAM FALCON may reserve, in bytes.
 # max_ram_bytes = 8589934592
+# Optional hard cap on VRAM FALCON may reserve, in bytes.
+# Only enforced when the total VRAM is known.
+# max_vram_bytes = 4294967296
 # RAM kept free for the OS, in bytes. Must be > 0.
+# The effective headroom is the larger of this and 10% of total RAM.
 os_headroom_bytes = 1073741824
 
 [logging]

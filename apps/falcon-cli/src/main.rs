@@ -88,6 +88,13 @@ enum Commands {
         #[command(subcommand)]
         action: ModelCommands,
     },
+
+    /// Memory budgets and estimates: what a load would need, and
+    /// what this machine allows. Estimates only, never measurements.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommands,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -113,6 +120,25 @@ struct SamplingArgs {
     /// Wall-clock limit for the generation, in seconds.
     #[arg(long)]
     timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+enum MemoryCommands {
+    /// Estimate the memory a model load would need, from its file
+    /// size and GGUF header. An estimate, not a measurement.
+    Estimate {
+        /// Path to a GGUF model file.
+        #[arg(long, value_name = "PATH")]
+        model: PathBuf,
+        /// Context window in tokens.
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Tokens processed in one batch.
+        #[arg(long, default_value_t = 512)]
+        batch: u32,
+    },
+    /// Show this machine's memory snapshot and FALCON's budgets.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -191,6 +217,7 @@ fn run(cli: Cli) -> Result<()> {
             sampling,
         }) => chat_model(model, system, &user, sampling, context, gpu_layers),
         Some(Commands::Models { action }) => models(cli.config.as_deref(), action),
+        Some(Commands::Memory { action }) => memory(cli.config.as_deref(), action),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -205,7 +232,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 6 - inference control (cancellation, chat templates, streaming)");
+    println!("  status:  Phase 7 - memory management (budgets, reservations, eviction)");
     println!();
 
     // 1. Configuration.
@@ -221,7 +248,17 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     }
     println!("  model_dir: {}", config.model_dir.display());
     println!("  api:       {}:{}", config.api.host, config.api.port);
-    println!("  os headroom: {} bytes", config.memory.os_headroom_bytes);
+    // Memory budget from the live snapshot: total minus the
+    // effective OS headroom, capped by max_ram_bytes when set.
+    let profile = falcon_hardware::detect()?;
+    let snapshot = falcon_memory::MemorySnapshot::from_profile(&profile);
+    let budget = falcon_memory::RamBudget::from_snapshot(&snapshot, &config.memory);
+    println!(
+        "  memory:    {} usable of {} total ({} OS headroom)",
+        falcon_hardware::format_bytes(budget.usable_bytes),
+        falcon_hardware::format_bytes(budget.total_bytes),
+        falcon_hardware::format_bytes(budget.os_headroom_bytes),
+    );
     println!("  log level: {}", config.logging.level);
     println!();
 
@@ -581,6 +618,9 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
             let path = resolve_model_path(&manager, &config.model_dir, &model)?;
             let name = manager.register(&path)?;
             let hardware = falcon_hardware::detect()?;
+            // Loads reserve memory first; a load that does not fit
+            // the budget is refused before the backend sees it.
+            manager.set_memory_manager(falcon_memory::MemoryManager::new(config.memory.clone()));
             let backend = manager.load(&name, context, gpu_layers, &hardware)?;
             println!("loaded '{name}' via backend '{backend}'");
             println!(
@@ -595,6 +635,115 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
             let name = resolve_model_name(&manager, &config.model_dir, &model)?;
             manager.unload(&name)?;
             println!("unloaded '{name}'.");
+            Ok(())
+        }
+    }
+}
+
+fn memory(config_path: Option<&std::path::Path>, action: MemoryCommands) -> Result<()> {
+    use falcon_memory::{EstimateInputs, MemoryManager};
+
+    let config = load_config(config_path)?;
+    match action {
+        MemoryCommands::Estimate {
+            model,
+            context,
+            batch,
+        } => {
+            // Metadata is best effort: a header that cannot be read
+            // still gets an estimate from file size and context.
+            let (architecture, quantization, size) = match falcon_models::read_metadata(&model) {
+                Ok(meta) => (meta.architecture, meta.quantization, meta.size_bytes),
+                Err(_) => (
+                    None,
+                    None,
+                    std::fs::metadata(&model)
+                        .map(|m| m.len())
+                        .map_err(|e| FalconError::Io {
+                            path: Some(model.clone()),
+                            source: e,
+                        })?,
+                ),
+            };
+            let inputs = EstimateInputs {
+                file_size_bytes: size,
+                architecture,
+                quantization,
+                context_tokens: context,
+                batch_tokens: batch,
+                gpu_layers: None,
+                gpu_offload_fraction: None,
+                kv_bytes_per_token: None,
+            };
+            let estimate = MemoryManager::estimate(&inputs);
+            println!("estimate for {}", model.display());
+            println!("  (an estimate, not a measurement)");
+            for component in &estimate.components {
+                println!(
+                    "  {:<17} {}",
+                    component.name,
+                    falcon_hardware::format_bytes(component.bytes)
+                );
+            }
+            println!(
+                "  {:<17} {}",
+                "total RAM",
+                falcon_hardware::format_bytes(estimate.ram_bytes)
+            );
+            match estimate.vram_bytes {
+                Some(bytes) => println!(
+                    "  {:<17} {}",
+                    "total VRAM",
+                    falcon_hardware::format_bytes(bytes)
+                ),
+                None => println!("  total VRAM:     none (CPU-only load)"),
+            }
+            Ok(())
+        }
+        MemoryCommands::Status => {
+            let profile = falcon_hardware::detect()?;
+            let snapshot = MemoryManager::snapshot(&profile);
+            let manager = MemoryManager::new(config.memory.clone());
+            let ram = manager.ram_budget(&snapshot);
+            println!("FALCON.rs memory");
+            println!();
+            println!("Host");
+            println!(
+                "  total RAM:      {}",
+                falcon_hardware::format_bytes(snapshot.total_ram_bytes)
+            );
+            println!(
+                "  available RAM:  {}",
+                falcon_hardware::format_bytes(snapshot.available_ram_bytes)
+            );
+            match snapshot.total_vram_bytes {
+                Some(bytes) => {
+                    println!("  total VRAM:     {}", falcon_hardware::format_bytes(bytes))
+                }
+                None => println!("  total VRAM:     unknown (integrated GPU, not guessed)"),
+            }
+            println!();
+            println!("Budget");
+            println!(
+                "  OS headroom:    {}",
+                falcon_hardware::format_bytes(ram.os_headroom_bytes)
+            );
+            println!(
+                "  usable RAM:     {}",
+                falcon_hardware::format_bytes(ram.usable_bytes)
+            );
+            match manager.vram_budget(&snapshot) {
+                Some(vram) => println!(
+                    "  usable VRAM:    {}",
+                    falcon_hardware::format_bytes(vram.usable_bytes)
+                ),
+                None => println!("  usable VRAM:    unknown total, no VRAM budget"),
+            }
+            println!(
+                "  reserved now:   {} RAM, {} VRAM (this process holds no reservations)",
+                falcon_hardware::format_bytes(manager.reserved_ram()),
+                falcon_hardware::format_bytes(manager.reserved_vram()),
+            );
             Ok(())
         }
     }
