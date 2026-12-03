@@ -14,7 +14,7 @@ pub mod vram;
 
 pub use estimator::{
     DEFAULT_BACKEND_OVERHEAD_BYTES, DEFAULT_COMPUTE_BYTES_PER_TOKEN, DEFAULT_KV_BYTES_PER_TOKEN,
-    EstimateComponent, EstimateInputs, MemoryEstimate, estimate,
+    EstimateComponent, EstimateInputs, MemoryEstimate, estimate, offload_fraction,
 };
 pub use eviction::{EvictableModel, EvictionPolicy, EvictionState, select_for_eviction};
 pub use manager::MemoryManager;

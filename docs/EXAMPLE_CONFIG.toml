@@ -27,6 +27,16 @@ port = 8080
 # The effective headroom is the larger of this and 10% of total RAM.
 os_headroom_bytes = 1073741824
 
+[gpu]
+# Default layers to offload when a load does not name a count.
+# Unset means CPU-only unless the caller asks. 0 forces CPU-only.
+# A positive value offloads that many layers when the build and the
+# machine support it, and falls back to CPU with a warning when
+# they do not (see D-12). The conservative starting point on an
+# integrated GPU is half the model's layers; a discrete GPU with
+# known dedicated VRAM takes all of them.
+# default_layers = 12
+
 [logging]
 # One of: trace, debug, info, warn, error.
 level = "info"

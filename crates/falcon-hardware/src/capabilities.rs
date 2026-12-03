@@ -97,6 +97,9 @@ pub struct GpuCapabilities {
     pub name: String,
     /// PCI address, e.g. `0000:00:02.0`, when it could be determined.
     pub pci_address: Option<String>,
+    /// Kernel driver bound to the device (e.g. `i915`), when sysfs
+    /// reports one. `None` means unknown, not "no driver".
+    pub driver: Option<String>,
     /// Dedicated VRAM in bytes. `None` for integrated/shared-memory
     /// GPUs and whenever the OS does not report it. Shared system
     /// memory is **never** reported here.
@@ -118,6 +121,11 @@ pub struct HardwareProfile {
     /// Zero or more GPUs. Empty means "no GPU found or enumeration
     /// failed", not an error by itself.
     pub gpus: Vec<GpuCapabilities>,
+    /// The Vulkan loader (`libvulkan.so.1`) was found in a standard
+    /// library path. Presence of the loader is not proof of a usable
+    /// GPU: a machine can have the loader and no device, and a
+    /// device with no loader cannot run Vulkan at all.
+    pub vulkan_loader_present: bool,
 }
 
 #[cfg(test)]
@@ -155,6 +163,7 @@ mod tests {
                 swap_used_bytes: 0,
             },
             gpus: vec![],
+            vulkan_loader_present: false,
         };
         let json = serde_json::to_string(&profile).unwrap();
         assert!(json.contains("i5-8350U"));

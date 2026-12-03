@@ -59,6 +59,24 @@ pub fn detect_gpus_from(drm_dir: &Path) -> Vec<GpuCapabilities> {
     gpus
 }
 
+/// Whether the Vulkan loader (`libvulkan.so.1`) exists in a
+/// standard library path. Loader presence is not proof of a usable
+/// GPU, and its absence is not proof of no GPU; it only says
+/// whether a Vulkan build could link and run here.
+pub fn vulkan_loader_present() -> bool {
+    vulkan_loader_present_in(&[
+        Path::new("/usr/lib/x86_64-linux-gnu/libvulkan.so.1"),
+        Path::new("/usr/lib/libvulkan.so.1"),
+        Path::new("/lib/x86_64-linux-gnu/libvulkan.so.1"),
+    ])
+}
+
+/// Testable core: the loader counts as present when any of the
+/// given paths exists.
+fn vulkan_loader_present_in(paths: &[&Path]) -> bool {
+    paths.iter().any(|p| p.exists())
+}
+
 /// Describe one DRM card device. Returns `None` when the PCI
 /// identity cannot be read at all.
 fn describe_card(card_path: &Path) -> Option<GpuCapabilities> {
@@ -79,6 +97,13 @@ fn describe_card(card_path: &Path) -> Option<GpuCapabilities> {
         device_id
     );
 
+    // The `driver` entry is a symlink to the bound kernel driver
+    // (e.g. .../bus/pci/drivers/i915); its last component is the
+    // driver name. A device with no driver bound has no entry.
+    let driver = fs::read_link(pci_dir.join("driver"))
+        .ok()
+        .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()));
+
     // AMD: mem_info_vram_total (dedicated) and mem_info_gtt_total
     // (shared GTT) are real, kernel-reported byte counts. Intel /
     // NVIDIA sysfs does not expose an equivalent, so both stay None.
@@ -89,6 +114,7 @@ fn describe_card(card_path: &Path) -> Option<GpuCapabilities> {
         vendor,
         name,
         pci_address,
+        driver,
         dedicated_memory_bytes,
         shared_memory_bytes,
         apis: Vec::new(),
@@ -187,6 +213,42 @@ mod tests {
         assert_eq!(gpus[0].vendor, GpuVendor::Amd);
         assert_eq!(gpus[0].dedicated_memory_bytes, Some(8_589_934_592));
         assert_eq!(gpus[0].shared_memory_bytes, Some(4_294_967_296));
+    }
+
+    #[test]
+    fn driver_name_is_read_from_the_sysfs_symlink() {
+        let (tmp, drm) = fake_sysfs("0x8086\n", "0x5917\n", &[]);
+        let driver_dir = tmp.path().join("drivers").join("i915");
+        fs::create_dir_all(&driver_dir).unwrap();
+        std::os::unix::fs::symlink(
+            &driver_dir,
+            tmp.path().join("pci").join("0000:00:02.0").join("driver"),
+        )
+        .unwrap();
+        let gpus = detect_gpus_from(&drm);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].driver.as_deref(), Some("i915"));
+    }
+
+    #[test]
+    fn no_driver_symlink_means_unknown_driver() {
+        let (_tmp, drm) = fake_sysfs("0x8086\n", "0x5917\n", &[]);
+        let gpus = detect_gpus_from(&drm);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].driver, None);
+    }
+
+    #[test]
+    fn vulkan_loader_check_reads_the_given_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let loader = tmp.path().join("libvulkan.so.1");
+        let missing = tmp.path().join("nope.so.1");
+        assert!(!vulkan_loader_present_in(&[missing.as_path()]));
+        fs::write(&loader, b"").unwrap();
+        assert!(vulkan_loader_present_in(&[
+            missing.as_path(),
+            loader.as_path()
+        ]));
     }
 
     #[test]

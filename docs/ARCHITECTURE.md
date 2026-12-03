@@ -285,6 +285,29 @@ GET  /metrics
 - Admin endpoints (`/models/load`, `/models/unload`) need a bearer token (D-06): `api.admin_token` in the config, or a token generated at startup and printed once to stderr.
 - HTTP runs on Tokio; generation runs on blocking threads through the scheduler (one generation per model, D-11), so a slow generation never blocks HTTP handling. See `docs/PHASE_9_REPORT.md`.
 
-## 10. Not in the architecture yet
+## 10. GPU acceleration (Phase 10, implemented, not verified on GPU)
+
+- One adapter, two paths: the llama.cpp adapter is the CPU
+  path by default and the Vulkan path when built with the
+  `vulkan` feature (`GGML_VULKAN=ON`). `kind()` stays `Cpu`;
+  offload is a capability, not a second backend (D-12).
+- Layer counts flow as `gpu_layers` through `ModelSpec`,
+  the config (`[gpu] default_layers`), the CLI
+  (`--gpu-layers`), and the API load request. `None` means
+  CPU, `Some(0)` forces CPU. A request the build cannot
+  honour falls back to CPU with a warning, never an error.
+- Offload only moves weights out of RAM when the GPU has
+  known dedicated VRAM. On a shared-memory GPU the weights
+  stay in system RAM and VRAM stays `None`; the layer count
+  for that math comes from the GGUF header
+  (`{arch}.block_count`).
+- Hardware detection reports the bound kernel driver and
+  whether the Vulkan loader is present. Loader presence is
+  not proof of a usable GPU.
+- No GPU inference has run: the build VM has no GPU. The
+  ThinkPad runbook is `docs/GPU_VERIFICATION.md`, and the
+  Phase 10 gate closes only when it runs there.
+
+## 11. Not in the architecture yet
 
 Vision, audio, multimodal execution, continuous batching, prefix caching, speculative decoding, and agent integration (Part VI of the plan) are explicitly post-core. No crate, trait, or config key is created for them now. The backend trait and scheduler are the extension points they will use later; that is enough for now.

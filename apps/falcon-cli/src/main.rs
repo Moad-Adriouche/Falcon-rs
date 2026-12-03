@@ -157,6 +157,9 @@ enum MemoryCommands {
         /// Tokens processed in one batch.
         #[arg(long, default_value_t = 512)]
         batch: u32,
+        /// Layers to offload to the GPU. 0 forces CPU-only.
+        #[arg(long)]
+        gpu_layers: Option<u32>,
     },
     /// Show this machine's memory snapshot and FALCON's budgets.
     Status,
@@ -277,7 +280,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 9 - local API");
+    println!("  status:  Phase 10 - GPU acceleration");
     println!();
 
     // 1. Configuration.
@@ -305,6 +308,15 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
         falcon_hardware::format_bytes(budget.os_headroom_bytes),
     );
     println!("  log level: {}", config.logging.level);
+    println!(
+        "  gpu:       {} detected, Vulkan loader {}",
+        profile.gpus.len(),
+        if profile.vulkan_loader_present {
+            "present"
+        } else {
+            "absent"
+        }
+    );
     println!();
 
     // 2. Logging.
@@ -323,6 +335,9 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!();
     println!("doctor: OK - no problems found.");
     println!("note: the API runs with `falcon serve` (Phase 9).");
+    println!(
+        "note: GPU offload needs a Vulkan build (`--features vulkan`) and a GPU device (Phase 10)."
+    );
     Ok(())
 }
 
@@ -418,6 +433,10 @@ fn hardware(json: bool) -> Result<()> {
             if let Some(pci) = &gpu.pci_address {
                 println!("      PCI: {pci}");
             }
+            match &gpu.driver {
+                Some(driver) => println!("      driver: {driver}"),
+                None => println!("      driver: unknown"),
+            }
             match gpu.dedicated_memory_bytes {
                 Some(bytes) => println!(
                     "      dedicated VRAM: {}",
@@ -434,6 +453,14 @@ fn hardware(json: bool) -> Result<()> {
             }
         }
     }
+    println!(
+        "  Vulkan loader:  {}",
+        if profile.vulkan_loader_present {
+            "present (libvulkan.so.1 found)"
+        } else {
+            "absent (no Vulkan runtime here)"
+        }
+    );
     Ok(())
 }
 
@@ -500,6 +527,15 @@ fn backends(action: Option<BackendCommands>) -> Result<()> {
     }
 }
 
+/// Layer count for a load: the `--gpu-layers` flag wins, then the
+/// `[gpu] default_layers` from the config. `None` stays CPU-only.
+fn resolve_gpu_layers(
+    flag: Option<u32>,
+    config: &falcon_core::config::FalconConfig,
+) -> Option<u32> {
+    flag.or(config.gpu.default_layers)
+}
+
 fn run_model(
     config_path: Option<&std::path::Path>,
     model: PathBuf,
@@ -512,6 +548,9 @@ fn run_model(
     use falcon_inference::InferenceEngine;
 
     let config = load_config(config_path)?;
+    // Logging must be up before the backend loads, or the GPU
+    // fallback warning (and any other backend log) is dropped.
+    init_logging(&config.logging.level)?;
     let hardware = falcon_hardware::detect()?;
     let mut engine = InferenceEngine::with_default_backends();
     // Loads reserve memory first, as `models load` does; a load
@@ -522,7 +561,7 @@ fn run_model(
         path: model,
         format: ModelFormat::Gguf,
         context_tokens: context,
-        gpu_layers,
+        gpu_layers: resolve_gpu_layers(gpu_layers, &config),
     };
     let backend_id = engine.load(&spec, &hardware)?;
     eprintln!("loaded model on backend '{backend_id}'");
@@ -567,6 +606,9 @@ fn chat_model(
     use falcon_inference::InferenceEngine;
 
     let config = load_config(config_path)?;
+    // Logging must be up before the backend loads, or the GPU
+    // fallback warning (and any other backend log) is dropped.
+    init_logging(&config.logging.level)?;
     let hardware = falcon_hardware::detect()?;
     let mut engine = InferenceEngine::with_default_backends();
     // Loads reserve memory first, as `models load` does.
@@ -575,7 +617,7 @@ fn chat_model(
         path: model,
         format: ModelFormat::Gguf,
         context_tokens: context,
-        gpu_layers,
+        gpu_layers: resolve_gpu_layers(gpu_layers, &config),
     };
     let backend_id = engine.load(&spec, &hardware)?;
     eprintln!("loaded model on backend '{backend_id}'");
@@ -615,6 +657,9 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
     use falcon_models::{ModelManager, ModelRegistry, default_registry_path};
 
     let config = load_config(config_path)?;
+    // Logging must be up before a model loads, or the GPU
+    // fallback warning (and any other backend log) is dropped.
+    init_logging(&config.logging.level)?;
     let registry_path = default_registry_path();
     let registry = ModelRegistry::load(&registry_path)?;
     let mut manager = ModelManager::with_default_backends(registry);
@@ -663,6 +708,10 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
                 Some(n) => println!("  context:      {n} tokens"),
                 None => println!("  context:      unknown"),
             }
+            match meta.layer_count {
+                Some(n) => println!("  layers:       {n}"),
+                None => println!("  layers:       unknown"),
+            }
             Ok(())
         }
         ModelCommands::Load {
@@ -676,7 +725,12 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
             // Loads reserve memory first; a load that does not fit
             // the budget is refused before the backend sees it.
             manager.set_memory_manager(falcon_memory::MemoryManager::new(config.memory.clone()));
-            let backend = manager.load(&name, context, gpu_layers, &hardware)?;
+            let backend = manager.load(
+                &name,
+                context,
+                resolve_gpu_layers(gpu_layers, &config),
+                &hardware,
+            )?;
             println!("loaded '{name}' via backend '{backend}'");
             println!(
                 "note: one-shot CLI, unloading on exit; persistent serving comes with the API in Phase 9."
@@ -704,21 +758,43 @@ fn memory(config_path: Option<&std::path::Path>, action: MemoryCommands) -> Resu
             model,
             context,
             batch,
+            gpu_layers,
         } => {
             // Metadata is best effort: a header that cannot be read
             // still gets an estimate from file size and context.
-            let (architecture, quantization, size) = match falcon_models::read_metadata(&model) {
-                Ok(meta) => (meta.architecture, meta.quantization, meta.size_bytes),
-                Err(_) => (
-                    None,
-                    None,
-                    std::fs::metadata(&model)
-                        .map(|m| m.len())
-                        .map_err(|e| FalconError::Io {
-                            path: Some(model.clone()),
-                            source: e,
+            let (architecture, quantization, layer_count, size) =
+                match falcon_models::read_metadata(&model) {
+                    Ok(meta) => (
+                        meta.architecture,
+                        meta.quantization,
+                        meta.layer_count,
+                        meta.size_bytes,
+                    ),
+                    Err(_) => (
+                        None,
+                        None,
+                        None,
+                        std::fs::metadata(&model).map(|m| m.len()).map_err(|e| {
+                            FalconError::Io {
+                                path: Some(model.clone()),
+                                source: e,
+                            }
                         })?,
-                ),
+                    ),
+                };
+            // The VRAM split applies only with dedicated VRAM; a
+            // shared-memory GPU keeps the weights in RAM.
+            let gpu_layers = resolve_gpu_layers(gpu_layers, &config);
+            let gpu_offload_fraction = match (gpu_layers, layer_count) {
+                (Some(layers), Some(total)) => {
+                    let hardware = falcon_hardware::detect()?;
+                    let dedicated = hardware
+                        .gpus
+                        .iter()
+                        .any(|g| g.dedicated_memory_bytes.is_some());
+                    falcon_memory::offload_fraction(layers, total, dedicated)
+                }
+                _ => None,
             };
             let inputs = EstimateInputs {
                 file_size_bytes: size,
@@ -726,8 +802,8 @@ fn memory(config_path: Option<&std::path::Path>, action: MemoryCommands) -> Resu
                 quantization,
                 context_tokens: context,
                 batch_tokens: batch,
-                gpu_layers: None,
-                gpu_offload_fraction: None,
+                gpu_layers,
+                gpu_offload_fraction,
                 kv_bytes_per_token: None,
             };
             let estimate = MemoryManager::estimate(&inputs);

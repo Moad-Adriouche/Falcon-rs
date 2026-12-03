@@ -17,6 +17,10 @@ pub struct GgufInfo {
     pub architecture: Option<String>,
     /// e.g. `llama.context_length`, in tokens.
     pub context_length: Option<u32>,
+    /// e.g. `llama.block_count`: transformer layers in the model.
+    /// Needed for GPU offload math (layers offloaded / layers
+    /// total); `None` when the header does not carry it.
+    pub layer_count: Option<u32>,
     /// Raw `general.file_type` value, when present.
     pub file_type: Option<u32>,
     /// Human label for `file_type`, when the value is a known one.
@@ -48,12 +52,18 @@ pub fn read_gguf_header(path: &Path) -> Result<GgufInfo> {
             .get(&format!("{arch}.context_length"))
             .and_then(as_u32)
     });
+    let layer_count = architecture.as_ref().and_then(|arch| {
+        metadata
+            .get(&format!("{arch}.block_count"))
+            .and_then(as_u32)
+    });
     let file_type = metadata.get("general.file_type").and_then(as_u32);
     Ok(GgufInfo {
         version: header.version,
         tensor_count: header.tensor_count,
         architecture,
         context_length,
+        layer_count,
         file_type,
         quantization: file_type.and_then(file_type_label),
         name: metadata.get_string("general.name").map(str::to_string),
@@ -173,6 +183,7 @@ mod tests {
                 MetadataValue::String("llama".into()),
             ),
             ("llama.context_length", MetadataValue::U32(4096)),
+            ("llama.block_count", MetadataValue::U32(32)),
             ("general.file_type", MetadataValue::U32(15)),
             ("general.name", MetadataValue::String("test-1b".into())),
         ]);
@@ -182,6 +193,7 @@ mod tests {
         assert_eq!(info.tensor_count, 0);
         assert_eq!(info.architecture.as_deref(), Some("llama"));
         assert_eq!(info.context_length, Some(4096));
+        assert_eq!(info.layer_count, Some(32));
         assert_eq!(info.file_type, Some(15));
         assert_eq!(info.quantization.as_deref(), Some("Q4_K_M"));
         assert_eq!(info.name.as_deref(), Some("test-1b"));
@@ -214,6 +226,7 @@ mod tests {
         let info = read_gguf_header(file.path()).unwrap();
         assert_eq!(info.architecture, None);
         assert_eq!(info.context_length, None);
+        assert_eq!(info.layer_count, None);
         assert_eq!(info.quantization, None);
     }
 

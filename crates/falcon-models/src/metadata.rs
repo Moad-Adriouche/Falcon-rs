@@ -9,9 +9,9 @@ use falcon_core::{FalconError, Result};
 use crate::formats::identify;
 use crate::gguf::read_gguf_header;
 
-/// Metadata for one model file. `architecture`, `quantization`
-/// and `context_length` are `None` when the header does not carry
-/// them, not when the file is broken.
+/// Metadata for one model file. `architecture`, `quantization`,
+/// `context_length` and `layer_count` are `None` when the header
+/// does not carry them, not when the file is broken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelMetadata {
     pub path: PathBuf,
@@ -22,6 +22,8 @@ pub struct ModelMetadata {
     pub architecture: Option<String>,
     pub quantization: Option<String>,
     pub context_length: Option<u32>,
+    /// Transformer layers (`{arch}.block_count`), when known.
+    pub layer_count: Option<u32>,
 }
 
 /// Read metadata for a model file: format from magic bytes, size
@@ -41,10 +43,15 @@ pub fn read_metadata(path: &Path) -> Result<ModelMetadata> {
             FalconError::Internal(format!("file '{}' has no usable name", path.display()))
         })?
         .to_string();
-    let (architecture, quantization, context_length) = match format {
+    let (architecture, quantization, context_length, layer_count) = match format {
         ModelFormat::Gguf => {
             let info = read_gguf_header(path)?;
-            (info.architecture, info.quantization, info.context_length)
+            (
+                info.architecture,
+                info.quantization,
+                info.context_length,
+                info.layer_count,
+            )
         }
     };
     Ok(ModelMetadata {
@@ -55,6 +62,7 @@ pub fn read_metadata(path: &Path) -> Result<ModelMetadata> {
         architecture,
         quantization,
         context_length,
+        layer_count,
     })
 }
 

@@ -310,7 +310,12 @@ async fn run_generation(
     // The workload's own token is the generation's token: the
     // scheduler and the drain share it, so cancelling the
     // workload cancels the generation.
-    let inputs = estimate_inputs(&loaded.path, loaded.context_tokens, loaded.gpu_layers);
+    let inputs = estimate_inputs(
+        &loaded.path,
+        loaded.context_tokens,
+        loaded.gpu_layers,
+        &rt.hardware,
+    );
     let workload = Workload::new(&model, loaded.backend.clone(), Priority::Normal, inputs);
     let (workload_id, decision) = rt.admit_workload(workload);
     let lease = match decision {
@@ -338,7 +343,12 @@ async fn run_generation(
                 &model,
                 loaded.backend.clone(),
                 Priority::Normal,
-                estimate_inputs(&loaded.path, loaded.context_tokens, loaded.gpu_layers),
+                estimate_inputs(
+                    &loaded.path,
+                    loaded.context_tokens,
+                    loaded.gpu_layers,
+                    &rt.hardware,
+                ),
             ));
             match retry {
                 Admission::Admitted(lease) => lease,

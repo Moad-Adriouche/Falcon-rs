@@ -196,13 +196,15 @@ impl Runtime {
     /// the model; on a backend failure the reservation is released
     /// again and the old model (if a different one was loaded)
     /// stays untouched, because the engine unloads it only after
-    /// the new load succeeds.
+    /// the new load succeeds. A request without a layer count uses
+    /// the `[gpu] default_layers` from the config.
     pub fn load_model(
         &self,
         name: &str,
         context_tokens: u32,
         gpu_layers: Option<u32>,
     ) -> Result<BackendId> {
+        let gpu_layers = gpu_layers.or(self.config.gpu.default_layers);
         if let Some(loaded) = self.loaded.lock().unwrap().as_ref() {
             if loaded.name == name {
                 return Ok(loaded.backend.clone());
@@ -211,7 +213,7 @@ impl Runtime {
         let path = self
             .resolve_model(name)
             .ok_or_else(|| FalconError::Internal(format!("unknown model '{name}'")))?;
-        let inputs = estimate_inputs(&path, context_tokens, gpu_layers);
+        let inputs = estimate_inputs(&path, context_tokens, gpu_layers, &self.hardware);
         self.scheduler.lock().unwrap().note_loaded(name, &inputs)?;
         let spec = ModelSpec {
             path: path.clone(),
@@ -384,20 +386,38 @@ impl Runtime {
 }
 
 /// Estimate inputs for a model file: file size is exact, the rest
-/// is the Phase 7 estimator's defaults (context, batch 512).
+/// is the Phase 7 estimator's defaults (context, batch 512). The
+/// offload fraction comes from the layer count only when the
+/// machine has a GPU with known dedicated VRAM; a shared-memory
+/// GPU keeps the weights in RAM.
 pub fn estimate_inputs(
     path: &std::path::Path,
     context_tokens: u32,
     gpu_layers: Option<u32>,
+    hardware: &HardwareProfile,
 ) -> EstimateInputs {
+    let (architecture, quantization, layer_count) = match falcon_models::read_metadata(path) {
+        Ok(meta) => (meta.architecture, meta.quantization, meta.layer_count),
+        Err(_) => (None, None, None),
+    };
+    let dedicated_vram_known = hardware
+        .gpus
+        .iter()
+        .any(|g| g.dedicated_memory_bytes.is_some());
+    let gpu_offload_fraction = match (gpu_layers, layer_count) {
+        (Some(layers), Some(total)) => {
+            falcon_memory::offload_fraction(layers, total, dedicated_vram_known)
+        }
+        _ => None,
+    };
     EstimateInputs {
         file_size_bytes: std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0),
-        architecture: None,
-        quantization: None,
+        architecture,
+        quantization,
         context_tokens,
         batch_tokens: 512,
         gpu_layers,
-        gpu_offload_fraction: None,
+        gpu_offload_fraction,
         kv_bytes_per_token: None,
     }
 }

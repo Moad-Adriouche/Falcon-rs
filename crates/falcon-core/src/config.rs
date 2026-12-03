@@ -114,6 +114,28 @@ impl Default for MemoryConfig {
     }
 }
 
+/// GPU configuration (Phase 10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuConfig {
+    /// Default layers to offload when a load does not name a
+    /// count. `None` means CPU-only unless the caller asks. `Some(0)`
+    /// forces CPU-only. A positive value offloads that many layers
+    /// when the build and the machine support it, and falls back to
+    /// CPU with a warning when they do not (see D-12). There is no
+    /// upper-bound check here: the layer count is a property of the
+    /// model, and llama.cpp clamps a request above it to "all".
+    #[serde(default)]
+    pub default_layers: Option<u32>,
+}
+
+impl Default for GpuConfig {
+    fn default() -> Self {
+        Self {
+            default_layers: None,
+        }
+    }
+}
+
 /// Logging configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggingConfig {
@@ -146,6 +168,9 @@ pub struct FalconConfig {
     /// Memory-budget configuration.
     #[serde(default)]
     pub memory: MemoryConfig,
+    /// GPU configuration.
+    #[serde(default)]
+    pub gpu: GpuConfig,
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -157,6 +182,7 @@ impl Default for FalconConfig {
             model_dir: default_model_dir(),
             api: ApiConfig::default(),
             memory: MemoryConfig::default(),
+            gpu: GpuConfig::default(),
             logging: LoggingConfig::default(),
         }
     }

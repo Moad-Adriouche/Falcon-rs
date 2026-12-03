@@ -177,10 +177,12 @@ mod tests {
                 vendor: falcon_hardware::GpuVendor::Intel,
                 name: "UHD".to_string(),
                 pci_address: None,
+                driver: None,
                 dedicated_memory_bytes: None,
                 shared_memory_bytes: None,
                 apis: vec![],
             }],
+            vulkan_loader_present: false,
         };
         let snap = MemorySnapshot::from_profile(&profile);
         assert_eq!(snap.total_vram_bytes, None);

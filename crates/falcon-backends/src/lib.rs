@@ -4,12 +4,15 @@
 //! stand-ins. `llama_cpp` is the only module allowed to name
 //! `llama-cpp-2` types.
 
+pub mod gpu;
 pub mod llama_cpp;
 pub mod mock;
 pub mod registry;
 pub mod selector;
 pub mod traits;
 pub mod types;
+
+pub use gpu::{GpuSupport, OffloadDecision, default_offload_layers, resolve_layers};
 
 pub use llama_cpp::LlamaCppBackend;
 pub use mock::{FailingBackend, MockBackend};

@@ -42,11 +42,19 @@ struct LoadedModel {
     model: LlamaModel,
     spec: ModelSpec,
     file_size_bytes: u64,
+    /// Layers passed to llama.cpp for offload. Zero means CPU-only.
+    /// This is what FALCON asked for, not what the device did:
+    /// llama.cpp still offloads zero layers when no GPU device
+    /// exists, and logs the real count itself.
+    gpu_layers_offloaded: u32,
 }
 
-/// `InferenceBackend` over llama.cpp. CPU-only in this phase
-/// (`gpu_layers` is honoured when the build supports offload, which
-/// this one does not).
+/// `InferenceBackend` over llama.cpp. CPU by default; with the
+/// `vulkan` feature the same adapter offloads layers when asked
+/// (see `crate::gpu`). `kind()` stays `Cpu`: one adapter serves
+/// both paths, and offload is a capability (`gpu_offload`), not a
+/// second backend. A `Some(0)` request must still select this
+/// backend, which a `Vulkan` kind would forbid.
 pub struct LlamaCppBackend {
     loaded: Arc<Mutex<HashMap<ModelHandle, LoadedModel>>>,
     next_handle: AtomicU64,
@@ -155,13 +163,42 @@ impl InferenceBackend for LlamaCppBackend {
             });
         }
         let backend = llama_backend()?;
-        let params = LlamaModelParams::default().with_n_gpu_layers(spec.gpu_layers.unwrap_or(0));
+        // Resolve the layer request against the devices present.
+        // `supports_gpu_offload` is a runtime fact: true only when
+        // llama.cpp found a GPU or integrated GPU device. A request
+        // the machine cannot honour falls back to CPU with a
+        // warning, never an error: CPU is always a valid fallback,
+        // and a refused load would strand the model.
+        let support = crate::gpu::GpuSupport::from_device(backend.supports_gpu_offload());
+        let (offload_layers, requested) = match crate::gpu::resolve_layers(spec.gpu_layers, support)
+        {
+            crate::gpu::OffloadDecision::Offload { layers } => (layers, layers),
+            crate::gpu::OffloadDecision::Cpu { reason } => {
+                if let Some(requested) = spec.gpu_layers.filter(|n| *n > 0) {
+                    tracing::warn!(
+                        "GPU offload requested ({requested} layers) but {reason}; loading '{}' on CPU",
+                        spec.path.display()
+                    );
+                }
+                (0, 0)
+            }
+        };
+        let params = LlamaModelParams::default().with_n_gpu_layers(offload_layers);
         let model = LlamaModel::load_from_file(backend, &spec.path, &params).map_err(|e| {
             FalconError::Internal(format!(
                 "llama.cpp failed to load model '{}': {e}",
                 spec.path.display()
             ))
         })?;
+        if requested > 0 {
+            // llama.cpp itself offloads zero layers when no GPU
+            // device exists, so this line only says what FALCON
+            // asked for; the real count is in the llama.cpp log.
+            tracing::info!(
+                "loaded model '{}' with {requested} GPU layers requested",
+                spec.path.display()
+            );
+        }
         let file_size_bytes = std::fs::metadata(&spec.path).map(|m| m.len()).unwrap_or(0);
         let handle = ModelHandle(self.next_handle.fetch_add(1, Ordering::SeqCst));
         self.lock_models().insert(
@@ -170,6 +207,7 @@ impl InferenceBackend for LlamaCppBackend {
                 model,
                 spec: spec.clone(),
                 file_size_bytes,
+                gpu_layers_offloaded: offload_layers,
             },
         );
         Ok(handle)
@@ -263,6 +301,7 @@ impl InferenceBackend for LlamaCppBackend {
                 mut model,
                 spec,
                 file_size_bytes,
+                gpu_layers_offloaded,
             } = loaded;
             let result = generate::run(&mut model, &spec, &req, &tx);
             if let Ok(mut map) = shared.lock() {
@@ -272,6 +311,7 @@ impl InferenceBackend for LlamaCppBackend {
                         model,
                         spec,
                         file_size_bytes,
+                        gpu_layers_offloaded,
                     },
                 );
             }

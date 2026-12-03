@@ -15,6 +15,7 @@ pub fn detect() -> Result<HardwareProfile> {
         cpu: cpu::detect_cpu(),
         memory: memory::detect_memory(),
         gpus: gpu::detect_gpus(),
+        vulkan_loader_present: gpu::vulkan_loader_present(),
     })
 }
 

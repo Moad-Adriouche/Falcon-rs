@@ -172,6 +172,82 @@ loads, and release on unload or load failure. The refusal
 happens before the old model is unloaded, so a refused load
 leaves the previous model intact.
 
+### D-12 - Phase 10 GPU acceleration: Vulkan, conservative offload - **Decided 2026-12-03**
+
+**Decision:** the GPU backend is Vulkan, through the `vulkan`
+feature on `falcon-backends`, which builds llama.cpp with
+`GGML_VULKAN`. The CPU build stays the default: `cargo build`
+with no features changes nothing, and a Vulkan binary is built
+with `cargo build -p falcon-backends --features vulkan` (or the
+equivalent for the CLI binary). The Vulkan build needs a Vulkan
+SDK at build time (headers incl. `vulkan.hpp`, SPIRV-Headers,
+`glslc`); on this VM the SDK was extracted from Ubuntu 24.04
+debs into `~/workspace/.local/vulkan/` (see
+`~/workspace/falcon-build-env-vulkan.sh`), because no system
+install was available. No repo file references it.
+
+**Why Vulkan, not CUDA:** the target machine is the ThinkPad
+with an Intel UHD 620, an integrated GPU. CUDA only runs on
+NVIDIA hardware, which the target does not have. CUDA was not
+evaluated at all in this phase: no NVIDIA machine was available,
+no CUDA code was written, and the `cuda` feature stays declared
+but empty on purpose. It is not wired to `llama-cpp-2/cuda`
+until an NVIDIA machine exists to test it on.
+
+**One adapter, two paths:** `LlamaCppBackend` serves both CPU
+and GPU. `kind()` stays `Cpu`: offload is a capability
+(`capabilities().gpu_offload`), not a second backend. That flag
+is a runtime fact, not a build flag: llama.cpp reports offload
+support only when it found a GPU or integrated GPU device
+(`llama.cpp: llama_supports_gpu_offload` checks
+`ggml_backend_dev_by_type` for GPU/IGPU). A Vulkan build on a
+machine with no GPU device reports false, which is correct:
+there is nothing to offload to. A `Some(0)` request must still
+select this backend, which a `Vulkan` kind would forbid.
+
+**Fallback, in order:** (1) a layer request on a machine with
+no usable GPU device (CPU-only build, or Vulkan build with no
+device present) falls back to CPU with a warning in the log,
+never an error; FALCON resolves the request to zero layers
+before llama.cpp ever sees it. (2) llama.cpp itself would also
+offload zero layers in that case (`act_gpu_layers` is zero when
+the device list is empty), as a second net. (3) a load that
+fails for a real reason (bad file, out of memory) still fails,
+it is not retried on CPU, so a real error is never hidden
+behind a fallback.
+
+**Partial offload policy:** `gpu_layers` is a count, `None`
+means CPU, `Some(0)` forces CPU. When the user asks for GPU
+without naming a count, the conservative default is half the
+model's layers on a shared-memory (integrated) GPU and all
+layers on a discrete GPU with known dedicated VRAM. Half is a
+starting point to measure on the target machine, not a tuned
+value. A request above the model's layer count means "all":
+llama.cpp clamps it. The default lives in
+`falcon-backends/src/gpu.rs` as a pure function, with tests.
+
+**Memory:** offload only moves weights out of RAM when the GPU
+has known dedicated VRAM. On a shared-memory GPU the weights
+stay in system RAM, so the estimate keeps them in RAM and VRAM
+stays `None` (`falcon-memory::offload_fraction`). An integrated
+GPU with unknown VRAM is never budgeted against a guessed
+number, per D-10. The layer count for the fraction comes from
+the GGUF header (`{arch}.block_count`).
+
+**Discovery:** GPU detection now also reports the bound kernel
+driver (e.g. `i915`) from sysfs and whether the Vulkan loader
+(`libvulkan.so.1`) is present. Loader presence is not proof of
+a usable GPU, and `apis` stays empty until a backend proves
+real GPU execution. No dedicated VRAM is ever invented for an
+iGPU.
+
+**What is NOT verified (stated plainly):** this VM has no GPU
+(no `/dev/dri`, no DRM device), so no GPU inference ran here.
+The Phase 10 gate "GPU machine runs real inference on an
+implemented acceleration backend" can only be closed on the
+ThinkPad; `docs/GPU_VERIFICATION.md` is the runbook for it.
+No speedup number is claimed anywhere in this phase.
+
 ### D-08 - API server language: Rust, not Go - **Decided 2026-12-02**
 
 **Decision:** The Phase 9 API server stays Rust (`axum` + `tokio`, per D-01). Go was proposed and evaluated, and rejected for this project.

@@ -138,6 +138,7 @@ mod tests {
                 swap_used_bytes: 0,
             },
             gpus: vec![],
+            vulkan_loader_present: false,
         }
     }
 

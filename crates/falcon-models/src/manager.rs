@@ -257,7 +257,7 @@ impl ModelManager {
         let result: Result<(BackendId, ModelHandle, Option<ReservationId>)> = (|| {
             let mut reservation = None;
             if let Some(memory) = &self.memory {
-                let inputs = estimate_inputs(&record.path, context_tokens, gpu_layers);
+                let inputs = estimate_inputs(&record.path, context_tokens, gpu_layers, hardware);
                 let snapshot = MemoryManager::snapshot(hardware);
                 reservation = Some(memory.reserve(&record.name, &inputs, &snapshot)?);
             }
@@ -398,12 +398,29 @@ fn invalid_transition(record: &ModelRecord, to: &str) -> FalconError {
 /// Build estimate inputs for a load. Metadata is best effort: a
 /// file whose header cannot be read still gets an estimate from its
 /// size and the requested context, so a budget check never depends
-/// on header parsing succeeding.
-fn estimate_inputs(path: &Path, context_tokens: u32, gpu_layers: Option<u32>) -> EstimateInputs {
+/// on header parsing succeeding. The offload fraction comes from
+/// the layer count only when the machine has a GPU with known
+/// dedicated VRAM; a shared-memory GPU keeps the weights in RAM.
+fn estimate_inputs(
+    path: &Path,
+    context_tokens: u32,
+    gpu_layers: Option<u32>,
+    hardware: &HardwareProfile,
+) -> EstimateInputs {
     let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let (architecture, quantization) = match read_metadata(path) {
-        Ok(meta) => (meta.architecture, meta.quantization),
-        Err(_) => (None, None),
+    let (architecture, quantization, layer_count) = match read_metadata(path) {
+        Ok(meta) => (meta.architecture, meta.quantization, meta.layer_count),
+        Err(_) => (None, None, None),
+    };
+    let dedicated_vram_known = hardware
+        .gpus
+        .iter()
+        .any(|g| g.dedicated_memory_bytes.is_some());
+    let gpu_offload_fraction = match (gpu_layers, layer_count) {
+        (Some(layers), Some(total)) => {
+            falcon_memory::offload_fraction(layers, total, dedicated_vram_known)
+        }
+        _ => None,
     };
     EstimateInputs {
         file_size_bytes,
@@ -412,7 +429,7 @@ fn estimate_inputs(path: &Path, context_tokens: u32, gpu_layers: Option<u32>) ->
         context_tokens,
         batch_tokens: 512,
         gpu_layers,
-        gpu_offload_fraction: None,
+        gpu_offload_fraction,
         kv_bytes_per_token: None,
     }
 }

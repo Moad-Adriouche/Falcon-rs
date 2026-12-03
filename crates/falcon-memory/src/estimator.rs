@@ -73,6 +73,21 @@ pub struct MemoryEstimate {
     pub components: Vec<EstimateComponent>,
 }
 
+/// Fraction of the weights a layer offload moves off RAM.
+///
+/// Only meaningful when the GPU has known dedicated VRAM: on a
+/// shared-memory GPU the weights stay in system RAM, so the
+/// fraction is `None` and the estimate keeps the full weights in
+/// RAM. `None` also when the layer count is unknown or zero, or
+/// when no layers are offloaded. Never a guess: the caller must
+/// know the total layer count and that dedicated VRAM exists.
+pub fn offload_fraction(layers: u32, total_layers: u32, dedicated_vram_known: bool) -> Option<f32> {
+    if !dedicated_vram_known || total_layers == 0 || layers == 0 {
+        return None;
+    }
+    Some((layers.min(total_layers) as f32) / (total_layers as f32))
+}
+
 /// Estimate the memory a model load needs.
 ///
 /// RAM = weights + KV cache + compute scratch + backend overhead.
@@ -196,6 +211,18 @@ mod tests {
             est.ram_bytes,
             500_000 + 2048 * DEFAULT_KV_BYTES_PER_TOKEN + 512 * 4096 + 64 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn offload_fraction_needs_dedicated_vram_and_a_layer_count() {
+        assert_eq!(offload_fraction(12, 24, true), Some(0.5));
+        assert_eq!(offload_fraction(24, 24, true), Some(1.0));
+        // More layers than exist means all of them.
+        assert_eq!(offload_fraction(99, 24, true), Some(1.0));
+        // Shared-memory GPU: weights stay in RAM, no VRAM split.
+        assert_eq!(offload_fraction(12, 24, false), None);
+        assert_eq!(offload_fraction(0, 24, true), None);
+        assert_eq!(offload_fraction(12, 0, true), None);
     }
 
     #[test]
