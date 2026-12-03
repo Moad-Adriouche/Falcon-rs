@@ -3,15 +3,16 @@
 //! the CLI and (later) the API never touch a backend directly.
 
 use falcon_backends::{
-    BackendId, BackendRegistry, GenerationRequest, ModelHandle, ModelRequirements, ModelSpec,
-    SelectionRequest, WorkloadKind, default_registry, select,
+    BackendId, BackendRegistry, ChatMessage, GenerationRequest, ModelHandle, ModelRequirements,
+    ModelSpec, SelectionRequest, WorkloadKind, default_registry, select,
 };
 use falcon_core::{FalconError, Result};
 use falcon_hardware::HardwareProfile;
 
 use crate::context::ContextWindow;
-use crate::generation::{GeneratedText, drain};
-use crate::request::validate_request;
+use crate::generation::GeneratedText;
+use crate::request::{validate_chat_messages, validate_request};
+use crate::streaming::drain_controlled;
 
 struct Loaded {
     backend_id: BackendId,
@@ -89,7 +90,10 @@ impl InferenceEngine {
 
     /// Generate text from the loaded model. Validates the request
     /// first; prompt fit is enforced by the backend, which owns the
-    /// tokenizer.
+    /// tokenizer. The request's timeout and cancellation token are
+    /// honoured both by the backend and by the drain, so a slow
+    /// backend still stops on time. The model stays loaded: call
+    /// this as many times as needed without reloading.
     pub fn generate(&mut self, req: &GenerationRequest) -> Result<GeneratedText> {
         let loaded = self
             .loaded
@@ -104,9 +108,34 @@ impl InferenceEngine {
             ))
         })?;
         let mut stream = backend.generate(loaded.handle, req)?;
-        let out = drain(&mut stream, &req.stop_sequences)?;
+        let out = drain_controlled(
+            &mut stream,
+            &req.stop_sequences,
+            req.timeout,
+            req.cancellation.as_ref(),
+        )?;
         self.window.record_generated(out.tokens_generated);
         Ok(out)
+    }
+
+    /// Generate a reply to a conversation. The messages are rendered
+    /// through the loaded model's own chat template by the backend;
+    /// FALCON never invents a template. `base` supplies the sampling
+    /// settings; its prompt must be empty.
+    pub fn generate_chat(
+        &mut self,
+        messages: &[ChatMessage],
+        base: &GenerationRequest,
+    ) -> Result<GeneratedText> {
+        validate_chat_messages(messages)?;
+        if !base.prompt.trim().is_empty() {
+            return Err(FalconError::Internal(
+                "prompt and chat messages cannot both be set".to_string(),
+            ));
+        }
+        let mut req = base.clone();
+        req.chat_messages = messages.to_vec();
+        self.generate(&req)
     }
 
     /// Unload the current model, if any. Never errors when nothing
@@ -197,6 +226,154 @@ mod tests {
         engine.unload().unwrap();
         assert!(!engine.is_loaded());
         assert!(engine.shutdown().is_ok());
+    }
+
+    #[test]
+    fn two_sequential_requests_with_different_configs_no_reload() {
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let first = engine
+            .generate(&GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 2,
+                temperature: 0.0,
+                top_k: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first.text, "Hello from");
+        assert_eq!(first.tokens_generated, 2);
+        assert!(first.finished);
+        assert!(engine.is_loaded());
+        let second = engine
+            .generate(&GenerationRequest {
+                prompt: "hi again".to_string(),
+                max_tokens: 4,
+                temperature: 0.9,
+                top_k: 40,
+                top_p: 0.5,
+                repeat_penalty: 1.2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(second.text, "Hello from the mock");
+        assert_eq!(second.tokens_generated, 4);
+        assert!(second.finished);
+        assert!(engine.is_loaded());
+        assert_eq!(engine.context_window().used_tokens(), 6);
+        engine.unload().unwrap();
+    }
+
+    #[test]
+    fn pre_cancelled_request_is_cancelled_and_model_stays_loaded() {
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let out = engine
+            .generate(&GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 6,
+                cancellation: Some(falcon_backends::CancellationToken::cancelled()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out.cancelled);
+        assert!(!out.finished);
+        assert_eq!(out.tokens_generated, 0);
+        assert!(engine.is_loaded());
+        // The model still works after a cancelled request.
+        let again = engine
+            .generate(&GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(again.finished);
+        engine.unload().unwrap();
+    }
+
+    #[test]
+    fn chat_generation_uses_the_backend_template() {
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let out = engine
+            .generate_chat(
+                &[ChatMessage::user("hi")],
+                &GenerationRequest {
+                    max_tokens: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out.text, "Hello from");
+        assert!(out.finished);
+        assert!(engine.is_loaded());
+        engine.unload().unwrap();
+    }
+
+    #[test]
+    fn chat_generation_rejects_a_prompt_in_the_base_request() {
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let err = engine
+            .generate_chat(
+                &[ChatMessage::user("hi")],
+                &GenerationRequest {
+                    prompt: "hi".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot both be set"));
+        engine.unload().unwrap();
     }
 
     #[test]

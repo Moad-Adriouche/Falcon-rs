@@ -2,13 +2,41 @@
 //! the backend sees the request, so every backend gets the same
 //! guarantees.
 
-use falcon_backends::GenerationRequest;
+use std::time::Duration;
+
+use falcon_backends::{ChatMessage, GenerationRequest};
 use falcon_core::{FalconError, Result};
+
+/// Validate a conversation: at least one turn, every turn with
+/// non-empty content.
+pub fn validate_chat_messages(messages: &[ChatMessage]) -> Result<()> {
+    if messages.is_empty() {
+        return Err(FalconError::Internal(
+            "chat messages must not be empty".to_string(),
+        ));
+    }
+    for message in messages {
+        if message.content.trim().is_empty() {
+            return Err(FalconError::Internal(format!(
+                "chat message with role '{}' must not be empty",
+                message.role
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Validate a generation request against a context window of
 /// `context_tokens` tokens.
 pub fn validate_request(req: &GenerationRequest, context_tokens: u32) -> Result<()> {
-    if req.prompt.trim().is_empty() {
+    if !req.chat_messages.is_empty() {
+        if !req.prompt.trim().is_empty() {
+            return Err(FalconError::Internal(
+                "prompt and chat messages cannot both be set".to_string(),
+            ));
+        }
+        validate_chat_messages(&req.chat_messages)?;
+    } else if req.prompt.trim().is_empty() {
         return Err(FalconError::Internal(
             "prompt must not be empty".to_string(),
         ));
@@ -41,6 +69,13 @@ pub fn validate_request(req: &GenerationRequest, context_tokens: u32) -> Result<
             "repeat_penalty {} must be greater than 0.0",
             req.repeat_penalty
         )));
+    }
+    if let Some(timeout) = req.timeout {
+        if timeout == Duration::ZERO {
+            return Err(FalconError::Internal(
+                "timeout must be greater than zero".to_string(),
+            ));
+        }
     }
     if let Some(limit) = req.context_limit {
         if limit == 0 || limit > context_tokens {
@@ -112,5 +147,33 @@ mod tests {
         let mut req = request();
         req.context_limit = Some(2048);
         assert!(validate_request(&req, 4096).is_ok());
+    }
+
+    #[test]
+    fn zero_timeout_is_rejected() {
+        let mut req = request();
+        req.timeout = Some(Duration::ZERO);
+        assert!(validate_request(&req, 4096).is_err());
+        let mut req = request();
+        req.timeout = Some(Duration::from_secs(30));
+        assert!(validate_request(&req, 4096).is_ok());
+    }
+
+    #[test]
+    fn prompt_and_chat_messages_cannot_both_be_set() {
+        let mut req = request();
+        req.chat_messages = vec![ChatMessage::user("hi")];
+        assert!(validate_request(&req, 4096).is_err());
+        let mut req = request();
+        req.prompt = String::new();
+        req.chat_messages = vec![ChatMessage::user("hi")];
+        assert!(validate_request(&req, 4096).is_ok());
+    }
+
+    #[test]
+    fn chat_messages_must_not_be_empty() {
+        assert!(validate_chat_messages(&[]).is_err());
+        assert!(validate_chat_messages(&[ChatMessage::user("  ")]).is_err());
+        assert!(validate_chat_messages(&[ChatMessage::user("hi")]).is_ok());
     }
 }

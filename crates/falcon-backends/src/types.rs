@@ -4,7 +4,110 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+/// A cooperative cancellation token. Clones share one flag, so a
+/// caller can hand a clone to another thread and cancel a generation
+/// from there while the worker checks the flag between tokens.
+#[derive(Debug, Clone)]
+pub struct CancellationToken {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A token that is already cancelled. Useful for tests and for
+    /// requests that should stop before they start.
+    pub fn cancelled() -> Self {
+        let token = Self::new();
+        token.cancel();
+        token
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Two tokens are equal when they are the same token (same shared
+// flag), not when they happen to agree on cancelled or not.
+impl PartialEq for CancellationToken {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.flag, &other.flag)
+    }
+}
+
+impl Eq for CancellationToken {}
+
+/// One message in a conversation. The backend renders these through
+/// the model's own chat template; FALCON never invents a template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+}
+
+impl ChatRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChatRole::System => "system",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+        }
+    }
+}
+
+impl fmt::Display for ChatRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One turn of a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn new(role: ChatRole, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+        }
+    }
+
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new(ChatRole::System, content)
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new(ChatRole::User, content)
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new(ChatRole::Assistant, content)
+    }
+}
 
 /// A backend's unique id, e.g. `cpu` or `llama-cpp`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -128,10 +231,14 @@ pub struct ModelHandle(pub u64);
 
 /// One generation request. Validation (ranges, empty prompt, context
 /// overflow) happens in `falcon-inference` before the backend sees
-/// it, so every backend gets the same guarantees.
+/// it, so every backend gets the same guarantees. Exactly one of
+/// `prompt` and `chat_messages` must be set: a plain prompt, or a
+/// conversation the backend renders through the model's own chat
+/// template.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationRequest {
     pub prompt: String,
+    pub chat_messages: Vec<ChatMessage>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_k: i32,
@@ -140,12 +247,20 @@ pub struct GenerationRequest {
     pub stop_sequences: Vec<String>,
     /// Overrides the model's context window for this request.
     pub context_limit: Option<u32>,
+    /// Wall-clock limit for the generation. The backend stops and
+    /// reports cancellation when it runs out; `None` means no limit.
+    pub timeout: Option<Duration>,
+    /// Cooperative cancellation. The backend checks the flag between
+    /// tokens; cancelling it stops the generation. `None` means the
+    /// request cannot be cancelled except by dropping the stream.
+    pub cancellation: Option<CancellationToken>,
 }
 
 impl Default for GenerationRequest {
     fn default() -> Self {
         Self {
             prompt: String::new(),
+            chat_messages: Vec::new(),
             max_tokens: 128,
             temperature: 0.7,
             top_k: 40,
@@ -153,6 +268,8 @@ impl Default for GenerationRequest {
             repeat_penalty: 1.1,
             stop_sequences: Vec::new(),
             context_limit: None,
+            timeout: None,
+            cancellation: None,
         }
     }
 }
@@ -161,7 +278,25 @@ impl Default for GenerationRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerationEvent {
     Token(String),
-    Finished { tokens_generated: u32 },
+    Finished {
+        tokens_generated: u32,
+    },
+    /// The generation stopped early because the cancellation token
+    /// was cancelled or the timeout ran out. Text sent before this
+    /// event is still valid.
+    Cancelled {
+        tokens_generated: u32,
+    },
+}
+
+/// What a timed wait on a stream found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamPoll {
+    Event(GenerationEvent),
+    /// Nothing arrived before the wait ran out.
+    Timeout,
+    /// The backend closed the stream without a final event.
+    Closed,
 }
 
 /// The receiving end of a generation. A channel, not a future: the
@@ -179,6 +314,17 @@ impl GenerationStream {
     /// the stream. `None` means the stream ended without `Finished`.
     pub fn next(&mut self) -> Option<GenerationEvent> {
         self.receiver.recv().ok()
+    }
+
+    /// Next event, waiting at most `timeout`. `Timeout` means
+    /// nothing arrived in time; `Closed` means the backend went away
+    /// without a final event.
+    pub fn poll_timeout(&mut self, timeout: Duration) -> StreamPoll {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(event) => StreamPoll::Event(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => StreamPoll::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => StreamPoll::Closed,
+        }
     }
 }
 
@@ -200,4 +346,43 @@ pub struct ModelRequirements {
 pub enum WorkloadKind {
     Interactive,
     Batch,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_token_clones_share_one_flag() {
+        let token = CancellationToken::new();
+        let shared = token.clone();
+        assert!(!token.is_cancelled());
+        shared.cancel();
+        assert!(token.is_cancelled());
+        assert_eq!(token, shared);
+        assert_ne!(token, CancellationToken::new());
+    }
+
+    #[test]
+    fn cancelled_token_starts_cancelled() {
+        assert!(CancellationToken::cancelled().is_cancelled());
+    }
+
+    #[test]
+    fn chat_message_constructors_set_role_and_content() {
+        let msg = ChatMessage::user("hi");
+        assert_eq!(msg.role, ChatRole::User);
+        assert_eq!(msg.role.as_str(), "user");
+        assert_eq!(msg.content, "hi");
+        assert_eq!(ChatMessage::system("s").role, ChatRole::System);
+        assert_eq!(ChatMessage::assistant("a").role, ChatRole::Assistant);
+    }
+
+    #[test]
+    fn request_defaults_have_no_timeout_or_cancellation() {
+        let req = GenerationRequest::default();
+        assert!(req.timeout.is_none());
+        assert!(req.cancellation.is_none());
+        assert!(req.chat_messages.is_empty());
+    }
 }

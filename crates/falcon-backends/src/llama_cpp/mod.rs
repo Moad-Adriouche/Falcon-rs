@@ -4,9 +4,10 @@
 
 mod generate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use falcon_core::{FalconError, Result};
 use llama_cpp_2::LlamaCppError;
@@ -16,7 +17,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 
 use crate::traits::InferenceBackend;
 use crate::types::{
-    BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport,
+    BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
     GenerationRequest, GenerationStream, ModelFormat, ModelHandle, ModelSpec,
 };
 
@@ -49,6 +50,12 @@ struct LoadedModel {
 pub struct LlamaCppBackend {
     loaded: Arc<Mutex<HashMap<ModelHandle, LoadedModel>>>,
     next_handle: AtomicU64,
+    // Handles whose model is out on a generation worker. The drain
+    // returns as soon as it sees `Finished`, which is before the
+    // worker puts the model back, so a second `generate` (or an
+    // `unload`) must wait for the handoff instead of reporting the
+    // model missing.
+    busy: Arc<(Mutex<HashSet<ModelHandle>>, Condvar)>,
 }
 
 impl LlamaCppBackend {
@@ -59,6 +66,7 @@ impl LlamaCppBackend {
         Ok(Self {
             loaded: Arc::new(Mutex::new(HashMap::new())),
             next_handle: AtomicU64::new(1),
+            busy: Arc::new((Mutex::new(HashSet::new()), Condvar::new())),
         })
     }
 
@@ -66,6 +74,31 @@ impl LlamaCppBackend {
         self.loaded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Wait until the worker holding `handle` has put the model back
+    /// (or the handle was never busy). The worker returns the model
+    /// within one token step of the stream ending, so a 30 second
+    /// wait is generous; expiry means the worker is stuck, not that
+    /// the model is gone.
+    fn wait_for_model(&self, handle: ModelHandle) -> Result<()> {
+        let (lock, cvar) = &*self.busy;
+        let mut busy = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while busy.contains(&handle) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(FalconError::Internal(format!(
+                    "model handle {} is still busy",
+                    handle.0
+                )));
+            }
+            let (guard, _) = cvar
+                .wait_timeout(busy, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            busy = guard;
+        }
+        Ok(())
     }
 }
 
@@ -85,8 +118,10 @@ impl InferenceBackend for LlamaCppBackend {
             // context), so selection does not filter on it here.
             max_context_tokens: None,
             streaming: true,
-            // Cancellation lands in Phase 6.
-            cancellation: false,
+            // Cooperative: the worker checks the token and the
+            // timeout between tokens, and ends with a Cancelled
+            // event. Dropping the stream still stops it as well.
+            cancellation: true,
             gpu_offload: llama_backend()
                 .map(|b| b.supports_gpu_offload())
                 .unwrap_or(false),
@@ -141,6 +176,15 @@ impl InferenceBackend for LlamaCppBackend {
     }
 
     fn unload_model(&mut self, handle: ModelHandle) -> Result<()> {
+        // Bind the removal first so the map lock is released
+        // before waiting below (see `generate`).
+        let removed = self.lock_models().remove(&handle).is_some();
+        if removed {
+            return Ok(());
+        }
+        // The model may be out on a worker that has finished but
+        // not yet put it back. Wait for the handoff, then retry.
+        self.wait_for_model(handle)?;
         if self.lock_models().remove(&handle).is_some() {
             Ok(())
         } else {
@@ -156,7 +200,7 @@ impl InferenceBackend for LlamaCppBackend {
         handle: ModelHandle,
         req: &GenerationRequest,
     ) -> Result<GenerationStream> {
-        if req.prompt.trim().is_empty() {
+        if req.prompt.trim().is_empty() && req.chat_messages.is_empty() {
             return Err(FalconError::Internal(
                 "prompt must not be empty".to_string(),
             ));
@@ -166,21 +210,54 @@ impl InferenceBackend for LlamaCppBackend {
                 "max_tokens must be at least 1".to_string(),
             ));
         }
-        let loaded = match self.lock_models().remove(&handle) {
+        // Bind the removal to a variable first: the map lock must
+        // be released before waiting below, or the worker could
+        // never put the model back while this thread waits for it.
+        let loaded = self.lock_models().remove(&handle);
+        let loaded = match loaded {
             Some(loaded) => loaded,
             None => {
-                return Err(FalconError::Internal(format!(
-                    "unknown model handle {}",
-                    handle.0
-                )));
+                // The model may be out on a worker that has finished
+                // but not yet put it back. Wait for the handoff,
+                // then retry once.
+                self.wait_for_model(handle)?;
+                match self.lock_models().remove(&handle) {
+                    Some(loaded) => loaded,
+                    None => {
+                        return Err(FalconError::Internal(format!(
+                            "unknown model handle {}",
+                            handle.0
+                        )));
+                    }
+                }
             }
         };
+        // A conversation renders through the model's own chat
+        // template before the worker starts. On failure the model
+        // goes back in the map, so a bad template does not lose it.
+        let mut req = req.clone();
+        if !req.chat_messages.is_empty() {
+            match generate::render_chat_template(&loaded.model, &req.chat_messages) {
+                Ok(prompt) => {
+                    req.prompt = prompt;
+                    req.chat_messages = Vec::new();
+                }
+                Err(e) => {
+                    self.lock_models().insert(handle, loaded);
+                    return Err(e);
+                }
+            }
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Arc::clone(&self.loaded);
-        let req = req.clone();
+        let busy = Arc::clone(&self.busy);
+        if let Ok(mut set) = busy.0.lock() {
+            set.insert(handle);
+        }
         // The model runs on a worker thread so the caller can drain
         // the stream lazily. The model goes back in the map when the
-        // thread finishes, whatever the outcome.
+        // thread finishes, whatever the outcome, and the handle
+        // leaves the busy set only after it is back in the map.
         std::thread::spawn(move || {
             let LoadedModel {
                 mut model,
@@ -198,11 +275,36 @@ impl InferenceBackend for LlamaCppBackend {
                     },
                 );
             }
+            if let Ok(mut set) = busy.0.lock() {
+                set.remove(&handle);
+            }
+            busy.1.notify_all();
             if let Err(e) = result {
                 tracing::warn!("llama.cpp generation failed: {e}");
             }
         });
         Ok(GenerationStream::new(rx))
+    }
+
+    fn apply_chat_template(
+        &mut self,
+        handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        {
+            let models = self.lock_models();
+            if let Some(loaded) = models.get(&handle) {
+                return generate::render_chat_template(&loaded.model, messages);
+            }
+        }
+        // As in `generate`: the model may be out on a worker that
+        // has finished but not yet put it back.
+        self.wait_for_model(handle)?;
+        let models = self.lock_models();
+        let loaded = models
+            .get(&handle)
+            .ok_or_else(|| FalconError::Internal(format!("unknown model handle {}", handle.0)))?;
+        generate::render_chat_template(&loaded.model, messages)
     }
 
     fn memory_usage(&self) -> BackendMemoryReport {
@@ -266,11 +368,11 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_report_gguf_and_streaming() {
+    fn capabilities_report_gguf_streaming_and_cancellation() {
         let backend = LlamaCppBackend::new().unwrap();
         assert!(backend.capabilities().formats.contains(&ModelFormat::Gguf));
         assert!(backend.capabilities().streaming);
-        assert!(!backend.capabilities().cancellation);
+        assert!(backend.capabilities().cancellation);
         assert!(backend.health().is_usable());
         assert_eq!(backend.id(), BackendId::new("llama-cpp"));
         assert_eq!(backend.kind(), BackendKind::Cpu);

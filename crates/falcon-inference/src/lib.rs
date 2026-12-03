@@ -5,14 +5,18 @@
 //! streams. It never touches llama.cpp directly; that stays behind
 //! the backend trait.
 
+pub mod cancellation;
 pub mod context;
 pub mod engine;
 pub mod generation;
 pub mod request;
 pub mod sampling;
+pub mod streaming;
 
+pub use cancellation::CancellationToken;
 pub use context::ContextWindow;
 pub use engine::InferenceEngine;
 pub use generation::{GeneratedText, drain};
-pub use request::validate_request;
+pub use request::{validate_chat_messages, validate_request};
 pub use sampling::SamplingParams;
+pub use streaming::drain_controlled;

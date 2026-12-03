@@ -31,6 +31,6 @@ pub use selector::{Selection, SelectionReason, SelectionRequest, select};
 pub use traits::InferenceBackend;
 pub use types::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport,
-    GenerationEvent, GenerationRequest, GenerationStream, ModelFormat, ModelHandle,
-    ModelRequirements, ModelSpec, WorkloadKind,
+    CancellationToken, ChatMessage, ChatRole, GenerationEvent, GenerationRequest, GenerationStream,
+    ModelFormat, ModelHandle, ModelRequirements, ModelSpec, StreamPoll, WorkloadKind,
 };

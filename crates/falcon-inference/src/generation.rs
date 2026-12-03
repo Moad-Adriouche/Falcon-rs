@@ -1,7 +1,9 @@
 //! Draining a generation stream into text.
 
-use falcon_backends::{GenerationEvent, GenerationStream};
+use falcon_backends::GenerationStream;
 use falcon_core::Result;
+
+use crate::streaming::drain_controlled;
 
 /// The result of draining a stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,45 +14,23 @@ pub struct GeneratedText {
     /// the backend failed mid-generation. The text is still whatever
     /// arrived before that.
     pub finished: bool,
+    /// True when the generation stopped because the cancellation
+    /// token was cancelled or the timeout ran out. The text is still
+    /// whatever arrived before the stop.
+    pub cancelled: bool,
 }
 
 /// Drain a stream to completion. Stops at the first stop sequence and
-/// drops it (and anything after it) from the text.
+/// drops it (and anything after it) from the text. No timeout and no
+/// cancellation token: use `streaming::drain_controlled` for those.
 pub fn drain(stream: &mut GenerationStream, stop_sequences: &[String]) -> Result<GeneratedText> {
-    let mut text = String::new();
-    let mut tokens_generated = 0;
-    let mut finished = false;
-    while let Some(event) = stream.next() {
-        match event {
-            GenerationEvent::Token(piece) => {
-                text.push_str(&piece);
-                tokens_generated += 1;
-            }
-            GenerationEvent::Finished { .. } => {
-                finished = true;
-                break;
-            }
-        }
-    }
-    let mut cut = text.len();
-    for stop in stop_sequences {
-        if !stop.is_empty() {
-            if let Some(pos) = text.find(stop.as_str()) {
-                cut = cut.min(pos);
-            }
-        }
-    }
-    text.truncate(cut);
-    Ok(GeneratedText {
-        text,
-        tokens_generated,
-        finished,
-    })
+    drain_controlled(stream, stop_sequences, None, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use falcon_backends::GenerationEvent;
     use std::sync::mpsc;
 
     fn stream_with(events: Vec<GenerationEvent>) -> GenerationStream {
@@ -75,6 +55,7 @@ mod tests {
         assert_eq!(out.text, "Hello world");
         assert_eq!(out.tokens_generated, 2);
         assert!(out.finished);
+        assert!(!out.cancelled);
     }
 
     #[test]
@@ -90,6 +71,7 @@ mod tests {
         let out = drain(&mut stream, &["\n".to_string()]).unwrap();
         assert_eq!(out.text, "Paris is great");
         assert!(out.finished);
+        assert!(!out.cancelled);
     }
 
     #[test]
@@ -98,5 +80,21 @@ mod tests {
         let out = drain(&mut stream, &[]).unwrap();
         assert_eq!(out.text, "half");
         assert!(!out.finished);
+        assert!(!out.cancelled);
+    }
+
+    #[test]
+    fn cancelled_event_is_reported_not_finished() {
+        let mut stream = stream_with(vec![
+            GenerationEvent::Token("half".to_string()),
+            GenerationEvent::Cancelled {
+                tokens_generated: 1,
+            },
+        ]);
+        let out = drain(&mut stream, &[]).unwrap();
+        assert_eq!(out.text, "half");
+        assert_eq!(out.tokens_generated, 1);
+        assert!(!out.finished);
+        assert!(out.cancelled);
     }
 }

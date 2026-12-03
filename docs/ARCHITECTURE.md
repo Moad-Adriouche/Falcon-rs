@@ -186,6 +186,8 @@ pub trait InferenceBackend: Send + Sync {
     fn unload_model(&mut self, handle: ModelHandle) -> Result<(), FalconError>;
     fn generate(&mut self, handle: ModelHandle, req: &GenerationRequest)
         -> Result<GenerationStream, FalconError>;
+    fn apply_chat_template(&mut self, handle: ModelHandle, messages: &[ChatMessage])
+        -> Result<String, FalconError>;
     fn memory_usage(&self) -> BackendMemoryReport;
     fn shutdown(&mut self) -> Result<(), FalconError>;
 }
@@ -201,7 +203,8 @@ Notes:
 
 ```rust
 pub struct GenerationRequest {
-    pub prompt: String,              // Phase 6 adds conversation / chat-template input
+    pub prompt: String,              // empty when chat_messages is used
+    pub chat_messages: Vec<ChatMessage>, // rendered by the backend via the model's own template
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_k: i32,
@@ -209,7 +212,8 @@ pub struct GenerationRequest {
     pub repeat_penalty: f32,
     pub stop_sequences: Vec<String>,
     pub context_limit: Option<u32>,
-    // cancellation: a token / channel, not a boolean flag polled in a loop
+    pub timeout: Option<Duration>,   // wall-clock limit; expiry cancels the generation
+    pub cancellation: Option<CancellationToken>, // shared flag, checked between tokens
 }
 ```
 

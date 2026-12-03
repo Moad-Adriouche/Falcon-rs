@@ -10,7 +10,7 @@ use falcon_core::{FalconError, Result};
 
 use crate::traits::InferenceBackend;
 use crate::types::{
-    BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport,
+    BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
     GenerationEvent, GenerationRequest, GenerationStream, ModelFormat, ModelHandle, ModelSpec,
 };
 
@@ -148,31 +148,66 @@ impl InferenceBackend for MockBackend {
                 handle.0
             )));
         }
-        if req.prompt.trim().is_empty() {
+        if req.prompt.trim().is_empty() && req.chat_messages.is_empty() {
             return Err(FalconError::Internal(
                 "prompt must not be empty".to_string(),
             ));
         }
         // Fixed tokens, capped by max_tokens, sent from a worker
-        // thread so the caller can drain the stream lazily.
+        // thread so the caller can drain the stream lazily. The token
+        // and the timeout are checked before each token, so a
+        // cancelled request ends with `Cancelled`, not `Finished`.
         let tokens: Vec<String> = ["Hello", " from", " the", " mock", " backend", "."]
             .iter()
             .map(|s| s.to_string())
             .take(req.max_tokens as usize)
             .collect();
         let count = tokens.len() as u32;
+        let deadline = req.timeout.map(|t| std::time::Instant::now() + t);
+        let token = req.cancellation.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for token in tokens {
-                if tx.send(GenerationEvent::Token(token)).is_err() {
+            let mut sent = 0;
+            for token_text in tokens {
+                if token.as_ref().is_some_and(|t| t.is_cancelled())
+                    || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    let _ = tx.send(GenerationEvent::Cancelled {
+                        tokens_generated: sent,
+                    });
                     return;
                 }
+                if tx.send(GenerationEvent::Token(token_text)).is_err() {
+                    return;
+                }
+                sent += 1;
             }
             let _ = tx.send(GenerationEvent::Finished {
                 tokens_generated: count,
             });
         });
         Ok(GenerationStream::new(rx))
+    }
+
+    fn apply_chat_template(
+        &mut self,
+        handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        // Test stand-in only: the mock has no model template, so it
+        // joins the turns as plain lines. The real backend always
+        // uses the model's own template.
+        Ok(messages
+            .iter()
+            .map(|m| format!("{}: {}", m.role, m.content))
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     fn memory_usage(&self) -> BackendMemoryReport {
@@ -252,6 +287,16 @@ impl InferenceBackend for FailingBackend {
         ))
     }
 
+    fn apply_chat_template(
+        &mut self,
+        _handle: ModelHandle,
+        _messages: &[ChatMessage],
+    ) -> Result<String> {
+        Err(FalconError::Internal(
+            "failing backend has no chat template".to_string(),
+        ))
+    }
+
     fn memory_usage(&self) -> BackendMemoryReport {
         BackendMemoryReport {
             used_bytes: 0,
@@ -267,6 +312,7 @@ impl InferenceBackend for FailingBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::CancellationToken;
     use std::io::Write;
 
     fn model_file() -> tempfile::NamedTempFile {
@@ -304,11 +350,61 @@ mod tests {
                 GenerationEvent::Finished { tokens_generated } => {
                     assert_eq!(tokens_generated, 3);
                 }
+                GenerationEvent::Cancelled { .. } => panic!("mock generation was cancelled"),
             }
         }
         assert_eq!(tokens, vec!["Hello", " from", " the"]);
         backend.unload_model(handle).unwrap();
         assert!(backend.generate(handle, &req).is_err());
+    }
+
+    #[test]
+    fn cancelled_request_ends_with_cancelled_not_finished() {
+        let mut backend = MockBackend::cpu();
+        let file = model_file();
+        let handle = backend
+            .load_model(&spec(file.path().to_path_buf()))
+            .unwrap();
+        let req = GenerationRequest {
+            prompt: "hi".to_string(),
+            max_tokens: 6,
+            cancellation: Some(CancellationToken::cancelled()),
+            ..Default::default()
+        };
+        let mut stream = backend.generate(handle, &req).unwrap();
+        let mut cancelled = false;
+        let mut tokens = 0;
+        while let Some(event) = stream.next() {
+            match event {
+                GenerationEvent::Token(_) => tokens += 1,
+                GenerationEvent::Finished { .. } => panic!("cancelled request finished"),
+                GenerationEvent::Cancelled { tokens_generated } => {
+                    cancelled = true;
+                    assert_eq!(tokens_generated, 0);
+                }
+            }
+        }
+        assert!(cancelled, "expected a Cancelled event");
+        assert_eq!(tokens, 0);
+        backend.unload_model(handle).unwrap();
+    }
+
+    #[test]
+    fn chat_template_joins_turns_for_the_mock() {
+        let mut backend = MockBackend::cpu();
+        let file = model_file();
+        let handle = backend
+            .load_model(&spec(file.path().to_path_buf()))
+            .unwrap();
+        let rendered = backend
+            .apply_chat_template(
+                handle,
+                &[ChatMessage::user("hi"), ChatMessage::assistant("hello")],
+            )
+            .unwrap();
+        assert!(rendered.contains("user: hi"));
+        assert!(rendered.contains("assistant: hello"));
+        backend.unload_model(handle).unwrap();
     }
 
     #[test]

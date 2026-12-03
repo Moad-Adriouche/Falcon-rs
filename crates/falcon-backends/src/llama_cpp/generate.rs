@@ -3,15 +3,44 @@
 
 use std::num::NonZeroU32;
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use falcon_core::{FalconError, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 
 use super::llama_backend;
-use crate::types::{GenerationEvent, GenerationRequest, ModelSpec};
+use crate::types::{ChatMessage, GenerationEvent, GenerationRequest, ModelSpec};
+
+/// Render a conversation through the model's own chat template.
+/// Fails when the model has no template; FALCON never invents one.
+pub fn render_chat_template(model: &LlamaModel, messages: &[ChatMessage]) -> Result<String> {
+    let template = model
+        .chat_template(None)
+        .map_err(|e| FalconError::Internal(format!("model has no chat template: {e}")))?;
+    let chat: Vec<LlamaChatMessage> = messages
+        .iter()
+        .map(|m| LlamaChatMessage::new(m.role.as_str().to_string(), m.content.clone()))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| {
+            FalconError::Internal(format!(
+                "chat message could not be passed to llama.cpp: {e}"
+            ))
+        })?;
+    model
+        .apply_chat_template(&template, &chat, true)
+        .map_err(|e| {
+            FalconError::Internal(format!("llama.cpp failed to apply the chat template: {e}"))
+        })
+}
+
+/// True when the request was cancelled or its timeout ran out.
+fn stopped(req: &GenerationRequest, deadline: Option<Instant>) -> bool {
+    req.cancellation.as_ref().is_some_and(|t| t.is_cancelled())
+        || deadline.is_some_and(|d| Instant::now() >= d)
+}
 
 /// Run a full generation, sending token events as they are sampled.
 /// Returns the number of tokens generated. The model is borrowed
@@ -41,6 +70,13 @@ pub fn run(
             window
         )));
     }
+    let deadline = req.timeout.map(|t| Instant::now() + t);
+    if stopped(req, deadline) {
+        let _ = tx.send(GenerationEvent::Cancelled {
+            tokens_generated: 0,
+        });
+        return Ok(0);
+    }
 
     // Decode the whole prompt; only the last token needs logits.
     let mut batch = LlamaBatch::new(prompt_tokens.len(), 1);
@@ -55,6 +91,12 @@ pub fn run(
     let mut generated: u32 = 0;
     let mut text = String::new();
     while generated < req.max_tokens {
+        if stopped(req, deadline) {
+            let _ = tx.send(GenerationEvent::Cancelled {
+                tokens_generated: generated,
+            });
+            return Ok(generated);
+        }
         let token = sampler.sample(&ctx, -1);
         if vocab.is_eog(token) {
             break;

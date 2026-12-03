@@ -6,10 +6,10 @@ Principles: **SPEED, EFFICIENCY, RELIABILITY.**
 
 FALCON is an inference *orchestrator*, not a new transformer kernel library and not a GUI for llama.cpp or Ollama. It owns hardware discovery, backend selection, model lifecycle, inference orchestration, memory accounting, workload scheduling, API exposure, and performance monitoring. The mathematics of inference live in a backend (first candidate: llama.cpp via `llama-cpp-2`, Phase 4), behind a stable trait, so a backend can be swapped without a rewrite.
 
-> **Status: Phase 5 - Model Management System.**
-> Phases 0-4 are complete; see `docs/PHASE_0_REPORT.md` through `docs/PHASE_4_REPORT.md`.
-> What works now: workspace, core runtime, hardware detection, backend trait + registry + selector, the llama.cpp adapter (`llama-cpp` backend), the inference engine, model lifecycle + registry + GGUF metadata, and the CLI (`--version`, `--help`, `doctor`, `hardware`, `backends`, `run`, `models`).
-> End-to-end generation (real model, real prompt, real text) is **not yet verified on this VM** - no GGUF model exists here yet. See `docs/PHASE_4_REPORT.md` and `docs/PHASE_5_REPORT.md`.
+> **Status: Phase 6 - Inference Control and Token Generation.**
+> Phases 0-5 are complete; see `docs/PHASE_0_REPORT.md` through `docs/PHASE_5_REPORT.md`.
+> What works now: workspace, core runtime, hardware detection, backend trait + registry + selector, the llama.cpp adapter (`llama-cpp` backend), the inference engine, model lifecycle + registry + GGUF metadata, and the CLI (`--version`, `--help`, `doctor`, `hardware`, `backends`, `run`, `chat`, `models`).
+> End-to-end generation (real model, real prompt, real text) is verified on this VM with Qwen2.5-0.5B-Instruct Q4_K_M. See `docs/PHASE_4_REPORT.md` and `docs/PHASE_5_REPORT.md`.
 > What does **not** work yet: the API. No command pretends to do things it cannot.
 
 ## Target

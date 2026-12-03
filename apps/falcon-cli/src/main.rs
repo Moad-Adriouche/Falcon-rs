@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use falcon_core::error::{FalconError, Result};
 use falcon_core::{Runtime, init_logging, load_config};
 
@@ -50,18 +50,37 @@ enum Commands {
         /// Prompt text.
         #[arg(long)]
         prompt: String,
-        /// Max tokens to generate.
-        #[arg(long, default_value_t = 128)]
-        max_tokens: u32,
-        /// Sampling temperature (0 = greedy).
-        #[arg(long, default_value_t = 0.7)]
-        temperature: f32,
         /// Context window in tokens.
         #[arg(long, default_value_t = 4096)]
         context: u32,
         /// Layers to offload to the GPU. 0 forces CPU-only.
         #[arg(long)]
         gpu_layers: Option<u32>,
+        #[command(flatten)]
+        sampling: SamplingArgs,
+    },
+
+    /// Chat with a GGUF model, one shot. The conversation is
+    /// rendered through the model's own chat template; FALCON never
+    /// invents a template. Loads the model, generates, unloads.
+    Chat {
+        /// Path to a GGUF model file.
+        #[arg(long, value_name = "PATH")]
+        model: PathBuf,
+        /// System prompt, sent as the first turn when given.
+        #[arg(long)]
+        system: Option<String>,
+        /// User message.
+        #[arg(long)]
+        user: String,
+        /// Context window in tokens.
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Layers to offload to the GPU. 0 forces CPU-only.
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+        #[command(flatten)]
+        sampling: SamplingArgs,
     },
 
     /// Manage local GGUF models: list, inspect, load, unload.
@@ -69,6 +88,31 @@ enum Commands {
         #[command(subcommand)]
         action: ModelCommands,
     },
+}
+
+#[derive(Debug, Args)]
+struct SamplingArgs {
+    /// Max tokens to generate.
+    #[arg(long, default_value_t = 128)]
+    max_tokens: u32,
+    /// Sampling temperature (0 = greedy).
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f32,
+    /// Top-k filtering (0 disables it).
+    #[arg(long, default_value_t = 40)]
+    top_k: i32,
+    /// Top-p (nucleus) filtering, (0.0, 1.0].
+    #[arg(long, default_value_t = 0.9)]
+    top_p: f32,
+    /// Repeat penalty (1.0 disables it).
+    #[arg(long, default_value_t = 1.1)]
+    repeat_penalty: f32,
+    /// Stop sequence; repeat the flag for more than one.
+    #[arg(long)]
+    stop: Vec<String>,
+    /// Wall-clock limit for the generation, in seconds.
+    #[arg(long)]
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -134,11 +178,18 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Run {
             model,
             prompt,
-            max_tokens,
-            temperature,
             context,
             gpu_layers,
-        }) => run_model(model, &prompt, max_tokens, temperature, context, gpu_layers),
+            sampling,
+        }) => run_model(model, &prompt, sampling, context, gpu_layers),
+        Some(Commands::Chat {
+            model,
+            system,
+            user,
+            context,
+            gpu_layers,
+            sampling,
+        }) => chat_model(model, system, &user, sampling, context, gpu_layers),
         Some(Commands::Models { action }) => models(cli.config.as_deref(), action),
         None => {
             // No subcommand: show help, as `falcon --help` does.
@@ -154,7 +205,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 5 - model management (verified end to end with a real model)");
+    println!("  status:  Phase 6 - inference control (cancellation, chat templates, streaming)");
     println!();
 
     // 1. Configuration.
@@ -370,8 +421,7 @@ fn backends(action: Option<BackendCommands>) -> Result<()> {
 fn run_model(
     model: PathBuf,
     prompt: &str,
-    max_tokens: u32,
-    temperature: f32,
+    sampling: SamplingArgs,
     context: u32,
     gpu_layers: Option<u32>,
 ) -> Result<()> {
@@ -390,18 +440,79 @@ fn run_model(
     eprintln!("loaded model on backend '{backend_id}'");
     let req = GenerationRequest {
         prompt: prompt.to_string(),
-        max_tokens,
-        temperature,
-        top_k: 40,
-        top_p: 0.9,
-        repeat_penalty: 1.1,
-        stop_sequences: Vec::new(),
+        max_tokens: sampling.max_tokens,
+        temperature: sampling.temperature,
+        top_k: sampling.top_k,
+        top_p: sampling.top_p,
+        repeat_penalty: sampling.repeat_penalty,
+        stop_sequences: sampling.stop,
         context_limit: None,
+        timeout: sampling.timeout_secs.map(std::time::Duration::from_secs),
+        cancellation: None,
+        ..Default::default()
     };
     let out = engine.generate(&req)?;
     print!("{}", out.text);
     println!();
-    if !out.finished {
+    if out.cancelled {
+        eprintln!(
+            "note: generation was cancelled after {} tokens",
+            out.tokens_generated
+        );
+    } else if !out.finished {
+        eprintln!("note: generation ended before finishing");
+    }
+    engine.shutdown()?;
+    Ok(())
+}
+
+fn chat_model(
+    model: PathBuf,
+    system: Option<String>,
+    user: &str,
+    sampling: SamplingArgs,
+    context: u32,
+    gpu_layers: Option<u32>,
+) -> Result<()> {
+    use falcon_backends::{ChatMessage, GenerationRequest, ModelFormat, ModelSpec};
+    use falcon_inference::InferenceEngine;
+
+    let hardware = falcon_hardware::detect()?;
+    let mut engine = InferenceEngine::with_default_backends();
+    let spec = ModelSpec {
+        path: model,
+        format: ModelFormat::Gguf,
+        context_tokens: context,
+        gpu_layers,
+    };
+    let backend_id = engine.load(&spec, &hardware)?;
+    eprintln!("loaded model on backend '{backend_id}'");
+    let mut messages = Vec::new();
+    if let Some(system) = system {
+        messages.push(ChatMessage::system(system));
+    }
+    messages.push(ChatMessage::user(user));
+    let base = GenerationRequest {
+        max_tokens: sampling.max_tokens,
+        temperature: sampling.temperature,
+        top_k: sampling.top_k,
+        top_p: sampling.top_p,
+        repeat_penalty: sampling.repeat_penalty,
+        stop_sequences: sampling.stop,
+        context_limit: None,
+        timeout: sampling.timeout_secs.map(std::time::Duration::from_secs),
+        cancellation: None,
+        ..Default::default()
+    };
+    let out = engine.generate_chat(&messages, &base)?;
+    print!("{}", out.text);
+    println!();
+    if out.cancelled {
+        eprintln!(
+            "note: generation was cancelled after {} tokens",
+            out.tokens_generated
+        );
+    } else if !out.finished {
         eprintln!("note: generation ended before finishing");
     }
     engine.shutdown()?;

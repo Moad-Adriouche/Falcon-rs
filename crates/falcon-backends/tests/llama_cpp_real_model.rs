@@ -41,6 +41,7 @@ fn load_generate_unload_real_model() {
         match event {
             GenerationEvent::Token(piece) => text.push_str(&piece),
             GenerationEvent::Finished { .. } => finished = true,
+            GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
         }
     }
     assert!(finished, "generation did not finish");

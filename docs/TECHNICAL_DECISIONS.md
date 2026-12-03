@@ -49,6 +49,14 @@ Localhost-only binding is a mitigation, not authentication: any local process ca
 
 Metrics are in-memory counters/ring buffers initially; persistence (if any) is decided in Phase 11. No database, no external telemetry service, no phone-home - ever. Benchmark results are files under `benchmarks/`, not a service.
 
+### D-09 - Phase 6 inference control - **Decided 2026-12-03**
+
+**Cancellation:** cooperative, via a shared `CancellationToken` (an `Arc<AtomicBool>`) carried on the request. The backend checks it between tokens and ends the stream with a `Cancelled` event; the drain in `falcon-inference` checks it while waiting (polling every 100 ms when no timeout is set) and treats a timeout the same way. Dropping the stream still stops generation as before. There is no engine-level "cancel the current generation" call: `generate()` holds `&mut self`, so cross-thread cancellation goes through the token the caller put in the request. A cancelled request leaves the model loaded and usable.
+
+**Timeout:** a wall-clock `Duration` on the request. The backend checks the deadline between tokens; the drain enforces it as a backstop with `recv_timeout`, so a backend that ignores the deadline still stops on time at the drain. Expiry is reported as cancellation, not an error.
+
+**Chat templates:** the backend renders conversations through the model's own template (`llama-cpp-2`: `chat_template(None)` + `apply_chat_template`, add_assistant true). FALCON invents no template. A model with no template fails the request with a clear error, and the model stays loaded. Prompt and chat messages are mutually exclusive in validation; the mock backend joins turns as plain lines for tests only and never claims that is a template.
+
 ### D-08 - API server language: Rust, not Go - **Decided 2026-12-02**
 
 **Decision:** The Phase 9 API server stays Rust (`axum` + `tokio`, per D-01). Go was proposed and evaluated, and rejected for this project.

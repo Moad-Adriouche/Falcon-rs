@@ -5,7 +5,7 @@
 use falcon_core::Result;
 
 use crate::types::{
-    BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport,
+    BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
     GenerationRequest, GenerationStream, ModelHandle, ModelSpec,
 };
 
@@ -29,11 +29,22 @@ pub trait InferenceBackend: Send + Sync {
     /// Generate text from a loaded model. Returns a stream of token
     /// events; the caller drains it to completion or drops it to stop
     /// early (cancellation support is reported in capabilities).
+    /// When the request carries `chat_messages`, the backend renders
+    /// them through the model's own chat template first.
     fn generate(
         &mut self,
         handle: ModelHandle,
         req: &GenerationRequest,
     ) -> Result<GenerationStream>;
+
+    /// Render a conversation through the loaded model's own chat
+    /// template, returning the prompt text. Fails when the model has
+    /// no chat template. FALCON never invents a template.
+    fn apply_chat_template(
+        &mut self,
+        handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String>;
 
     /// Memory the backend holds right now.
     fn memory_usage(&self) -> BackendMemoryReport;
