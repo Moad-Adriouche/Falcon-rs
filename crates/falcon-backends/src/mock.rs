@@ -354,6 +354,9 @@ mod tests {
                     assert_eq!(tokens_generated, 3);
                 }
                 GenerationEvent::Cancelled { .. } => panic!("mock generation was cancelled"),
+                GenerationEvent::BackendTimings { .. } => {
+                    panic!("mock backend sends no timings")
+                }
             }
         }
         assert_eq!(tokens, vec!["Hello", " from", " the"]);
@@ -387,6 +390,9 @@ mod tests {
                 GenerationEvent::Cancelled { tokens_generated } => {
                     cancelled = true;
                     assert_eq!(tokens_generated, 0);
+                }
+                GenerationEvent::BackendTimings { .. } => {
+                    panic!("mock backend sends no timings")
                 }
             }
         }
@@ -437,6 +443,82 @@ mod tests {
                 .load_model(&spec(std::path::PathBuf::from("x")))
                 .is_err()
         );
+        assert!(backend.shutdown().is_ok());
+    }
+
+    #[test]
+    fn failure_then_recovery_on_a_working_backend() {
+        // A backend failure must not poison the runtime: the
+        // failing backend refuses the load, and the same model
+        // then loads and generates on a working backend.
+        let file = model_file();
+        let mut failing = FailingBackend::new();
+        assert!(
+            failing
+                .load_model(&spec(file.path().to_path_buf()))
+                .is_err()
+        );
+        let mut working = MockBackend::cpu();
+        let handle = working
+            .load_model(&spec(file.path().to_path_buf()))
+            .unwrap();
+        let req = GenerationRequest {
+            prompt: "hi".to_string(),
+            max_tokens: 2,
+            ..Default::default()
+        };
+        let mut stream = working.generate(handle, &req).unwrap();
+        let mut tokens = Vec::new();
+        while let Some(event) = stream.next() {
+            match event {
+                GenerationEvent::Token(t) => tokens.push(t),
+                GenerationEvent::Finished { .. } => {}
+                GenerationEvent::Cancelled { .. } => panic!("recovered generation cancelled"),
+                GenerationEvent::PromptTokens { .. } => {
+                    panic!("mock backend sends no prompt count")
+                }
+                GenerationEvent::BackendTimings { .. } => {
+                    panic!("mock backend sends no timings")
+                }
+            }
+        }
+        assert_eq!(tokens, vec!["Hello", " from"]);
+        working.unload_model(handle).unwrap();
+    }
+
+    #[test]
+    fn fifty_load_unload_cycles_leave_no_handles_behind() {
+        // Repeated lifecycle operations: every cycle loads,
+        // generates, and unloads, and the backend ends with no
+        // loaded handles and fresh handle ids each time.
+        let mut backend = MockBackend::cpu();
+        let file = model_file();
+        for cycle in 0..50 {
+            let handle = backend
+                .load_model(&spec(file.path().to_path_buf()))
+                .unwrap_or_else(|e| panic!("cycle {cycle}: load failed: {e}"));
+            let req = GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 1,
+                ..Default::default()
+            };
+            let mut stream = backend.generate(handle, &req).unwrap();
+            let mut finished = false;
+            while let Some(event) = stream.next() {
+                if matches!(event, GenerationEvent::Finished { .. }) {
+                    finished = true;
+                }
+            }
+            assert!(finished, "cycle {cycle}: generation did not finish");
+            backend
+                .unload_model(handle)
+                .unwrap_or_else(|e| panic!("cycle {cycle}: unload failed: {e}"));
+            // The handle is dead after unload.
+            assert!(
+                backend.generate(handle, &req).is_err(),
+                "cycle {cycle}: unloaded handle still generates"
+            );
+        }
         assert!(backend.shutdown().is_ok());
     }
 

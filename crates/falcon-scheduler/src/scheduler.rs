@@ -311,6 +311,26 @@ impl Scheduler {
         failed
     }
 
+    /// Cancel every running workload's token, so its generation
+    /// stops at the next token check. The workloads stay Running
+    /// until their leases are returned through `complete`, which
+    /// releases the reservations; cancelling alone never frees
+    /// anything. Used on server shutdown, so a stuck generation
+    /// cannot hold the shutdown (and its lease) forever. Returns
+    /// the cancelled workload ids.
+    pub fn cancel_all_running(&mut self) -> Vec<WorkloadId> {
+        let running: Vec<WorkloadId> = self
+            .workloads
+            .values()
+            .filter(|w| w.state == WorkloadState::Running)
+            .map(|w| w.id)
+            .collect();
+        for id in &running {
+            self.cancel(*id);
+        }
+        running
+    }
+
     /// Record a loaded model and reserve its memory in the
     /// scheduler's book, so admission accounts for it and eviction
     /// can free it. An already-noted model is an error.
@@ -691,6 +711,34 @@ mod tests {
         );
         assert_eq!(s.reserved_ram(), 0);
         assert_eq!(s.running_len(), 0);
+    }
+
+    #[test]
+    fn cancel_all_running_cancels_tokens_but_keeps_leases_until_complete() {
+        let mut s = scheduler();
+        let first = s.submit(workload("a", Priority::Normal, 1024));
+        let second = s.submit(workload("b", Priority::Normal, 1024));
+        let lease = match s.admit_next_at(now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, first);
+        // The second workload is still queued: only the running
+        // one is cancelled.
+        let cancelled = s.cancel_all_running();
+        assert_eq!(cancelled, vec![first]);
+        assert!(s.workload(first).unwrap().cancellation.is_cancelled());
+        assert!(!s.workload(second).unwrap().cancellation.is_cancelled());
+        // Cancelling alone frees nothing: the lease is returned
+        // only when the generation ends and `complete` runs.
+        assert_eq!(s.running_len(), 1);
+        assert!(s.reserved_ram() > 0);
+        s.complete(lease.id, WorkloadOutcome::Cancelled).unwrap();
+        assert_eq!(s.workload_state(first), Some(WorkloadState::Cancelled));
+        assert_eq!(s.reserved_ram(), 0);
+        assert_eq!(s.running_len(), 0);
+        // Nothing running any more: a second call is a no-op.
+        assert!(s.cancel_all_running().is_empty());
     }
 
     #[test]

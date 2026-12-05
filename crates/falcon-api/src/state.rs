@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use falcon_backends::{BackendId, BackendRegistry, ModelFormat, ModelSpec};
 use falcon_core::config::FalconConfig;
@@ -23,6 +23,7 @@ use falcon_inference::InferenceEngine;
 use falcon_memory::{EstimateInputs, MemoryManager, MemorySnapshot};
 use falcon_models::ModelRegistry;
 use falcon_scheduler::{Scheduler, SchedulerStatus};
+use falcon_telemetry::{Diagnostics, DiagnosticsSnapshot, Metrics, MetricsSnapshot};
 
 /// A model the engine currently has loaded.
 #[derive(Debug, Clone)]
@@ -34,16 +35,6 @@ pub struct LoadedModel {
     pub gpu_layers: Option<u32>,
 }
 
-/// In-memory counters for `GET /metrics`. No persistence, no
-/// external service; the numbers reset when the server restarts.
-#[derive(Debug, Clone, Copy)]
-pub struct Metrics {
-    pub requests: u64,
-    pub generations: u64,
-    pub tokens_generated: u64,
-    pub errors: u64,
-}
-
 /// The server's shared state.
 pub struct Runtime {
     pub config: FalconConfig,
@@ -52,7 +43,8 @@ pub struct Runtime {
     scheduler: Mutex<Scheduler>,
     registry: Mutex<ModelRegistry>,
     loaded: Mutex<Option<LoadedModel>>,
-    metrics: Mutex<Metrics>,
+    telemetry: Metrics,
+    diagnostics: Diagnostics,
     admin_token: String,
     admin_token_generated: bool,
     id_counter: AtomicU64,
@@ -83,12 +75,8 @@ impl Runtime {
             scheduler: Mutex::new(scheduler),
             registry: Mutex::new(registry),
             loaded: Mutex::new(None),
-            metrics: Mutex::new(Metrics {
-                requests: 0,
-                generations: 0,
-                tokens_generated: 0,
-                errors: 0,
-            }),
+            telemetry: Metrics::new(),
+            diagnostics: Diagnostics::default(),
             admin_token,
             admin_token_generated,
             id_counter: AtomicU64::new(0),
@@ -121,22 +109,72 @@ impl Runtime {
         format!("{prefix}-{n}")
     }
 
-    pub fn metrics(&self) -> Metrics {
-        *self.metrics.lock().unwrap()
+    /// Process metrics, for `GET /metrics`. In-memory only; the
+    /// numbers reset when the server restarts.
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.telemetry.snapshot()
+    }
+
+    pub fn diagnostics(&self) -> DiagnosticsSnapshot {
+        self.diagnostics.snapshot()
+    }
+
+    /// Telemetry recording is a no-op when `[telemetry] enabled`
+    /// is false. Every `record_*` below checks this first, so a
+    /// disabled server records nothing at all.
+    fn telemetry_on(&self) -> bool {
+        self.config.telemetry.enabled
     }
 
     pub fn record_request(&self) {
-        self.metrics.lock().unwrap().requests += 1;
+        if self.telemetry_on() {
+            self.telemetry.record_request();
+        }
     }
 
     pub fn record_error(&self) {
-        self.metrics.lock().unwrap().errors += 1;
+        if self.telemetry_on() {
+            self.telemetry.record_error();
+        }
     }
 
-    pub fn record_generation(&self, tokens: u64) {
-        let mut metrics = self.metrics.lock().unwrap();
-        metrics.generations += 1;
-        metrics.tokens_generated += tokens;
+    /// Record an error message in the diagnostics history. The
+    /// caller passes an already-redacted message: internal paths
+    /// never reach the history.
+    pub fn record_diagnostic_error(&self, message: &str) {
+        if self.telemetry_on() {
+            self.diagnostics.record_error(message);
+        }
+    }
+
+    pub fn record_generation_timing(&self, timing: &falcon_telemetry::GenerationTiming) {
+        if self.telemetry_on() {
+            self.telemetry.record_generation(timing);
+        }
+    }
+
+    pub fn record_load(&self, duration: Duration) {
+        if self.telemetry_on() {
+            self.telemetry.record_load(duration);
+        }
+    }
+
+    pub fn record_load_error(&self) {
+        if self.telemetry_on() {
+            self.telemetry.record_load_error();
+        }
+    }
+
+    pub fn record_admission(&self, duration: Duration) {
+        if self.telemetry_on() {
+            self.telemetry.record_admission(duration);
+        }
+    }
+
+    pub fn record_selection(&self, backend: &BackendId, model: &str) {
+        if self.telemetry_on() {
+            self.diagnostics.record_selection(backend.as_str(), model);
+        }
     }
 
     /// Paths that must never appear in an error body.
@@ -221,13 +259,19 @@ impl Runtime {
             context_tokens,
             gpu_layers,
         };
+        let load_started = Instant::now();
         let backend = {
             let mut engine = self.engine.lock().unwrap();
             engine.load(&spec, &self.hardware)
         };
         let backend = match backend {
-            Ok(backend) => backend,
+            Ok(backend) => {
+                self.record_load(load_started.elapsed());
+                self.record_selection(&backend, name);
+                backend
+            }
             Err(e) => {
+                self.record_load_error();
                 self.scheduler.lock().unwrap().note_unloaded(name);
                 return Err(e);
             }
@@ -282,7 +326,11 @@ impl Runtime {
         Ok(())
     }
 
-    /// Admit a generation workload. Returns the workload id and
+    /// Admit a generation workload. Expired leases are reaped
+    /// first, so a lease whose deadline passed (a generation that
+    /// never returned it) cannot block admission forever: the
+    /// reaping that only existed in tests before Phase 12 now runs
+    /// on the real admission path. Returns the workload id and
     /// the scheduler's decision: `Admitted` carries the lease,
     /// `Evict` names loaded models to unload before retrying,
     /// `None` means it cannot run now (model busy, or it failed
@@ -292,9 +340,31 @@ impl Runtime {
         workload: falcon_scheduler::Workload,
     ) -> (falcon_scheduler::WorkloadId, falcon_scheduler::Admission) {
         let mut scheduler = self.scheduler.lock().unwrap();
+        scheduler.reap_expired(std::time::Instant::now());
         let id = scheduler.submit(workload);
         let decision = scheduler.admit_next();
         (id, decision)
+    }
+
+    /// Reap leases past their deadline now, releasing their
+    /// reservations and failing their workloads. Returns the
+    /// failed workload ids. Admission already does this; this
+    /// entry point exists so shutdown and diagnostics can do it
+    /// without submitting a workload.
+    pub fn reap_expired_leases(&self) -> Vec<falcon_scheduler::WorkloadId> {
+        self.scheduler
+            .lock()
+            .unwrap()
+            .reap_expired(std::time::Instant::now())
+    }
+
+    /// Cancel every running workload's token, so in-flight
+    /// generations stop at the next token check. Used on server
+    /// shutdown. The leases are still returned by the generation
+    /// tasks themselves, through `complete_lease`, so cancelling
+    /// here never leaks a reservation. Returns the cancelled ids.
+    pub fn cancel_running_workloads(&self) -> Vec<falcon_scheduler::WorkloadId> {
+        self.scheduler.lock().unwrap().cancel_all_running()
     }
 
     /// The scheduler's decision for a workload that was not
@@ -514,5 +584,116 @@ mod tests {
         model_file(&dir, "alpha");
         let err = runtime.unload_model("alpha").unwrap_err();
         assert!(err.to_string().contains("is not loaded"));
+    }
+
+    #[test]
+    fn expired_lease_is_reaped_and_frees_its_reservation() {
+        use falcon_scheduler::{Priority, Workload, WorkloadOutcome};
+        use std::time::Duration;
+
+        let runtime = test_runtime();
+        let dir = runtime.config.model_dir.clone();
+        let path = model_file(&dir, "alpha");
+        runtime.load_model("alpha", 2048, None).unwrap();
+        let reserved_after_load = runtime.memory_reserved_bytes();
+        assert!(reserved_after_load > 0);
+        let inputs = estimate_inputs(&path, 2048, None, &runtime.hardware);
+        let workload = Workload::new("alpha", BackendId::new("cpu"), Priority::Normal, inputs)
+            .with_lease_timeout(Duration::from_millis(1));
+        let (id, decision) = runtime.admit_workload(workload);
+        let lease = match decision {
+            falcon_scheduler::Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(runtime.scheduler_status().running, 1);
+        std::thread::sleep(Duration::from_millis(5));
+        // Admission reaps first, but this call reaps directly:
+        // the expired lease is returned and its reservation freed.
+        let reaped = runtime.reap_expired_leases();
+        assert_eq!(reaped, vec![id]);
+        assert_eq!(runtime.scheduler_status().running, 0);
+        assert_eq!(runtime.memory_reserved_bytes(), reserved_after_load);
+        assert!(
+            runtime
+                .workload_error(id)
+                .as_deref()
+                .unwrap()
+                .contains("lease expired")
+        );
+        // A lease that was already reaped cannot be completed.
+        runtime.complete_lease(lease, WorkloadOutcome::Cancelled);
+        assert_eq!(runtime.scheduler_status().running, 0);
+        runtime.unload_model("alpha").unwrap();
+    }
+
+    #[test]
+    fn admission_reaps_an_expired_lease_before_deciding() {
+        use falcon_scheduler::{Priority, Workload};
+        use std::time::Duration;
+
+        let runtime = test_runtime();
+        let dir = runtime.config.model_dir.clone();
+        let path = model_file(&dir, "alpha");
+        runtime.load_model("alpha", 2048, None).unwrap();
+        let inputs = estimate_inputs(&path, 2048, None, &runtime.hardware);
+        let first = Workload::new("alpha", BackendId::new("cpu"), Priority::Normal, inputs)
+            .with_lease_timeout(Duration::from_millis(1));
+        let (first_id, decision) = runtime.admit_workload(first);
+        assert!(matches!(decision, falcon_scheduler::Admission::Admitted(_)));
+        std::thread::sleep(Duration::from_millis(5));
+        // The next admission reaps the expired lease first, so
+        // the model is free again even though nobody returned it.
+        let inputs = estimate_inputs(&path, 2048, None, &runtime.hardware);
+        let second = Workload::new("alpha", BackendId::new("cpu"), Priority::Normal, inputs);
+        let (second_id, decision) = runtime.admit_workload(second);
+        assert_ne!(first_id, second_id);
+        assert!(
+            matches!(decision, falcon_scheduler::Admission::Admitted(_)),
+            "second admission blocked by the expired lease: {decision:?}"
+        );
+        assert!(
+            runtime
+                .workload_error(first_id)
+                .as_deref()
+                .unwrap()
+                .contains("lease expired")
+        );
+        let lease = match decision {
+            falcon_scheduler::Admission::Admitted(lease) => lease,
+            _ => unreachable!(),
+        };
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+        runtime.unload_model("alpha").unwrap();
+    }
+
+    #[test]
+    fn cancel_running_workloads_cancels_tokens_without_leaking_leases() {
+        use falcon_scheduler::{Priority, Workload, WorkloadOutcome};
+
+        let runtime = test_runtime();
+        let dir = runtime.config.model_dir.clone();
+        let path = model_file(&dir, "alpha");
+        runtime.load_model("alpha", 2048, None).unwrap();
+        let inputs = estimate_inputs(&path, 2048, None, &runtime.hardware);
+        let (id, decision) = runtime.admit_workload(Workload::new(
+            "alpha",
+            BackendId::new("cpu"),
+            Priority::Normal,
+            inputs,
+        ));
+        let lease = match decision {
+            falcon_scheduler::Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        let cancelled = runtime.cancel_running_workloads();
+        assert_eq!(cancelled, vec![id]);
+        assert!(runtime.workload_token(id).unwrap().is_cancelled());
+        // Cancelling alone frees nothing; the lease is returned
+        // when the generation task ends.
+        assert_eq!(runtime.scheduler_status().running, 1);
+        runtime.complete_lease(lease, WorkloadOutcome::Cancelled);
+        assert_eq!(runtime.scheduler_status().running, 0);
+        assert!(runtime.cancel_running_workloads().is_empty());
+        runtime.unload_model("alpha").unwrap();
     }
 }

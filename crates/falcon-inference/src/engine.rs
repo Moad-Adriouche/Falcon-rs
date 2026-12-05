@@ -154,6 +154,10 @@ impl InferenceEngine {
     /// backend still stops on time. The model stays loaded: call
     /// this as many times as needed without reloading.
     pub fn generate(&mut self, req: &GenerationRequest) -> Result<GeneratedText> {
+        // Setup time is validation plus the `backend.generate()`
+        // call, before the drain starts. It is recorded on the
+        // result's timing, next to the drain's own split.
+        let setup_started = std::time::Instant::now();
         let loaded = self
             .loaded
             .as_ref()
@@ -167,12 +171,14 @@ impl InferenceEngine {
             ))
         })?;
         let mut stream = backend.generate(loaded.handle, req)?;
-        let out = drain_controlled(
+        let setup = setup_started.elapsed();
+        let mut out = drain_controlled(
             &mut stream,
             &req.stop_sequences,
             req.timeout,
             req.cancellation.as_ref(),
         )?;
+        out.timing.setup = setup;
         self.window.record_generated(out.tokens_generated);
         Ok(out)
     }
@@ -641,5 +647,148 @@ mod tests {
         engine.unload().unwrap();
         assert_eq!(engine.memory_manager().unwrap().reservation_count(), 0);
         assert_eq!(engine.memory_manager().unwrap().reserved_ram(), 0);
+    }
+
+    #[test]
+    fn twenty_five_load_unload_cycles_release_every_reservation() {
+        // Repeated lifecycle operations with a memory manager:
+        // every cycle must end with no reservation held, so the
+        // budget does not shrink across a long session.
+        use falcon_memory::MemoryManager;
+
+        let mut engine = engine_with_mock();
+        engine.set_memory_manager(MemoryManager::new(
+            falcon_core::config::MemoryConfig::default(),
+        ));
+        let hardware = detect().unwrap();
+        let file = model_file();
+        for cycle in 0..25 {
+            engine
+                .load(
+                    &ModelSpec {
+                        path: file.path().to_path_buf(),
+                        format: falcon_backends::ModelFormat::Gguf,
+                        context_tokens: 2048,
+                        gpu_layers: None,
+                    },
+                    &hardware,
+                )
+                .unwrap_or_else(|e| panic!("cycle {cycle}: load failed: {e}"));
+            assert_eq!(
+                engine.memory_manager().unwrap().reservation_count(),
+                1,
+                "cycle {cycle}: reservation missing while loaded"
+            );
+            let out = engine
+                .generate(&GenerationRequest {
+                    prompt: "hi".to_string(),
+                    max_tokens: 1,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("cycle {cycle}: generate failed: {e}"));
+            assert!(out.finished, "cycle {cycle}: generation did not finish");
+            engine
+                .unload()
+                .unwrap_or_else(|e| panic!("cycle {cycle}: unload failed: {e}"));
+            assert!(!engine.is_loaded(), "cycle {cycle}: still loaded");
+            assert_eq!(
+                engine.memory_manager().unwrap().reservation_count(),
+                0,
+                "cycle {cycle}: reservation leaked"
+            );
+            assert_eq!(
+                engine.memory_manager().unwrap().reserved_ram(),
+                0,
+                "cycle {cycle}: reserved RAM leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_load_leaves_nothing_loaded_and_the_next_load_works() {
+        // An interrupted or failed load must not leave the engine
+        // half-loaded: the next load of a good model succeeds.
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let err = engine
+            .load(
+                &ModelSpec {
+                    path: std::path::PathBuf::from("/no/such/model.gguf"),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not found") || err.to_string().contains("no such"));
+        assert!(!engine.is_loaded());
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        assert!(engine.is_loaded());
+        let out = engine
+            .generate(&GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(out.finished);
+        engine.unload().unwrap();
+    }
+
+    #[test]
+    fn zero_timeout_request_is_rejected_and_the_model_still_works() {
+        // A request with a zero timeout is invalid, not a silent
+        // instant cancellation: validation rejects it before the
+        // backend runs, and the model stays loaded for the next
+        // request.
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let err = engine
+            .generate(&GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 6,
+                timeout: Some(std::time::Duration::from_nanos(0)),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("timeout must be greater than zero")
+        );
+        assert!(engine.is_loaded());
+        let again = engine
+            .generate(&GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(again.finished, "model did not recover after rejection");
+        assert_eq!(again.text, "Hello from");
+        engine.unload().unwrap();
     }
 }

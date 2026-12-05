@@ -2,11 +2,12 @@
 
 use falcon_backends::GenerationStream;
 use falcon_core::Result;
+use falcon_telemetry::GenerationTiming;
 
 use crate::streaming::drain_controlled;
 
 /// The result of draining a stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedText {
     pub text: String,
     pub tokens_generated: u32,
@@ -22,6 +23,9 @@ pub struct GeneratedText {
     /// token was cancelled or the timeout ran out. The text is still
     /// whatever arrived before the stop.
     pub cancelled: bool,
+    /// The measured timing split for this generation: what FALCON
+    /// spent versus what the backend spent.
+    pub timing: GenerationTiming,
 }
 
 /// Drain a stream to completion. Stops at the first stop sequence and

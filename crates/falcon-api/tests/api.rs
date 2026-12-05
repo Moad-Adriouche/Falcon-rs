@@ -370,7 +370,7 @@ async fn health_reports_ok() {
     let (status, body) = call(router(rt), Method::GET, "/health", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
-    assert_eq!(body["phase"], 9);
+    assert_eq!(body["phase"], 12);
 }
 
 #[tokio::test]
@@ -735,7 +735,7 @@ async fn runtime_hardware_and_metrics_endpoints() {
     let (router, _dir) = loaded_router().await;
     let (status, body) = call(router.clone(), Method::GET, "/runtime", json!({})).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["phase"], 9);
+    assert_eq!(body["phase"], 12);
     assert_eq!(body["loaded_model"]["name"], "alpha");
     let (status, body) = call(router.clone(), Method::GET, "/hardware", json!({})).await;
     assert_eq!(status, StatusCode::OK);
@@ -752,4 +752,309 @@ async fn unknown_route_is_a_json_404() {
     let (status, body) = call(router(rt), Method::GET, "/nope", json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn ten_load_generate_unload_cycles_leave_no_reservations() {
+    // Repeated lifecycle operations over HTTP: every cycle loads,
+    // generates, and unloads, and the server ends with no memory
+    // reserved and no workload running.
+    let (rt, dir) = test_runtime();
+    model_file(dir.path(), "alpha");
+    let router = router(rt.clone());
+    for cycle in 0..10 {
+        let (status, _) = call_raw(
+            router.clone(),
+            Method::POST,
+            "/models/load",
+            &auth(),
+            r#"{"model":"alpha"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "cycle {cycle}: load failed");
+        let (status, body) = call(
+            router.clone(),
+            Method::POST,
+            "/v1/completions",
+            json!({"model": "alpha", "prompt": "hi", "max_tokens": 2}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "cycle {cycle}: completion failed");
+        assert_eq!(body["choices"][0]["text"], "Hello from");
+        let (status, _) = call_raw(
+            router.clone(),
+            Method::POST,
+            "/models/unload",
+            &auth(),
+            r#"{"model":"alpha"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "cycle {cycle}: unload failed");
+        assert_eq!(
+            rt.memory_reserved_bytes(),
+            0,
+            "cycle {cycle}: reserved memory leaked"
+        );
+        assert_eq!(rt.scheduler_status().running, 0);
+    }
+    let (status, body) = call(router, Method::GET, "/metrics", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["loads"], 10);
+    assert_eq!(body["generations"], 10);
+    assert_eq!(body["memory_reserved_bytes"], 0);
+    assert_eq!(body["scheduler"]["running"], 0);
+}
+
+/// A backend that generates one token every 100 ms until its
+/// cancellation token fires, so a shutdown mid-generation can be
+/// tested: the server must stop promptly instead of waiting for
+/// the generation to finish on its own.
+struct SlowBackend {
+    loaded: std::collections::HashSet<ModelHandle>,
+    next_handle: u64,
+}
+
+impl SlowBackend {
+    fn new() -> Self {
+        Self {
+            loaded: std::collections::HashSet::new(),
+            next_handle: 1,
+        }
+    }
+}
+
+impl InferenceBackend for SlowBackend {
+    fn id(&self) -> BackendId {
+        BackendId::new("slow")
+    }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cpu
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            max_context_tokens: Some(8192),
+            streaming: true,
+            cancellation: true,
+            gpu_offload: false,
+            max_concurrent_generations: 1,
+        }
+    }
+
+    fn health(&self) -> BackendHealth {
+        BackendHealth::Healthy
+    }
+
+    fn load_model(&mut self, spec: &ModelSpec) -> Result<ModelHandle> {
+        if !spec.path.exists() {
+            return Err(FalconError::Io {
+                path: Some(spec.path.clone()),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "model file not found"),
+            });
+        }
+        let handle = ModelHandle(self.next_handle);
+        self.next_handle += 1;
+        self.loaded.insert(handle);
+        Ok(handle)
+    }
+
+    fn unload_model(&mut self, handle: ModelHandle) -> Result<()> {
+        if self.loaded.remove(&handle) {
+            Ok(())
+        } else {
+            Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )))
+        }
+    }
+
+    fn generate(
+        &mut self,
+        handle: ModelHandle,
+        req: &GenerationRequest,
+    ) -> Result<GenerationStream> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        let token = req.cancellation.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    let _ = tx.send(GenerationEvent::Cancelled {
+                        tokens_generated: 0,
+                    });
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    let _ = tx.send(GenerationEvent::Cancelled {
+                        tokens_generated: 0,
+                    });
+                    return;
+                }
+                if tx.send(GenerationEvent::Token("x".to_string())).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(GenerationEvent::Finished {
+                tokens_generated: 100,
+            });
+        });
+        Ok(GenerationStream::new(rx))
+    }
+
+    fn apply_chat_template(
+        &mut self,
+        _handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        Ok(messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn memory_usage(&self) -> BackendMemoryReport {
+        BackendMemoryReport {
+            used_bytes: 0,
+            available_bytes: None,
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        self.loaded.clear();
+        Ok(())
+    }
+}
+
+// Multi-thread: the server task must run while this test waits
+// for the first token chunk. On the default current-thread
+// runtime the test task would block the executor and the server
+// would never answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_mid_generation_cancels_it_and_stops_promptly() {
+    // The client is plain std sockets on its own thread: this
+    // crate's tokio build has no `io-util` feature, so tokio's
+    // buffered IO is not available here. The server itself is
+    // still the real axum server, on a real port.
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let (rt, dir) = runtime_with_backend(Box::new(SlowBackend::new()));
+    model_file(dir.path(), "alpha");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(falcon_api::serve_listener(
+        rt.clone(),
+        listener,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+    // Fired when the first token chunk arrives; the client thread
+    // then keeps reading until the server closes the stream.
+    let (token_tx, token_rx) = std::sync::mpsc::channel::<()>();
+    let client = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let load_body = r#"{"model":"alpha"}"#;
+        stream
+            .write_all(
+                format!(
+                    "POST /models/load HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\ncontent-type: application/json\r\nauthorization: Bearer {TOKEN}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{load_body}",
+                    load_body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("200"), "load status line: {line}");
+        // Read the body by Content-Length, not to EOF: the
+        // server may keep the connection alive, and reading to
+        // EOF would block until the read timeout (or a reset).
+        let mut content_length = 0usize;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header == "\r\n" {
+                break;
+            }
+            if let Some(value) = header
+                .strip_prefix("content-length:")
+                .or_else(|| header.strip_prefix("Content-Length:"))
+            {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("loaded"),
+            "load body: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // Start a streaming generation that would run for 10
+        // seconds on its own, and wait for the first token.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let gen_body = r#"{"model":"alpha","prompt":"hi","max_tokens":100,"stream":true}"#;
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/completions HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{gen_body}",
+                    gen_body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        for _ in 0..40 {
+            let mut chunk = String::new();
+            let n = reader.read_line(&mut chunk).unwrap();
+            assert!(n > 0, "stream closed before the first token");
+            if chunk.starts_with("data:") && !chunk.contains("[DONE]") {
+                let _ = token_tx.send(());
+                break;
+            }
+        }
+        // Keep reading until the server closes the connection.
+        let mut rest = String::new();
+        let _ = reader.read_to_string(&mut rest);
+    });
+
+    token_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no token chunk arrived before shutdown");
+    assert_eq!(rt.scheduler_status().running, 1);
+    // The loaded model's reservation stays: only the
+    // generation's lease is returned, not the model itself.
+    let reserved_before = rt.memory_reserved_bytes();
+    assert!(reserved_before > 0);
+
+    // Shut down now: the server must stop promptly, not after
+    // the 10 second generation, and the lease must be returned.
+    let _ = shutdown_tx.send(());
+    let stopped = tokio::time::timeout(Duration::from_secs(10), server).await;
+    assert!(stopped.is_ok(), "server did not stop within 10s");
+    assert!(stopped.unwrap().is_ok());
+    assert_eq!(rt.scheduler_status().running, 0);
+    assert_eq!(rt.memory_reserved_bytes(), reserved_before);
+    client.join().expect("client thread panicked");
 }

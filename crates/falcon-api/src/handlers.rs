@@ -99,7 +99,7 @@ pub async fn health(State(rt): State<SharedRuntime>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "service": "falcon",
-        "phase": 9,
+        "phase": 12,
         "uptime_secs": rt.uptime_secs(),
     }))
 }
@@ -206,7 +206,7 @@ pub async fn runtime_info(State(rt): State<SharedRuntime>) -> Json<Value> {
         })
     });
     Json(json!({
-        "phase": 9,
+        "phase": 12,
         "api": {
             "host": rt.config.api.host,
             "port": rt.config.api.port,
@@ -231,19 +231,33 @@ pub async fn runtime_info(State(rt): State<SharedRuntime>) -> Json<Value> {
 pub async fn metrics(State(rt): State<SharedRuntime>) -> Json<Value> {
     rt.record_request();
     let m = rt.metrics();
+    let diag = rt.diagnostics();
     let scheduler = rt.scheduler_status();
     Json(json!({
         "uptime_secs": rt.uptime_secs(),
+        "rss_bytes": diag.rss_bytes,
+        "open_fds": diag.open_fds,
         "requests": m.requests,
         "generations": m.generations,
         "tokens_generated": m.tokens_generated,
         "errors": m.errors,
+        "loads": m.loads,
+        "load_errors": m.load_errors,
+        "load_ms": m.load_ms,
+        "generation_ms": m.generation_ms,
+        "time_to_first_token_ms": m.time_to_first_token_ms,
+        "falcon_work_ms": m.falcon_work_ms,
+        "backend_eval_ms": m.backend_eval_ms,
+        "prompt_eval_ms": m.prompt_eval_ms,
+        "admission_ms": m.admission_ms,
         "scheduler": {
             "queued": scheduler.queued,
             "running": scheduler.running,
             "reserved_ram_bytes": scheduler.reserved_ram_bytes,
         },
         "memory_reserved_bytes": rt.memory_reserved_bytes(),
+        "recent_errors": diag.recent_errors,
+        "recent_selections": diag.recent_selections,
     }))
 }
 
@@ -317,7 +331,9 @@ async fn run_generation(
         &rt.hardware,
     );
     let workload = Workload::new(&model, loaded.backend.clone(), Priority::Normal, inputs);
+    let admitted_at = std::time::Instant::now();
     let (workload_id, decision) = rt.admit_workload(workload);
+    rt.record_admission(admitted_at.elapsed());
     let lease = match decision {
         Admission::Admitted(lease) => lease,
         Admission::Evict(names) => {
@@ -563,11 +579,13 @@ fn run_stream_blocking(
                 WorkloadOutcome::Failed("generation ended without finishing".to_string())
             };
             rt.complete_lease(lease, result);
-            rt.record_generation(u64::from(out.tokens_generated));
+            rt.record_generation_timing(&out.timing);
         }
         Err(e) => {
             rt.complete_lease(lease, WorkloadOutcome::Failed(e.to_string()));
             rt.record_error();
+            let message = crate::errors::redact_paths(&e.to_string(), &rt.redact_paths());
+            rt.record_diagnostic_error(&message);
         }
     }
     outcome

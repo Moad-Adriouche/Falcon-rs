@@ -600,6 +600,66 @@ mod tests {
     }
 
     #[test]
+    fn twenty_load_unload_cycles_release_every_reservation() {
+        // Repeated lifecycle operations: every cycle ends
+        // Unloaded with no reservation held, so a long session
+        // does not shrink the budget or strand a model record.
+        use falcon_memory::MemoryManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        manager.set_memory_manager(MemoryManager::new(
+            falcon_core::config::MemoryConfig::default(),
+        ));
+        for cycle in 0..20 {
+            manager
+                .load("one", 2048, None, &hardware)
+                .unwrap_or_else(|e| panic!("cycle {cycle}: load failed: {e}"));
+            assert_eq!(manager.state("one"), Some(ModelState::Loaded));
+            assert_eq!(
+                manager.memory_manager().unwrap().reservation_count(),
+                1,
+                "cycle {cycle}: reservation missing while loaded"
+            );
+            manager
+                .unload("one")
+                .unwrap_or_else(|e| panic!("cycle {cycle}: unload failed: {e}"));
+            assert_eq!(manager.state("one"), Some(ModelState::Unloaded));
+            assert_eq!(
+                manager.memory_manager().unwrap().reservation_count(),
+                0,
+                "cycle {cycle}: reservation leaked"
+            );
+            assert_eq!(
+                manager.memory_manager().unwrap().reserved_ram(),
+                0,
+                "cycle {cycle}: reserved RAM leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_model_does_not_block_loading_another_model() {
+        // One model's failure is contained: the failed record
+        // keeps its error, and an unrelated model still loads.
+        let dir = tempfile::tempdir().unwrap();
+        let bad = gguf_file(dir.path(), "bad.gguf");
+        let good = gguf_file(dir.path(), "good.gguf");
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        manager.register(&bad).unwrap();
+        manager.register(&good).unwrap();
+        std::fs::remove_file(&bad).unwrap();
+        assert!(manager.load("bad", 2048, None, &hardware).is_err());
+        assert_eq!(manager.state("bad"), Some(ModelState::Failed));
+        manager.load("good", 2048, None, &hardware).unwrap();
+        assert_eq!(manager.state("good"), Some(ModelState::Loaded));
+        assert_eq!(manager.state("bad"), Some(ModelState::Failed));
+        manager.unload("good").unwrap();
+    }
+
+    #[test]
     fn load_holds_a_reservation_until_unload() {
         use falcon_memory::MemoryManager;
 

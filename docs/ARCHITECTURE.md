@@ -308,6 +308,85 @@ GET  /metrics
   ThinkPad runbook is `docs/GPU_VERIFICATION.md`, and the
   Phase 10 gate closes only when it runs there.
 
-## 11. Not in the architecture yet
+## 11. Telemetry and performance (Phase 11, implemented)
+
+`falcon-telemetry` holds the measurement side: `Metrics` (in-memory
+counters and timing stats), `Diagnostics` (uptime, RSS, bounded
+32-entry ring buffers for recent errors and backend selections),
+and `GenerationTiming` (the measured split of one generation).
+Recording is off the generation hot path: atomics for counts, one
+short lock per generation or load, never per token. `[telemetry]
+enabled = false` records nothing at all. Nothing is persisted
+and nothing leaves the machine: the snapshot is served on `GET
+/metrics`, and benchmark results are files under `benchmarks/`
+plus `docs/PERFORMANCE.md`.
+
+The overhead split is measured, not estimated. The drain loop
+times each blocking wait on the backend's channel: while the
+drain waits, the backend is working. The rest of the drain
+(string appends, stop checks, channel handling) is FALCON's own
+work. The backend's own numbers come from llama.cpp's perf
+counters (`LlamaContext::timings`), reported through the stream
+as `GenerationEvent::BackendTimings` and carried on
+`GeneratedText` / `StreamOutcome`. Both drains (engine and API
+SSE) measure the same split. Measured on this VM, FALCON's own
+work is about 0.01% of a generation; see `docs/PERFORMANCE.md`
+for the numbers.
+
+One optimisation came out of the profiling (D-13): the llama.cpp
+context is created once per loaded model and reused across
+generations, with the KV cache cleared and the perf counters
+reset at the start of each generation. The context lives in the
+same `LoadedModel` struct as the model, declared first so it
+always drops before the model, and is a `LlamaContext<'static>`
+built with an `unsafe` transmute. That is the only `unsafe`
+block in FALCON's own code. A real-model test proves the reuse
+is safe: a second generation on the same load produces exactly
+the text a fresh load produces for the same prompt.
+
+Criterion benches under `benchmarks/` (fixed model, prompt,
+context) cover model load, prompt processing, generation,
+memory, backend init, model switching, concurrent workloads,
+and scheduling, in debug and release. The benches are the
+baseline for the optimisation loop: one change at a time,
+measured before and after, reverted if it does not help.
+
+## 12. Stability, reliability, distribution (Phase 12, implemented)
+
+Phase 12 adds no new crate. It wires up a mechanism that
+existed only in tests, hardens shutdown, and makes the
+long-session behaviour measurable:
+
+- **Lease reaping on the real path.** The scheduler could
+  already reap expired leases, but nothing in production called
+  it: a lease whose generation never returned it would sit held
+  forever. `Runtime::admit_workload` now reaps expired leases
+  before deciding, and `Runtime::reap_expired_leases` exposes
+  the same call for shutdown and diagnostics. A reaped lease
+  frees its reservation and fails its workload with
+  "lease expired".
+- **Shutdown cancels running generations.** `serve_listener`
+  waits for the shutdown signal, cancels every running
+  workload's token, reaps expired leases, and only then lets
+  axum stop accepting connections. A stuck generation cannot
+  hold its lease and the shutdown forever. Cancelling alone
+  frees nothing: the generation task still returns its lease
+  through `complete_lease` on every path out, so the
+  reservation accounting cannot drift.
+- **Diagnostics cover file descriptors.** `Diagnostics` already
+  reported RSS; it now also counts open file descriptors from
+  `/proc/self/fd`, exposed on `GET /metrics` as `open_fds` and
+  printed by `falcon doctor` next to the RSS. Both are live
+  gauges for the soak test, not estimates.
+- **Distribution.** Release profile is `lto = "thin"`,
+  `codegen-units = 1`, `debug = false` (root `Cargo.toml`). The
+  llama.cpp build sets `GGML_NATIVE` off unless the Rust build
+  uses `target-cpu=native`, so a binary built on this VM does
+  not carry instructions the ThinkPad lacks; llama.cpp dispatches
+  on the CPU features it finds at runtime. Install, config, and
+  troubleshooting docs live in `docs/INSTALL.md`,
+  `docs/CONFIGURATION.md`, and `docs/TROUBLESHOOTING.md`.
+
+## 13. Not in the architecture yet
 
 Vision, audio, multimodal execution, continuous batching, prefix caching, speculative decoding, and agent integration (Part VI of the plan) are explicitly post-core. No crate, trait, or config key is created for them now. The backend trait and scheduler are the extension points they will use later; that is enough for now.

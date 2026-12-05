@@ -56,6 +56,11 @@ enum Commands {
         /// Layers to offload to the GPU. 0 forces CPU-only.
         #[arg(long)]
         gpu_layers: Option<u32>,
+        /// Print the measured timing split after generating:
+        /// load time, time to first token, backend wait versus
+        /// FALCON work, tokens/s, and the backend's own timings.
+        #[arg(long)]
+        timing: bool,
         #[command(flatten)]
         sampling: SamplingArgs,
     },
@@ -79,6 +84,9 @@ enum Commands {
         /// Layers to offload to the GPU. 0 forces CPU-only.
         #[arg(long)]
         gpu_layers: Option<u32>,
+        /// Print the measured timing split after generating.
+        #[arg(long)]
+        timing: bool,
         #[command(flatten)]
         sampling: SamplingArgs,
     },
@@ -237,6 +245,7 @@ fn run(cli: Cli) -> Result<()> {
             prompt,
             context,
             gpu_layers,
+            timing,
             sampling,
         }) => run_model(
             cli.config.as_deref(),
@@ -245,6 +254,7 @@ fn run(cli: Cli) -> Result<()> {
             sampling,
             context,
             gpu_layers,
+            timing,
         ),
         Some(Commands::Chat {
             model,
@@ -252,6 +262,7 @@ fn run(cli: Cli) -> Result<()> {
             user,
             context,
             gpu_layers,
+            timing,
             sampling,
         }) => chat_model(
             cli.config.as_deref(),
@@ -261,6 +272,7 @@ fn run(cli: Cli) -> Result<()> {
             sampling,
             context,
             gpu_layers,
+            timing,
         ),
         Some(Commands::Models { action }) => models(cli.config.as_deref(), action),
         Some(Commands::Memory { action }) => memory(cli.config.as_deref(), action),
@@ -280,7 +292,7 @@ fn run(cli: Cli) -> Result<()> {
 fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
     println!("FALCON.rs doctor");
     println!("  version: {}", env!("CARGO_PKG_VERSION"));
-    println!("  status:  Phase 10 - GPU acceleration");
+    println!("  status:  Phase 12 - Stability, reliability, distribution");
     println!();
 
     // 1. Configuration.
@@ -308,6 +320,18 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
         falcon_hardware::format_bytes(budget.os_headroom_bytes),
     );
     println!("  log level: {}", config.logging.level);
+    // Live process diagnostics: RSS and open file descriptors
+    // right now, so a leak shows up here before it shows up as
+    // an OOM. Both are best effort on Linux; unknown stays
+    // unknown instead of a guessed number.
+    match falcon_telemetry::rss_bytes() {
+        Some(bytes) => println!("  rss:       {}", falcon_hardware::format_bytes(bytes)),
+        None => println!("  rss:       unknown"),
+    }
+    match falcon_telemetry::open_fds() {
+        Some(n) => println!("  open fds:  {n}"),
+        None => println!("  open fds:  unknown"),
+    }
     println!(
         "  gpu:       {} detected, Vulkan loader {}",
         profile.gpus.len(),
@@ -543,6 +567,7 @@ fn run_model(
     sampling: SamplingArgs,
     context: u32,
     gpu_layers: Option<u32>,
+    timing: bool,
 ) -> Result<()> {
     use falcon_backends::{GenerationRequest, ModelFormat, ModelSpec};
     use falcon_inference::InferenceEngine;
@@ -563,7 +588,9 @@ fn run_model(
         context_tokens: context,
         gpu_layers: resolve_gpu_layers(gpu_layers, &config),
     };
+    let load_started = std::time::Instant::now();
     let backend_id = engine.load(&spec, &hardware)?;
+    let load_time = load_started.elapsed();
     eprintln!("loaded model on backend '{backend_id}'");
     let req = GenerationRequest {
         prompt: prompt.to_string(),
@@ -589,8 +616,50 @@ fn run_model(
     } else if !out.finished {
         eprintln!("note: generation ended before finishing");
     }
+    if timing {
+        print_timing(&out.timing, load_time);
+    }
     engine.shutdown()?;
     Ok(())
+}
+
+/// Print the measured timing split to stderr: load time, time to
+/// the first token, the drain split (backend wait versus FALCON
+/// work), and the backend's own prompt and token speeds when it
+/// reported them. All numbers are measured on this run.
+fn print_timing(timing: &falcon_telemetry::GenerationTiming, load_time: std::time::Duration) {
+    eprintln!("timing:");
+    eprintln!("  load:               {:?}", load_time);
+    eprintln!("  setup:              {:?}", timing.setup);
+    eprintln!("  time to first token: {:?}", timing.time_to_first_token);
+    eprintln!("  backend wait:       {:?}", timing.backend_wait);
+    eprintln!("  falcon work:        {:?}", timing.falcon_work);
+    eprintln!("  total:              {:?}", timing.total);
+    match timing.tokens_per_second() {
+        Some(tok_s) => eprintln!("  tokens/s:           {tok_s:.1}"),
+        None => eprintln!("  tokens/s:           n/a"),
+    }
+    eprintln!(
+        "  falcon overhead:    {:.2}%",
+        timing.falcon_overhead_fraction() * 100.0
+    );
+    match timing.backend {
+        Some(backend) => {
+            eprintln!(
+                "  backend prompt eval: {:.2} ms for {} tokens ({:.1} tok/s)",
+                backend.prompt_eval_ms,
+                backend.prompt_tokens,
+                backend.prompt_tokens_per_second().unwrap_or(0.0)
+            );
+            eprintln!(
+                "  backend token eval:  {:.2} ms for {} tokens ({:.1} tok/s)",
+                backend.eval_ms,
+                backend.eval_tokens,
+                backend.eval_tokens_per_second().unwrap_or(0.0)
+            );
+        }
+        None => eprintln!("  backend timings:    not reported"),
+    }
 }
 
 fn chat_model(
@@ -601,6 +670,7 @@ fn chat_model(
     sampling: SamplingArgs,
     context: u32,
     gpu_layers: Option<u32>,
+    timing: bool,
 ) -> Result<()> {
     use falcon_backends::{ChatMessage, GenerationRequest, ModelFormat, ModelSpec};
     use falcon_inference::InferenceEngine;
@@ -619,7 +689,9 @@ fn chat_model(
         context_tokens: context,
         gpu_layers: resolve_gpu_layers(gpu_layers, &config),
     };
+    let load_started = std::time::Instant::now();
     let backend_id = engine.load(&spec, &hardware)?;
+    let load_time = load_started.elapsed();
     eprintln!("loaded model on backend '{backend_id}'");
     let mut messages = Vec::new();
     if let Some(system) = system {
@@ -648,6 +720,9 @@ fn chat_model(
         );
     } else if !out.finished {
         eprintln!("note: generation ended before finishing");
+    }
+    if timing {
+        print_timing(&out.timing, load_time);
     }
     engine.shutdown()?;
     Ok(())

@@ -175,3 +175,35 @@ fn cancellation_mid_generation_stops_the_real_backend() {
     engine.unload().unwrap();
     assert!(engine.shutdown().is_ok());
 }
+
+#[test]
+#[ignore]
+fn ten_repeated_generations_on_one_load() {
+    // A long session on one load: ten generations in a row, each
+    // finishing with real text, no reload, no state drift.
+    let Some(path) = test_model() else {
+        eprintln!("FALCON_TEST_MODEL is not set, skipping");
+        return;
+    };
+    let mut engine = load_engine(path);
+    for cycle in 0..10 {
+        let out = engine
+            .generate(&GenerationRequest {
+                prompt: "The capital of France is".to_string(),
+                max_tokens: 8,
+                temperature: 0.0,
+                top_k: 0,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("cycle {cycle}: generate failed: {e}"));
+        assert!(out.finished, "cycle {cycle}: generation did not finish");
+        assert!(!out.cancelled, "cycle {cycle}: generation was cancelled");
+        assert!(
+            !out.text.trim().is_empty(),
+            "cycle {cycle}: generation produced no text"
+        );
+        assert!(engine.is_loaded(), "cycle {cycle}: model unloaded itself");
+    }
+    engine.unload().unwrap();
+    assert!(engine.shutdown().is_ok());
+}

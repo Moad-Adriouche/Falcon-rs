@@ -1,0 +1,28 @@
+# FALCON.rs dependency policy for `cargo deny`.
+#
+# Run with: `cargo deny check` (advisories need the RustSec DB;
+# use `cargo audit` for advisories when the DB cannot be fetched,
+# as in Phase 12). Bans, licenses, and sources run offline:
+# `cargo deny --offline check bans licenses sources`.
+#
+# The allow list below is exactly the set of licenses in the
+# dependency tree at Phase 12 (see `docs/PHASE_12_REPORT.md`).
+# A new license fails the check until it is reviewed and added
+# here on purpose. Copyleft-only licenses are not on the list:
+# the one LGPL mention in the tree is inside an OR expression
+# (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`), so the crate is
+# usable under MIT/Apache and the LGPL alternative needs no
+# allowance.
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Apache-2.0 WITH LLVM-exception",
+]

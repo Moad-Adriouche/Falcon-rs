@@ -78,9 +78,21 @@ never leaves the machine). If the server ever binds a
 non-localhost address, this decision must be revisited before
 that ships.
 
-### D-07 - Telemetry storage - **Open, Phase 11**
+### D-07 - Telemetry storage - **Decided in Phase 11**
 
-Metrics are in-memory counters/ring buffers initially; persistence (if any) is decided in Phase 11. No database, no external telemetry service, no phone-home - ever. Benchmark results are files under `benchmarks/`, not a service.
+Metrics are in-memory counters and timing stats (`falcon-telemetry`), plus bounded ring buffers (32 entries) for recent errors and backend selections, exposed through `GET /metrics`. No persistence, no database, no external telemetry service, no phone-home - ever. Benchmark results are files under `benchmarks/` (criterion output plus `docs/PERFORMANCE.md`), not a service. Recording is off the generation hot path: atomics for counts, one short lock per generation or load, never per token. `[telemetry] enabled = false` in the config records nothing at all.
+
+### D-13 - Telemetry and the overhead split - **Decided in Phase 11**
+
+**What is measured, and where:** the split between FALCON overhead and backend execution is measured, not estimated. The drain loop times each blocking wait on the backend's channel: while the drain waits, the backend is working. The rest of the drain (string appends, stop checks, channel handling) is FALCON's own work. The backend's own numbers come from llama.cpp's perf counters (`LlamaContext::timings`), reported through the stream as `GenerationEvent::BackendTimings` and carried on `GeneratedText` / `StreamOutcome` as `GenerationTiming`. Both drains (engine and API SSE) measure the same split.
+
+**The `no_perf` fix:** this llama.cpp version's `llama_context_default_params()` sets `no_perf = true`, so the perf counters stayed at zero while the token counts still moved. FALCON now creates contexts with `with_no_perf(false)`. The cost is two timestamp reads per decode. Without this fix the backend timings would have been silently zero, and the split would have rested on the wait measurement alone.
+
+**Optimisation loop:** baseline first (criterion benches, fixed model/prompt/context, debug and release), then profile, then one change at a time, each measured before and after and reverted if it does not help. No speculative rewrites. Sampling settings are a user choice, not a FALCON overhead: the default sampling (repeat penalty, top-k/top-p) costs real throughput inside llama.cpp's sampler, and FALCON does not second-guess it.
+
+**Optimisation change 1: context reuse.** Profiling showed a fresh llama.cpp context costs 44-53 ms per generation (KV cache allocation, about 18% of prompt processing). The context is now created once per loaded model and reused across generations, with the KV cache cleared and the perf counters reset at the start of each generation. The backend keeps the context in the same `LoadedModel` struct as the model, declared first so it always drops before the model. The context is a `LlamaContext<'static>` built with an `unsafe` transmute: the binding ties the context lifetime to the model borrow, but here both live in the same struct and the model is never moved out alone, so the lifetime is sound by construction. This is the only `unsafe` block in FALCON's own code, and it is flagged as such. A real-model test proves the reuse is safe: a second generation on the same load produces exactly the text a fresh load produces for the same prompt.
+
+**The pending-decode trap found by that test:** llama.cpp only moves a decode into the perf counters when the context is synchronized, and the last decode of a generation is still pending when the timings are read, so the reported token-eval count was one short (31 for 32 generated). Worse, on a reused context that pending token was added to the next generation's prompt count (6 prompt tokens for a 5-token prompt). The fix is to synchronize before reading the timings, and to synchronize before resetting them at the start of a generation, so a stale queued token can never leak across generations. Both the finished and cancelled paths flush first. The same fix made the reported counts exact: 32 eval tokens for 32 generated.
 
 ### D-09 - Phase 6 inference control - **Decided 2026-12-03**
 
@@ -247,6 +259,51 @@ The Phase 10 gate "GPU machine runs real inference on an
 implemented acceleration backend" can only be closed on the
 ThinkPad; `docs/GPU_VERIFICATION.md` is the runbook for it.
 No speedup number is claimed anywhere in this phase.
+
+### D-14 - Phase 12 stability and distribution - **Decided 2026-12-03**
+
+**Lease reaping is wired into admission.** The scheduler has
+had `reap_expired` since Phase 8, but no production code
+called it: only tests did. An expired lease (a generation that
+never returned it) would hold its reservation forever and
+block later admissions. `Runtime::admit_workload` now reaps
+expired leases before submitting, so the mechanism runs on
+every generation request. Reaping is fail-fast, not a
+background task: there is no reaper thread to watch, and the
+call is cheap (it scans only live leases).
+
+**Shutdown cancels running work before stopping the server.**
+`serve_listener` used to hand the shutdown signal straight to
+axum, which waits for in-flight connections: a stuck
+generation would hold the shutdown forever. Now a task waits
+for the signal, cancels every running workload's token and
+reaps expired leases, and only then notifies axum to stop
+accepting. The generation tasks still return their leases
+themselves, so cancelling cannot leak a reservation. A test
+with a backend that generates one token every 100 ms proves
+the server stops in well under a second mid-generation, with
+the load's reservation intact.
+
+**Distribution: build on the machine, or a machine like it.**
+The release profile (`lto = "thin"`, `codegen-units = 1`) is
+unchanged from the workspace defaults set in Phase 1. The
+portability question is the native-code one: llama.cpp
+(`llama-cpp-sys-2` 0.1.161) sets `GGML_NATIVE` off unless the
+Rust build itself uses `target-cpu=native`, which FALCON
+never does, so a binary built on this VM (AMD EPYC, AVX-512)
+does not carry instructions the ThinkPad (i5-8350U, AVX2) lacks;
+llama.cpp dispatches on the CPU features it finds at runtime.
+That is a build-system fact, verified in the vendored
+`build.rs`, not a run on the ThinkPad: the binary still needs
+its first run there before anyone claims it works there.
+
+**Worker-process isolation stays deferred (D-01).** A native
+crash inside llama.cpp still takes down the whole runtime.
+Phase 12 does not add a worker process: the failure testing
+shows the in-process paths recover cleanly, and the IPC
+boundary is still unjustified before stable in-process
+inference exists. It stays a Phase 12-follow-up option, not a
+Phase 12 deliverable.
 
 ### D-08 - API server language: Rust, not Go - **Decided 2026-12-02**
 

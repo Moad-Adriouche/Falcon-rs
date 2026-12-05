@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::response::sse::Event;
 use falcon_backends::{CancellationToken, GenerationEvent, GenerationStream, StreamPoll};
+use falcon_telemetry::{BackendTimings, GenerationTiming, WaitTimer};
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
 
@@ -35,6 +36,9 @@ pub struct StreamOutcome {
     pub prompt_tokens: Option<u32>,
     pub finished: bool,
     pub cancelled: bool,
+    /// The measured timing split for this generation, as in the
+    /// engine drain: backend wait versus FALCON work.
+    pub timing: GenerationTiming,
 }
 
 fn token_chunk(kind: StreamKind, model: &str, id: &str, created: u64, text: &str) -> Event {
@@ -171,16 +175,20 @@ pub fn drain_to_sse(
     id: &str,
     created: u64,
 ) -> StreamOutcome {
+    let started = Instant::now();
     let deadline = timeout.map(|t| Instant::now() + t);
+    let mut wait = WaitTimer::new();
     let mut text = String::new();
     // Text received but not sent yet. Its tail is held back while
     // it could still grow into a stop sequence with the next token.
     let mut pending = String::new();
     let mut tokens_generated = 0;
     let mut prompt_tokens = None;
+    let mut backend = None;
     let mut finished = false;
     let mut cancelled = false;
     let mut client_gone = false;
+    let mut first_token_at: Option<Instant> = None;
 
     loop {
         if token.is_cancelled() {
@@ -203,7 +211,10 @@ pub fn drain_to_sse(
         let event = match (deadline, token) {
             (Some(d), _) => {
                 let remaining = d.saturating_duration_since(Instant::now());
-                match stream.poll_timeout(remaining) {
+                wait.begin();
+                let polled = stream.poll_timeout(remaining);
+                wait.end();
+                match polled {
                     StreamPoll::Event(event) => Some(event),
                     StreamPoll::Timeout => {
                         cancelled = true;
@@ -212,17 +223,25 @@ pub fn drain_to_sse(
                     StreamPoll::Closed => None,
                 }
             }
-            (None, _) => match stream.poll_timeout(Duration::from_millis(100)) {
-                StreamPoll::Event(event) => Some(event),
-                StreamPoll::Timeout => continue,
-                StreamPoll::Closed => None,
-            },
+            (None, _) => {
+                wait.begin();
+                let polled = stream.poll_timeout(Duration::from_millis(100));
+                wait.end();
+                match polled {
+                    StreamPoll::Event(event) => Some(event),
+                    StreamPoll::Timeout => continue,
+                    StreamPoll::Closed => None,
+                }
+            }
         };
         let Some(event) = event else {
             break;
         };
         match event {
             GenerationEvent::Token(piece) => {
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
                 tokens_generated += 1;
                 text.push_str(&piece);
                 pending.push_str(&piece);
@@ -260,6 +279,19 @@ pub fn drain_to_sse(
             }
             GenerationEvent::PromptTokens { count } => {
                 prompt_tokens = Some(count);
+            }
+            GenerationEvent::BackendTimings {
+                prompt_eval_ms,
+                prompt_tokens: backend_prompt_tokens,
+                eval_ms,
+                eval_tokens,
+            } => {
+                backend = Some(BackendTimings {
+                    prompt_eval_ms,
+                    prompt_tokens: backend_prompt_tokens,
+                    eval_ms,
+                    eval_tokens,
+                });
             }
             GenerationEvent::Finished {
                 tokens_generated: n,
@@ -318,12 +350,27 @@ pub fn drain_to_sse(
         );
         let _ = send_event(tx, Event::default().data("[DONE]"));
     }
+    let total = started.elapsed();
+    let backend_wait = wait.total();
+    let time_to_first_token = first_token_at
+        .map(|t| t.duration_since(started))
+        .unwrap_or(total);
     StreamOutcome {
         text,
         tokens_generated,
         prompt_tokens,
         finished,
         cancelled,
+        timing: GenerationTiming {
+            setup: Duration::ZERO,
+            time_to_first_token,
+            backend_wait,
+            falcon_work: total.saturating_sub(backend_wait),
+            total,
+            tokens_generated,
+            prompt_tokens,
+            backend,
+        },
     }
 }
 
@@ -451,6 +498,39 @@ mod tests {
         assert_eq!(out.prompt_tokens, Some(7));
         assert_eq!(out.text, "Hello");
         assert!(out.finished);
+    }
+
+    #[test]
+    fn backend_timings_are_kept_on_the_outcome() {
+        let mut stream = stream_with(vec![
+            GenerationEvent::Token("Hello".to_string()),
+            GenerationEvent::BackendTimings {
+                prompt_eval_ms: 80.0,
+                prompt_tokens: 5,
+                eval_ms: 90.0,
+                eval_tokens: 1,
+            },
+            GenerationEvent::Finished {
+                tokens_generated: 1,
+            },
+        ]);
+        let token = CancellationToken::new();
+        let out = drain_to_sse(
+            &mut stream,
+            &[],
+            None,
+            &token,
+            None,
+            StreamKind::Completion,
+            "m",
+            "cmpl-1",
+            now_unix(),
+        );
+        let backend = out.timing.backend.expect("backend timings recorded");
+        assert_eq!(backend.prompt_eval_ms, 80.0);
+        assert_eq!(backend.eval_tokens, 1);
+        assert_eq!(out.timing.tokens_generated, 1);
+        assert!(out.timing.backend_wait <= out.timing.total);
     }
 
     #[tokio::test]

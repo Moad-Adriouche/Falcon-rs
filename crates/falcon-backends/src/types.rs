@@ -275,7 +275,7 @@ impl Default for GenerationRequest {
 }
 
 /// One event from a running generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GenerationEvent {
     Token(String),
     /// How many tokens the backend counted in the prompt, from its
@@ -296,10 +296,22 @@ pub enum GenerationEvent {
     Cancelled {
         tokens_generated: u32,
     },
+    /// What the backend measured about its own work, from its own
+    /// perf counters (llama.cpp's `LlamaContext::timings`). Sent
+    /// once, before `Finished` or `Cancelled`, when the backend
+    /// has a context to measure. Backends without perf counters
+    /// send nothing, and the numbers stay unknown rather than
+    /// made up. Times are milliseconds.
+    BackendTimings {
+        prompt_eval_ms: f64,
+        prompt_tokens: u32,
+        eval_ms: f64,
+        eval_tokens: u32,
+    },
 }
 
 /// What a timed wait on a stream found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StreamPoll {
     Event(GenerationEvent),
     /// Nothing arrived before the wait ran out.

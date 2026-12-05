@@ -1,18 +1,16 @@
 //! One generation on a worker thread: tokenize the prompt, decode
 //! it, then sample tokens until EOS, a stop sequence, or max_tokens.
 
-use std::num::NonZeroU32;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use falcon_core::{FalconError, Result};
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 
-use super::llama_backend;
-use crate::types::{ChatMessage, GenerationEvent, GenerationRequest, ModelSpec};
+use crate::types::{ChatMessage, GenerationEvent, GenerationRequest};
 
 /// Render a conversation through the model's own chat template.
 /// Fails when the model has no template; FALCON never invents one.
@@ -42,25 +40,54 @@ fn stopped(req: &GenerationRequest, deadline: Option<Instant>) -> bool {
         || deadline.is_some_and(|d| Instant::now() >= d)
 }
 
+/// Send the backend's own perf counters for this context, when it
+/// has any. The context is fresh per generation, so the counters
+/// cover exactly this generation: prompt eval and token eval, as
+/// llama.cpp measured them. Best effort: a closed channel means
+/// nobody is listening, and the numbers are dropped, not retried.
+fn send_timings(ctx: &mut LlamaContext<'_>, tx: &Sender<GenerationEvent>) {
+    let timings = ctx.timings();
+    let _ = tx.send(GenerationEvent::BackendTimings {
+        prompt_eval_ms: timings.t_p_eval_ms(),
+        prompt_tokens: timings.n_p_eval().max(0) as u32,
+        eval_ms: timings.t_eval_ms(),
+        eval_tokens: timings.n_eval().max(0) as u32,
+    });
+}
+
 /// Run a full generation, sending token events as they are sampled.
-/// Returns the number of tokens generated. The model is borrowed
-/// from the caller, which puts it back when this returns.
+/// Returns the number of tokens generated. The context is the
+/// loaded model's reused one: it starts each generation clean
+/// (KV cache cleared, perf counters reset), so it behaves like a
+/// fresh context without the per-generation allocation.
+/// `context_init` is how long the context took to create, or
+/// `None` when this generation reused the existing one.
 pub fn run(
     model: &mut LlamaModel,
-    spec: &ModelSpec,
+    ctx: &mut LlamaContext<'_>,
     req: &GenerationRequest,
     tx: &Sender<GenerationEvent>,
+    context_init: Option<Duration>,
 ) -> Result<u32> {
-    let backend = llama_backend()?;
-    let n_ctx = NonZeroU32::new(spec.context_tokens)
-        .ok_or_else(|| FalconError::Internal("context_tokens must be at least 1".to_string()))?;
-    let params = LlamaContextParams::default().with_n_ctx(Some(n_ctx));
-    let mut ctx = model
-        .new_context(backend, params)
-        .map_err(|e| FalconError::Internal(format!("llama.cpp failed to create a context: {e}")))?;
+    // A reused context starts each generation clean: the KV cache
+    // from the last generation is dropped, and the perf counters
+    // restart, so the timings cover exactly this generation. The
+    // synchronize first matters: llama.cpp only moves a decode
+    // into the counters when the context is synchronized, and the
+    // last decode of the previous generation is still pending at
+    // that point. Without the flush, its token would be added to
+    // this generation's prompt count (the Phase 11 reuse test
+    // caught exactly that: 6 prompt tokens for a 5-token prompt).
+    // Resetting the counters without flushing would hide the
+    // token instead; flushing first counts it where it belongs.
+    ctx.synchronize();
+    ctx.reset_timings();
+    ctx.clear_kv_cache();
 
     let vocab = model.vocab();
+    let tokenize_started = Instant::now();
     let prompt_tokens = vocab.tokenize(req.prompt.as_bytes(), true, true);
+    let tokenize = tokenize_started.elapsed();
     let window = ctx.n_ctx() as usize;
     if prompt_tokens.len() + req.max_tokens as usize > window {
         return Err(FalconError::Internal(format!(
@@ -99,6 +126,10 @@ pub fn run(
     let mut text = String::new();
     while generated < req.max_tokens {
         if stopped(req, deadline) {
+            // Flush the last decode into the counters before
+            // reporting them, as on the finished path below.
+            ctx.synchronize();
+            send_timings(&mut *ctx, tx);
             let _ = tx.send(GenerationEvent::Cancelled {
                 tokens_generated: generated,
             });
@@ -128,6 +159,26 @@ pub fn run(
             FalconError::Internal(format!("llama.cpp failed to decode a token: {e}"))
         })?;
     }
+    // Flush the last decode into the counters before reading
+    // them: without this, the final token's decode is still
+    // pending and the reported token count is one short (the
+    // pre-reuse code reported 31 eval tokens for 32 generated).
+    ctx.synchronize();
+    send_timings(&mut *ctx, tx);
+    let timings = ctx.timings();
+    let context_note = match context_init {
+        Some(d) => format!("created in {d:?}"),
+        None => "reused".to_string(),
+    };
+    tracing::debug!(
+        "generation done: tokenize {:?}, context {}, prompt eval {:.2} ms for {} tokens, token eval {:.2} ms for {} tokens",
+        tokenize,
+        context_note,
+        timings.t_p_eval_ms(),
+        prompt_tokens.len(),
+        timings.t_eval_ms(),
+        timings.n_eval()
+    );
     let _ = tx.send(GenerationEvent::Finished {
         tokens_generated: generated,
     });

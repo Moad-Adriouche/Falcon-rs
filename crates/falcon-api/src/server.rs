@@ -20,14 +20,41 @@ pub use crate::routes::router;
 /// Serve an already-built runtime on an already-bound listener
 /// until `shutdown` resolves. The listener's address is the one
 /// clients use; tests bind port 0 and read it back.
+///
+/// On shutdown, running generations are cancelled first (their
+/// tokens are cancelled, so the drains end and the leases are
+/// returned by the generation tasks), and only then does the
+/// server stop accepting connections. Without that step a stuck
+/// generation would hold its lease, and the graceful shutdown
+/// would wait on its connection forever.
 pub async fn serve_listener(
     rt: Arc<Runtime>,
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let app = build_router(rt);
+    let app = build_router(rt.clone());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify_for_server = notify.clone();
+    let rt_for_cancel = rt.clone();
+    tokio::spawn(async move {
+        shutdown.await;
+        let cancelled = rt_for_cancel.cancel_running_workloads();
+        if !cancelled.is_empty() {
+            tracing::info!(
+                "shutdown: cancelled {} running generation(s)",
+                cancelled.len()
+            );
+        }
+        let reaped = rt_for_cancel.reap_expired_leases();
+        if !reaped.is_empty() {
+            tracing::info!("shutdown: reaped {} expired lease(s)", reaped.len());
+        }
+        notify.notify_waiters();
+    });
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(async move {
+            notify_for_server.notified().await;
+        })
         .await
         .map_err(|e| FalconError::Internal(format!("HTTP server failed: {e}")))
 }

@@ -136,6 +136,27 @@ impl Default for GpuConfig {
     }
 }
 
+/// Telemetry configuration (Phase 11). Recording is lightweight
+/// by design (atomics, one short lock per generation), and off by
+/// default only when the user says so: when disabled, the API
+/// records nothing and `GET /metrics` reports zeros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// Record metrics, timing splits and diagnostics.
+    #[serde(default = "default_telemetry_enabled")]
+    pub enabled: bool,
+}
+
+fn default_telemetry_enabled() -> bool {
+    true
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// Logging configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoggingConfig {
@@ -171,6 +192,9 @@ pub struct FalconConfig {
     /// GPU configuration.
     #[serde(default)]
     pub gpu: GpuConfig,
+    /// Telemetry configuration.
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -183,6 +207,7 @@ impl Default for FalconConfig {
             api: ApiConfig::default(),
             memory: MemoryConfig::default(),
             gpu: GpuConfig::default(),
+            telemetry: TelemetryConfig::default(),
             logging: LoggingConfig::default(),
         }
     }
@@ -325,6 +350,13 @@ pub fn load(path: Option<&Path>) -> Result<FalconConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_defaults_to_enabled() {
+        let config = FalconConfig::from_toml("[telemetry]\nenabled = false\n", None).unwrap();
+        assert!(!config.telemetry.enabled);
+        assert!(FalconConfig::default().telemetry.enabled);
+    }
 
     #[test]
     fn defaults_are_valid() {

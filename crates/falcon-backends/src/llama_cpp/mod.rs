@@ -5,12 +5,16 @@
 mod generate;
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use falcon_core::{FalconError, Result};
 use llama_cpp_2::LlamaCppError;
+use llama_cpp_2::context::LlamaContext;
+use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -18,7 +22,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use crate::traits::InferenceBackend;
 use crate::types::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
-    GenerationRequest, GenerationStream, ModelFormat, ModelHandle, ModelSpec,
+    GenerationEvent, GenerationRequest, GenerationStream, ModelFormat, ModelHandle, ModelSpec,
 };
 
 /// The process-wide llama.cpp backend. `LlamaBackend::init` succeeds
@@ -36,17 +40,72 @@ fn llama_backend() -> Result<&'static LlamaBackend> {
     }
 }
 
+/// Create the loaded model's context on first use, and report how
+/// long creation took. Later generations reuse it (`None`): the
+/// KV cache is cleared and the perf counters reset at the start
+/// of each generation, so a reused context behaves like a fresh
+/// one. Creating a context per generation cost 44-53 ms on the
+/// Phase 11 baseline (about a fifth of prompt processing), all of
+/// it allocation; reusing it removes that cost.
+fn ensure_context(loaded: &mut LoadedModel) -> Result<Option<Duration>> {
+    if loaded.context.is_some() {
+        return Ok(None);
+    }
+    let backend = llama_backend()?;
+    let n_ctx = NonZeroU32::new(loaded.spec.context_tokens)
+        .ok_or_else(|| FalconError::Internal("context_tokens must be at least 1".to_string()))?;
+    // See the `no_perf` note in D-13: llama.cpp's own default
+    // disables perf timings, which would leave the backend timing
+    // counters at zero.
+    let params = LlamaContextParams::default()
+        .with_n_ctx(Some(n_ctx))
+        .with_no_perf(false);
+    let started = Instant::now();
+    let ctx = loaded
+        .model
+        .new_context(backend, params)
+        .map_err(|e| FalconError::Internal(format!("llama.cpp failed to create a context: {e}")))?;
+    let elapsed = started.elapsed();
+    // SAFETY: the context holds a raw pointer to the model
+    // (llama.cpp keeps the model alive through the context), so
+    // its lifetime is the model's lifetime, not the borrow this
+    // call took. That holds here because the model and the
+    // context live in the same `LoadedModel`, which is only ever
+    // dropped as a whole, with the context field declared first
+    // so it is dropped before the model; the model is never
+    // moved out on its own, and `unload_model` waits for the
+    // worker handoff before dropping the entry. The binding
+    // marks the lifetime with `PhantomData` only, so extending
+    // it to `'static` changes no data, only the check.
+    let ctx: LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
+    loaded.context = Some(ctx);
+    Ok(Some(elapsed))
+}
+
+/// Run one generation on a loaded model, creating its context on
+/// first use and reusing it after that. Returns the tokens
+/// generated.
+fn generate_with_context(
+    loaded: &mut LoadedModel,
+    req: &GenerationRequest,
+    tx: &Sender<GenerationEvent>,
+) -> Result<u32> {
+    let context_init = ensure_context(loaded)?;
+    let ctx = loaded.context.as_mut().unwrap();
+    generate::run(&mut loaded.model, ctx, req, tx, context_init)
+}
+
 /// A loaded model, kept in the shared map so a generation worker can
 /// take it out while it runs and put it back when it finishes.
 struct LoadedModel {
+    /// The llama.cpp context, created on first generation and
+    /// reused after that. Declared first so it drops before the
+    /// model: the context points at the model and must never
+    /// outlive it. See `ensure_context` for the full invariant.
+    context: Option<LlamaContext<'static>>,
     model: LlamaModel,
     spec: ModelSpec,
     file_size_bytes: u64,
-    /// Layers passed to llama.cpp for offload. Zero means CPU-only.
-    /// This is what FALCON asked for, not what the device did:
-    /// llama.cpp still offloads zero layers when no GPU device
-    /// exists, and logs the real count itself.
-    gpu_layers_offloaded: u32,
 }
 
 /// `InferenceBackend` over llama.cpp. CPU by default; with the
@@ -204,10 +263,10 @@ impl InferenceBackend for LlamaCppBackend {
         self.lock_models().insert(
             handle,
             LoadedModel {
+                context: None,
                 model,
                 spec: spec.clone(),
                 file_size_bytes,
-                gpu_layers_offloaded: offload_layers,
             },
         );
         Ok(handle)
@@ -297,23 +356,10 @@ impl InferenceBackend for LlamaCppBackend {
         // thread finishes, whatever the outcome, and the handle
         // leaves the busy set only after it is back in the map.
         std::thread::spawn(move || {
-            let LoadedModel {
-                mut model,
-                spec,
-                file_size_bytes,
-                gpu_layers_offloaded,
-            } = loaded;
-            let result = generate::run(&mut model, &spec, &req, &tx);
+            let mut loaded = loaded;
+            let result = generate_with_context(&mut loaded, &req, &tx);
             if let Ok(mut map) = shared.lock() {
-                map.insert(
-                    handle,
-                    LoadedModel {
-                        model,
-                        spec,
-                        file_size_bytes,
-                        gpu_layers_offloaded,
-                    },
-                );
+                map.insert(handle, loaded);
             }
             if let Ok(mut set) = busy.0.lock() {
                 set.remove(&handle);

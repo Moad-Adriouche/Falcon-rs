@@ -87,7 +87,7 @@ Note: GGUF metadata is **not** a substitute for backend-reported capability. Arc
 | `std::sync` (`Mutex`, `RwLock`, `mpsc`/`std::sync::mpsc`, atomics) | **Default.** Check std first before any concurrency crate (plan rule). |
 | `tokio::sync` (watch/mpsc, `CancellationToken` via `tokio-util`) | Phase 8/9 only, for API↔scheduler signalling. `tokio-util`'s `CancellationToken` is the likely cancellation primitive - confirm at Phase 6. |
 | `crossbeam-channel` | Only if a bounded multi-producer channel is measurably needed; std channels suffice initially. |
-| `criterion` | **Adopt (Phase 11)** for repeatable benchmarks. Not a Phase 1 dependency. |
+| `criterion` | **Adopted in Phase 11** for repeatable benchmarks: `benchmarks/` package, version 0.8.2, fixed model/prompt/context. Results in `docs/PERFORMANCE.md`. |
 | `proptest` / `quickcheck` | Optional, Phase 7 (reservation accounting invariants) if time permits. Not required. |
 
 ## 7. Rejected / explicitly not adopted
@@ -102,6 +102,6 @@ Note: GGUF metadata is **not** a substitute for backend-reported capability. Arc
 
 1. Workspace-level `[workspace.dependencies]` in the root `Cargo.toml`; member crates reference them by name only.
 2. Pin inference-critical crates exactly (`llama-cpp-2`, `axum`) - both are 0.x and move fast.
-3. `cargo audit` / `cargo deny` (or equivalent) from Phase 1; run before every phase report.
+3. `cargo audit` / `cargo deny` (or equivalent) from Phase 1; run before every phase report. Phase 12 ran `cargo audit` 0.23.0: no vulnerabilities, one yanked warning (`pin-project-lite` 0.2.18, transitive via tokio; the update was tried and reverted, see `docs/PHASE_12_REPORT.md`). Phase 12 also ran `cargo deny` 0.22.3 (bans/licenses/sources ok, policy in `deny.toml`); advisories under deny were not run, they are covered by the audit.
 4. Every new dependency gets a one-line justification in the phase report that introduced it.
 5. No dependency is added "for later". If a phase doesn't use it, it doesn't enter the tree in that phase.

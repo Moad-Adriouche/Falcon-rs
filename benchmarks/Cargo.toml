@@ -1,0 +1,49 @@
+[package]
+name = "falcon-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FALCON.rs benchmarks (criterion): load, generation, scheduling, memory"
+publish = false
+
+[dependencies]
+falcon-backends = { path = "../crates/falcon-backends", version = "0.1.0" }
+falcon-core = { path = "../crates/falcon-core", version = "0.1.0" }
+falcon-hardware = { path = "../crates/falcon-hardware", version = "0.1.0" }
+falcon-inference = { path = "../crates/falcon-inference", version = "0.1.0" }
+falcon-memory = { path = "../crates/falcon-memory", version = "0.1.0" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+falcon-scheduler = { path = "../crates/falcon-scheduler", version = "0.1.0" }
+
+# Criterion needs its own harness: the default libtest harness
+# would run `fn main` as a test binary with zero tests.
+[[bench]]
+name = "load"
+harness = false
+
+[[bench]]
+name = "generate"
+harness = false
+
+[[bench]]
+name = "backend_init"
+harness = false
+
+[[bench]]
+name = "memory"
+harness = false
+
+[[bench]]
+name = "scheduling"
+harness = false
+
+[[bench]]
+name = "model_switch"
+harness = false
+
+[[bench]]
+name = "concurrent"
+harness = false

@@ -12,6 +12,101 @@ fn test_model() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Drain a generation stream into text, asserting it finishes.
+/// Returns the text and the backend timings when reported.
+fn drain_text(stream: &mut falcon_backends::GenerationStream) -> (String, Option<(f64, u32)>) {
+    let mut text = String::new();
+    let mut finished = false;
+    let mut timings = None;
+    while let Some(event) = stream.next() {
+        match event {
+            GenerationEvent::Token(piece) => text.push_str(&piece),
+            GenerationEvent::PromptTokens { count } => {
+                assert!(count > 0, "prompt token count was zero")
+            }
+            GenerationEvent::Finished { .. } => finished = true,
+            GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
+            GenerationEvent::BackendTimings {
+                prompt_eval_ms,
+                prompt_tokens,
+                ..
+            } => timings = Some((prompt_eval_ms, prompt_tokens)),
+        }
+    }
+    assert!(finished, "generation did not finish");
+    assert!(!text.trim().is_empty(), "generation produced no text");
+    (text, timings)
+}
+
+fn generate(
+    backend: &mut LlamaCppBackend,
+    handle: falcon_backends::ModelHandle,
+    prompt: &str,
+) -> (String, Option<(f64, u32)>) {
+    let req = GenerationRequest {
+        prompt: prompt.to_string(),
+        max_tokens: 16,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let mut stream = backend.generate(handle, &req).unwrap();
+    drain_text(&mut stream)
+}
+
+/// A second generation on the same loaded model reuses the
+/// context, and must produce exactly the text a fresh load
+/// produces for the same prompt: the KV cache from the first
+/// generation must not leak into the second. The backend
+/// timings are also reported per generation (counters reset),
+/// not accumulated across them.
+#[test]
+#[ignore]
+fn second_generation_reuses_context_and_matches_fresh_load() {
+    let Some(path) = test_model() else {
+        eprintln!("FALCON_TEST_MODEL is not set, skipping");
+        return;
+    };
+    let mut backend = LlamaCppBackend::new().unwrap();
+    let handle = backend
+        .load_model(&ModelSpec {
+            path: path.clone(),
+            format: ModelFormat::Gguf,
+            context_tokens: 4096,
+            gpu_layers: None,
+        })
+        .unwrap();
+    // First generation warms the context; its output is not
+    // compared, it only proves the first generation works.
+    let _ = generate(&mut backend, handle, "The capital of France is");
+    // Second generation, different prompt, on the reused context.
+    let (reused_text, reused_timings) = generate(&mut backend, handle, "The capital of Italy is");
+    // The backend timings cover this generation only: the prompt
+    // count is the second prompt's, not the two prompts added.
+    let (prompt_eval_ms, prompt_tokens) =
+        reused_timings.expect("backend timings reported on the reused context");
+    assert!(prompt_eval_ms > 0.0, "prompt eval time was zero");
+    assert!(prompt_tokens > 0, "prompt token count was zero");
+    backend.unload_model(handle).unwrap();
+
+    // Same prompt on a fresh load must give the same text, and
+    // the same prompt token count.
+    let handle = backend
+        .load_model(&ModelSpec {
+            path,
+            format: ModelFormat::Gguf,
+            context_tokens: 4096,
+            gpu_layers: None,
+        })
+        .unwrap();
+    let (fresh_text, fresh_timings) = generate(&mut backend, handle, "The capital of Italy is");
+    assert_eq!(reused_text, fresh_text);
+    let (_, fresh_prompt_tokens) =
+        fresh_timings.expect("backend timings reported on the fresh load");
+    assert_eq!(prompt_tokens, fresh_prompt_tokens);
+    backend.unload_model(handle).unwrap();
+    assert!(backend.shutdown().is_ok());
+}
+
 #[test]
 #[ignore]
 fn load_generate_unload_real_model() {
@@ -45,6 +140,7 @@ fn load_generate_unload_real_model() {
             }
             GenerationEvent::Finished { .. } => finished = true,
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
+            GenerationEvent::BackendTimings { .. } => {}
         }
     }
     assert!(finished, "generation did not finish");
@@ -94,9 +190,51 @@ fn gpu_layers_request_falls_back_to_cpu_without_a_gpu() {
             GenerationEvent::Finished { .. } => finished = true,
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
             GenerationEvent::PromptTokens { .. } => {}
+            GenerationEvent::BackendTimings { .. } => {}
         }
     }
     assert!(finished, "generation did not finish");
     assert!(!text.trim().is_empty(), "generation produced no text");
     backend.unload_model(handle).unwrap();
+}
+
+/// Five full load/generate/unload cycles on the real model: every
+/// cycle must produce real text, and the backend must stay usable
+/// across cycles with no handle or state left behind.
+#[test]
+#[ignore]
+fn five_load_generate_unload_cycles_on_the_real_model() {
+    let Some(path) = test_model() else {
+        eprintln!("FALCON_TEST_MODEL is not set, skipping");
+        return;
+    };
+    let mut backend = LlamaCppBackend::new().unwrap();
+    let mut first_text = String::new();
+    for cycle in 0..5 {
+        let handle = backend
+            .load_model(&ModelSpec {
+                path: path.clone(),
+                format: ModelFormat::Gguf,
+                context_tokens: 4096,
+                gpu_layers: None,
+            })
+            .unwrap_or_else(|e| panic!("cycle {cycle}: load failed: {e}"));
+        let (text, _) = generate(&mut backend, handle, "The capital of France is");
+        assert!(
+            text.contains("Paris"),
+            "cycle {cycle}: real model did not answer Paris: {text}"
+        );
+        if cycle == 0 {
+            first_text = text.clone();
+        } else {
+            assert_eq!(
+                text, first_text,
+                "cycle {cycle}: greedy text changed across loads"
+            );
+        }
+        backend
+            .unload_model(handle)
+            .unwrap_or_else(|e| panic!("cycle {cycle}: unload failed: {e}"));
+    }
+    assert!(backend.shutdown().is_ok());
 }

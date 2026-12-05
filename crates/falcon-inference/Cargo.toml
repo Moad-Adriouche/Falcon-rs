@@ -11,6 +11,7 @@ falcon-backends = { path = "../falcon-backends", version = "0.1.0" }
 falcon-core = { path = "../falcon-core", version = "0.1.0" }
 falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }
 falcon-memory = { path = "../falcon-memory", version = "0.1.0" }
+falcon-telemetry = { path = "../falcon-telemetry", version = "0.1.0" }
 tracing.workspace = true
 
 [dev-dependencies]

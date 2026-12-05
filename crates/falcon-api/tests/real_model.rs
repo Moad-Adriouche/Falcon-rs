@@ -114,3 +114,105 @@ async fn real_model_end_to_end_over_http() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+#[ignore]
+async fn repeated_completions_and_reload_on_the_real_model() {
+    // A long session over HTTP: three completions on one load,
+    // then unload, reload, and one more completion, each with
+    // real text. The scheduler must end with nothing running
+    // and only the loaded model's reservation held.
+    let model_path = std::env::var("FALCON_TEST_MODEL")
+        .expect("set FALCON_TEST_MODEL to a GGUF file to run this test");
+    let model_path = std::path::PathBuf::from(model_path);
+    let name = model_path
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut config = FalconConfig::default();
+    config.model_dir = model_path.parent().unwrap().to_path_buf();
+    config.api.admin_token = Some("test-token".to_string());
+    let runtime = Arc::new(Runtime::with_default_backends(config).unwrap());
+    let router = falcon_api::router(runtime.clone());
+
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/models/load",
+        json!({"model": name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "load failed: {body}");
+
+    for cycle in 0..3 {
+        let (status, body) = call(
+            router.clone(),
+            Method::POST,
+            "/v1/completions",
+            json!({"model": name, "prompt": "The capital of France is", "max_tokens": 16}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "cycle {cycle}: completion failed: {body}"
+        );
+        let text = body["choices"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Paris"),
+            "cycle {cycle}: real model did not answer Paris: {text}"
+        );
+    }
+    assert_eq!(runtime.scheduler_status().running, 0);
+
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/models/unload",
+        json!({"model": name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(runtime.memory_reserved_bytes(), 0);
+
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/models/load",
+        json!({"model": name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reload failed: {body}");
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": name, "prompt": "The capital of France is", "max_tokens": 16}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "post-reload completion failed: {body}"
+    );
+    assert!(
+        body["choices"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Paris"),
+        "post-reload text: {}",
+        body["choices"][0]["text"]
+    );
+    let (status, _) = call(
+        router,
+        Method::POST,
+        "/models/unload",
+        json!({"model": name}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(runtime.scheduler_status().running, 0);
+    assert_eq!(runtime.memory_reserved_bytes(), 0);
+}

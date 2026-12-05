@@ -40,3 +40,10 @@ os_headroom_bytes = 1073741824
 [logging]
 # One of: trace, debug, info, warn, error.
 level = "info"
+
+[telemetry]
+# Metrics and diagnostics (Phase 11): in-memory counters and
+# timing stats exposed on GET /metrics, plus bounded ring
+# buffers for recent errors and backend selections. No
+# persistence, no external service. Set false to record nothing.
+enabled = true
