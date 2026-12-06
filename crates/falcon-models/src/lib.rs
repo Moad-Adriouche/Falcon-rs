@@ -8,6 +8,7 @@ pub mod gguf;
 pub mod loader;
 pub mod manager;
 pub mod metadata;
+pub mod pull;
 pub mod registry;
 
 pub use manager::{ModelManager, ModelRecord, ModelState};

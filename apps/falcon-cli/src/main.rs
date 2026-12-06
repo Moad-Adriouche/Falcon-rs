@@ -124,6 +124,78 @@ enum Commands {
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
     },
+
+    // Short top-level aliases for the most-used nested commands
+    // (D-15). Each one calls the same handler as its long form,
+    // with the same flags and output. The long forms still work.
+    /// Short for `models load`.
+    Load {
+        /// Model name (file stem) or path to a GGUF file.
+        model: String,
+        /// Context window in tokens.
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Layers to offload to the GPU. 0 forces CPU-only.
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+    },
+
+    /// Short for `models unload`.
+    Unload {
+        /// Model name (file stem) or path to a GGUF file.
+        model: String,
+    },
+
+    /// Short for `models list`.
+    #[command(visible_alias = "ls")]
+    List,
+
+    /// Short for `models inspect`.
+    #[command(visible_alias = "info")]
+    Inspect {
+        /// Model name (file stem) or path to a GGUF file.
+        model: String,
+    },
+
+    /// Short for `memory estimate`.
+    Estimate {
+        /// Path to a GGUF model file.
+        #[arg(long, value_name = "PATH")]
+        model: PathBuf,
+        /// Context window in tokens.
+        #[arg(long, default_value_t = 4096)]
+        context: u32,
+        /// Tokens processed in one batch.
+        #[arg(long, default_value_t = 512)]
+        batch: u32,
+        /// Layers to offload to the GPU. 0 forces CPU-only.
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+    },
+
+    /// Short for `memory status`.
+    Mem,
+
+    /// Short for `scheduler status`.
+    Sched,
+
+    /// Download a GGUF model from Hugging Face by name, into the
+    /// model directory, and register it.
+    Pull {
+        /// Hugging Face model: `owner/repo/file.gguf`, or
+        /// `owner/repo` with `--file`.
+        model: String,
+        /// File name inside the repo, used with a bare `owner/repo`.
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+        /// Directory to download into. Defaults to the configured
+        /// model directory.
+        #[arg(long, value_name = "PATH")]
+        model_dir: Option<PathBuf>,
+        /// Re-download even when the file already exists.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -278,6 +350,54 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Memory { action }) => memory(cli.config.as_deref(), action),
         Some(Commands::Scheduler { action }) => scheduler(cli.config.as_deref(), action),
         Some(Commands::Serve { host, port }) => serve(cli.config.as_deref(), host, port),
+        // Alias dispatch (D-15): same handlers as the long forms.
+        Some(Commands::Load {
+            model,
+            context,
+            gpu_layers,
+        }) => models(
+            cli.config.as_deref(),
+            ModelCommands::Load {
+                model,
+                context,
+                gpu_layers,
+            },
+        ),
+        Some(Commands::Unload { model }) => {
+            models(cli.config.as_deref(), ModelCommands::Unload { model })
+        }
+        Some(Commands::List) => models(cli.config.as_deref(), ModelCommands::List),
+        Some(Commands::Inspect { model }) => {
+            models(cli.config.as_deref(), ModelCommands::Inspect { model })
+        }
+        Some(Commands::Estimate {
+            model,
+            context,
+            batch,
+            gpu_layers,
+        }) => memory(
+            cli.config.as_deref(),
+            MemoryCommands::Estimate {
+                model,
+                context,
+                batch,
+                gpu_layers,
+            },
+        ),
+        Some(Commands::Mem) => memory(cli.config.as_deref(), MemoryCommands::Status),
+        Some(Commands::Sched) => scheduler(cli.config.as_deref(), SchedulerCommands::Status),
+        Some(Commands::Pull {
+            model,
+            file,
+            model_dir,
+            force,
+        }) => pull(
+            cli.config.as_deref(),
+            &model,
+            file.as_deref(),
+            model_dir.as_deref(),
+            force,
+        ),
         None => {
             // No subcommand: show help, as `falcon --help` does.
             Cli::command()
@@ -822,6 +942,70 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
             Ok(())
         }
     }
+}
+
+fn pull(
+    config_path: Option<&std::path::Path>,
+    spec: &str,
+    file: Option<&str>,
+    model_dir: Option<&std::path::Path>,
+    force: bool,
+) -> Result<()> {
+    use falcon_models::pull::{PullRequest, download, parse_pull_spec};
+    use falcon_models::{ModelManager, ModelRegistry, default_registry_path};
+    use std::io::Write;
+
+    let config = load_config(config_path)?;
+    init_logging(&config.logging.level)?;
+    let registry_path = default_registry_path();
+    let registry = ModelRegistry::load(&registry_path)?;
+    let mut manager = ModelManager::with_default_backends(registry);
+    manager.discover(&config.model_dir)?;
+
+    let (repo, file_name) = parse_pull_spec(spec, file)?;
+    let model_dir = model_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.model_dir.clone());
+    // Gated repos need a token; public repos work without one.
+    // The token is only ever sent as a header, never printed.
+    let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
+    // Test seam: point downloads at a local server instead of
+    // Hugging Face. Only read in tests, never a user option.
+    let base_url = std::env::var("FALCON_HF_BASE_URL").ok();
+    let mut progress = |downloaded: u64, total: Option<u64>| {
+        match total {
+            Some(total) if total > 0 => {
+                let percent = (downloaded as f64 / total as f64 * 100.0).min(100.0);
+                eprint!(
+                    "\rdownloaded {} / {} ({percent:.0}%)",
+                    falcon_hardware::format_bytes(downloaded),
+                    falcon_hardware::format_bytes(total),
+                );
+            }
+            _ => eprint!(
+                "\rdownloaded {} (total unknown)",
+                falcon_hardware::format_bytes(downloaded)
+            ),
+        }
+        let _ = std::io::stderr().flush();
+    };
+    let path = download(PullRequest {
+        repo: &repo,
+        file: &file_name,
+        model_dir: &model_dir,
+        force,
+        token: token.as_deref(),
+        base_url: base_url.as_deref(),
+        on_progress: Some(&mut progress),
+    })?;
+    eprintln!();
+    let name = manager.register(&path)?;
+    manager.registry().save(&registry_path)?;
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    println!("pulled '{name}' ({})", falcon_hardware::format_bytes(size));
+    println!("  path: {}", path.display());
+    println!("registered '{name}'; see it with `falcon list`.");
+    Ok(())
 }
 
 fn memory(config_path: Option<&std::path::Path>, action: MemoryCommands) -> Result<()> {

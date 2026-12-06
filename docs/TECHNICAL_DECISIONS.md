@@ -305,6 +305,78 @@ boundary is still unjustified before stable in-process
 inference exists. It stays a Phase 12-follow-up option, not a
 Phase 12 deliverable.
 
+### D-15 - Short top-level CLI aliases - **Decided 2026-12-05**
+
+**Decision:** The CLI gains visible top-level aliases for the
+most-used nested commands (`falcon load`, `unload`, `list` /
+`ls`, `inspect` / `info`, `estimate`, `mem`, `sched`), each
+dispatching to the same handler as its long form
+(`models load`, `models unload`, `models list`,
+`models inspect`, `memory estimate`, `memory status`,
+`scheduler status`). Aliases are additive only: no command is
+renamed or removed, no flag or default changes, and no output
+changes. They are declared with clap `visible_alias` where a
+second spelling exists, so `falcon --help` shows them.
+
+**Why:** the nested forms are the honest structure, but the
+daily commands are typed often and the nesting adds nothing
+for them. A short alias keeps one command to type instead of
+two, with zero risk to scripts or docs that use the long
+forms, since both spellings run the same code.
+
+**When this would change:** if an alias name is ever needed
+for a genuinely different command, the alias moves first and
+the long form stays the stable spelling. Aliases are
+convenience, never the canonical name in docs or scripts.
+
+### D-16 - `falcon pull`: download from Hugging Face - **Decided 2026-12-05**
+
+**Decision:** `falcon pull owner/repo/file.gguf` downloads one
+GGUF file from the Hugging Face resolve endpoint for the main
+branch into the configured model directory, then registers it
+through the manager, so `falcon list` shows it. A bare
+`owner/repo` with `--file <name.gguf>` is the second spelling.
+`--model-dir` overrides the destination for one pull;
+`--force` re-downloads a file that already exists, otherwise
+an existing file is refused, never silently overwritten.
+`HF_TOKEN` in the environment sends a Bearer header for gated
+repos; public repos need no token, and the token is never
+printed or stored.
+
+**How it downloads:** the download streams to a `.part` temp
+file in the same directory, with progress on stderr (percent
+and MB when the server sends a Content-Length). The temp file
+is checked for the GGUF magic before it is renamed into
+place, and the rename is atomic, so a failed download leaves
+no partial file and no registry entry. No resume support in
+v1: a cut connection deletes the temp file and the user runs
+the pull again.
+
+**Why ureq:** the workspace had no HTTP client (only
+low-level `hyper` via axum, which would need TLS wired by
+hand). `ureq` 3 is the minimal blocking client: pure Rust,
+rustls by default, follows the redirects the resolve endpoint
+returns, no tokio in the CLI. It is the one new dependency
+this command adds. The download is blocking, like the rest
+of the one-shot CLI.
+
+**TLS roots:** the client trusts the platform certificate
+store (`RootCerts::PlatformVerifier`), not Mozilla's roots
+alone. Mozilla roots reject environments where TLS is
+intercepted by a proxy with its own CA (this VM's egress
+proxy failed the first real pull with `UnknownIssuer`, while
+curl worked); the platform store trusts the configured CA
+there, and the normal system store everywhere else. This
+costs the `platform-verifier` feature on ureq, still pure
+Rust, no OpenSSL build dependency.
+
+**When this would change:** if a second command needs HTTP
+(a `ps` that talks to the server, for example), the client
+choice is revisited as shared code rather than per command.
+Resume support is a later addition if large downloads on
+slow links make re-pulls painful; it needs a Range request
+and a length check on the temp file, not a redesign.
+
 ### D-08 - API server language: Rust, not Go - **Decided 2026-12-02**
 
 **Decision:** The Phase 9 API server stays Rust (`axum` + `tokio`, per D-01). Go was proposed and evaluated, and rejected for this project.

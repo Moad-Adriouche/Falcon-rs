@@ -18,27 +18,121 @@ FALCON is an inference *orchestrator*, not a new transformer kernel library and 
 - Initial model format: GGUF. Initial execution target: CPU inference.
 - Reference hardware: Intel Core i5-8350U / Intel UHD 620 / 16 GB DDR4 - FALCON must work on modest hardware, with no dedicated GPU required.
 
-## Build
+## Installation
 
-Prerequisites: Rust stable (1.85+; verified with 1.100.1), a C/C++ toolchain, CMake, and libclang (the llama.cpp bindings generate FFI code with bindgen at build time; on Ubuntu: `libclang-dev`).
-
-Full install instructions, including the release build, are in
-`docs/INSTALL.md`. The short form:
+One command (recommended): clone the repo, then run the installer.
+It installs the system dependencies, builds the release binary,
+and installs it to `~/.local/bin`:
 
 ```bash
-export PATH="$HOME/.cargo/bin:$PATH"   # if cargo is not on PATH yet
-cargo build --release -p falcon-cli
-cp target/release/falcon ~/.local/bin/
-falcon doctor
-cargo check --workspace
-cargo test --workspace
-cargo fmt --all -- --check
+git clone https://github.com/Moad-Adriouche/Falcon-rs.git
+cd Falcon-rs
+bash scripts/install.sh
 ```
 
-GPU builds need a Vulkan SDK as well (headers, SPIRV-Headers,
-`glslc`): `cargo build --release -p falcon-cli --features falcon-backends/vulkan`.
-The CPU-only build never requires it. See `docs/PHASE_10_REPORT.md`
-and the ThinkPad runbook `docs/GPU_VERIFICATION.md`.
+For a Vulkan build: `bash scripts/install.sh --with-vulkan`.
+The manual steps are below if you prefer to run them yourself.
+
+Prerequisites: Linux x86_64, Rust stable 1.85 or newer
+(verified with 1.100.1), a C/C++ toolchain, CMake, git, and
+libclang (the llama.cpp bindings generate FFI code with bindgen
+at build time). On Ubuntu/Debian:
+
+```bash
+sudo apt-get update
+sudo apt-get install build-essential cmake libclang-dev pkg-config git
+```
+
+If the build fails on libclang (on this VM the system libclang
+was missing), set it up before building:
+
+```bash
+source ~/workspace/falcon-build-env.sh
+```
+
+That script points `LIBCLANG_PATH` at a libclang 18 extracted
+from the Ubuntu packages. It is a VM workaround, not part of
+the repo.
+
+Clone and build:
+
+```bash
+git clone https://github.com/Moad-Adriouche/Falcon-rs.git
+cd Falcon-rs
+cargo build --release -p falcon-cli
+```
+
+The first build compiles llama.cpp, so it takes a while
+(several minutes on a 4-core machine); later builds are
+incremental. On a constrained machine use one job at a time:
+`CARGO_BUILD_JOBS=1 cargo build --release -p falcon-cli`.
+
+Install the binary (the verified path):
+
+```bash
+mkdir -p ~/.local/bin
+cp target/release/falcon ~/.local/bin/
+falcon --version
+falcon doctor
+```
+
+`falcon doctor` is the install check: it loads and validates
+the config, reports the memory budget and detected hardware,
+and prints `doctor: OK - no problems found.` when everything
+works.
+
+GPU build (optional): it needs a Vulkan SDK at build time
+(`sudo apt-get install libvulkan-dev spirv-headers
+glslang-tools`), then:
+
+```bash
+cargo build --release -p falcon-cli --features falcon-backends/vulkan
+```
+
+The Vulkan C++ library takes much longer to build than the CPU
+one (about 45 minutes on this VM), and GPU inference is not
+verified yet. The CPU-only build never needs a GPU SDK. See
+`docs/GPU_VERIFICATION.md`.
+
+Full install instructions are in `docs/INSTALL.md`.
+
+## Quickstart
+
+Get a model with `falcon pull`, or put a GGUF file in the model
+directory by hand (default `~/.local/share/falcon/models`):
+
+```bash
+mkdir -p ~/.local/share/falcon/models
+cp /path/to/model.gguf ~/.local/share/falcon/models/
+falcon models list
+falcon models inspect qwen2.5-0.5b-instruct-q4_k_m
+```
+
+Check the install and run the first generation:
+
+```bash
+falcon doctor
+falcon run --model ~/.local/share/falcon/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --prompt "The capital of France is" --max-tokens 32
+```
+
+Start the local API server (binds `127.0.0.1:8080` by default):
+
+```bash
+falcon serve
+```
+
+In another terminal:
+
+```bash
+curl http://127.0.0.1:8080/health
+```
+
+The server prints an admin token once at startup; admin
+endpoints (`/models/load`, `/models/unload`) need it as a
+bearer token. Stop the server with Ctrl-C. See
+`docs/CONFIGURATION.md` for the config file and
+`docs/TROUBLESHOOTING.md` when a step fails.
 
 ## Usage
 
@@ -56,6 +150,7 @@ cargo run -p falcon-cli -- models list
 cargo run -p falcon-cli -- models inspect <name>
 cargo run -p falcon-cli -- models load <name>
 cargo run -p falcon-cli -- models unload <name>
+cargo run -p falcon-cli -- pull Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf
 cargo run -p falcon-cli -- memory estimate --model /path/to/model.gguf
 cargo run -p falcon-cli -- memory status
 cargo run -p falcon-cli -- serve
@@ -63,6 +158,20 @@ cargo run -p falcon-cli -- serve --port 8080
 ```
 
 `doctor` loads and validates the config, initialises logging and the runtime, then shuts it down cleanly, and reports the result. It does not claim hardware or inference capability.
+
+`pull` downloads a GGUF model from Hugging Face into the model directory and registers it, so `falcon list` shows it. Use `owner/repo` with `--file <name.gguf>` when the file name is long, and `--force` to re-download a file that is already there. Gated repos need `HF_TOKEN` set in the environment; public repos need no token.
+
+Short aliases for the most-used nested commands. Each alias runs the same command with the same flags and output; the long forms above still work.
+
+| Alias | Same as |
+|---|---|
+| `falcon load <name>` | `falcon models load <name>` |
+| `falcon unload <name>` | `falcon models unload <name>` |
+| `falcon list` / `falcon ls` | `falcon models list` |
+| `falcon inspect <name>` / `falcon info <name>` | `falcon models inspect <name>` |
+| `falcon estimate --model <path>` | `falcon memory estimate --model <path>` |
+| `falcon mem` | `falcon memory status` |
+| `falcon sched` | `falcon scheduler status` |
 
 Configuration is optional. With no config file, FALCON uses built-in defaults (CPU backend, API on `127.0.0.1:8080`, conservative memory headroom). An example is in `docs/EXAMPLE_CONFIG.toml` - copy it to `~/.config/falcon/config.toml` to use it. Every key is documented in `docs/CONFIGURATION.md`; common failures are in `docs/TROUBLESHOOTING.md`.
 

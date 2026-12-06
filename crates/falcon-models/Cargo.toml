@@ -15,6 +15,7 @@ gguf-rs-lib = "=0.3.9"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.9"
 tracing.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
