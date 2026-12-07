@@ -5,6 +5,19 @@
 
 use serde::Deserialize;
 
+use falcon_inference::{ToolChoice, ToolDefinition};
+
+/// `response_format` for the completion endpoints: only
+/// `{"type": "json_object"}` is supported. Anything else is a
+/// 400; `json_schema` needs schema-to-grammar conversion the
+/// binding does not expose without its `common` feature.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseFormatBody {
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 /// Sampling settings shared by the completion endpoints. Every
 /// field is optional; omitted fields use the engine defaults.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -55,6 +68,10 @@ pub struct CompletionRequestBody {
     pub prompt: String,
     #[serde(default)]
     pub stream: bool,
+    /// JSON mode: `{"type": "json_object"}` constrains sampling
+    /// to valid JSON. Only that type is accepted.
+    #[serde(default)]
+    pub response_format: Option<ResponseFormatBody>,
     #[serde(flatten)]
     pub sampling: SamplingBody,
 }
@@ -76,8 +93,58 @@ pub struct ChatCompletionRequestBody {
     pub messages: Vec<ChatMessageBody>,
     #[serde(default)]
     pub stream: bool,
+    /// JSON mode, as on `/v1/completions`.
+    #[serde(default)]
+    pub response_format: Option<ResponseFormatBody>,
+    /// Function tools the model may call. Prompt-based only: the
+    /// tools are rendered into the conversation and the reply is
+    /// parsed back into calls. Nothing is executed.
+    #[serde(default)]
+    pub tools: Option<Vec<ToolDefinition>>,
+    /// "auto", "none", or a named function choice. Defaults to
+    /// "auto" when tools are given.
+    #[serde(default)]
+    pub tool_choice: Option<ToolChoice>,
     #[serde(flatten)]
     pub sampling: SamplingBody,
+}
+
+/// `POST /v1/keys` body.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateKeyRequestBody {
+    /// Human-readable name for the key.
+    pub name: String,
+    /// Days until the key expires. Omitted means no expiry.
+    #[serde(default)]
+    pub expires_days: Option<i64>,
+}
+
+/// One input text, or a list of them, for `POST /v1/embeddings`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl EmbeddingInput {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            EmbeddingInput::One(s) => vec![s],
+            EmbeddingInput::Many(v) => v,
+        }
+    }
+}
+
+/// `POST /v1/embeddings` body.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingRequestBody {
+    /// Model name (file stem), as listed by `GET /v1/models`.
+    pub model: String,
+    /// One text, or a list of texts.
+    pub input: EmbeddingInput,
 }
 
 /// `POST /models/load` body.
@@ -133,5 +200,44 @@ mod tests {
     fn missing_prompt_is_rejected() {
         let parsed: Result<CompletionRequestBody, _> = serde_json::from_str(r#"{"model":"m"}"#);
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn response_format_json_object_is_accepted() {
+        let body: CompletionRequestBody = serde_json::from_str(
+            r#"{"model":"m","prompt":"hi","response_format":{"type":"json_object"}}"#,
+        )
+        .unwrap();
+        assert_eq!(body.response_format.unwrap().kind, "json_object");
+        let body: ChatCompletionRequestBody = serde_json::from_str(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#,
+        )
+        .unwrap();
+        assert_eq!(body.response_format.unwrap().kind, "json_object");
+    }
+
+    #[test]
+    fn chat_tools_and_choice_deserialize() {
+        let body: ChatCompletionRequestBody = serde_json::from_str(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"get_weather","description":"d",
+            "parameters":{"type":"object"}}}],
+            "tool_choice":{"type":"function","function":{"name":"get_weather"}}}"#,
+        )
+        .unwrap();
+        let tools = body.tools.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].function.name, "get_weather");
+        assert_eq!(tools[0].function.description.as_deref(), Some("d"));
+        assert!(body.tool_choice.is_some());
+    }
+
+    #[test]
+    fn chat_tool_choice_string_forms_deserialize() {
+        let body: ChatCompletionRequestBody = serde_json::from_str(
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"none"}"#,
+        )
+        .unwrap();
+        assert!(body.tool_choice.unwrap().is_none());
     }
 }

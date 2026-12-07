@@ -12,8 +12,8 @@ use axum::http::{Method, Request, StatusCode};
 use falcon_api::Runtime;
 use falcon_backends::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport,
-    BackendRegistry, ChatMessage, GenerationEvent, GenerationRequest, GenerationStream,
-    InferenceBackend, MockBackend, ModelFormat, ModelHandle, ModelSpec,
+    BackendRegistry, ChatMessage, EmbeddingResult, GenerationEvent, GenerationRequest,
+    GenerationStream, InferenceBackend, MockBackend, ModelFormat, ModelHandle, ModelSpec,
 };
 use falcon_core::config::FalconConfig;
 use falcon_core::{FalconError, Result};
@@ -177,6 +177,12 @@ impl InferenceBackend for SplitStopBackend {
         Ok(GenerationStream::new(rx))
     }
 
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "split-stop backend cannot embed".to_string(),
+        ))
+    }
+
     fn apply_chat_template(
         &mut self,
         _handle: ModelHandle,
@@ -279,6 +285,12 @@ impl InferenceBackend for FailingGenerateBackend {
         }
         Err(FalconError::Internal(
             "backend failed before the first token".to_string(),
+        ))
+    }
+
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "failing-generate backend cannot embed".to_string(),
         ))
     }
 
@@ -502,6 +514,79 @@ async fn chat_completions_return_a_message() {
     assert_eq!(body["object"], "chat.completion");
     assert_eq!(body["choices"][0]["message"]["role"], "assistant");
     assert_eq!(body["choices"][0]["message"]["content"], "Hello from");
+}
+
+#[tokio::test]
+async fn embeddings_need_a_loaded_model() {
+    let (rt, dir) = test_runtime();
+    model_file(dir.path(), "alpha");
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": "hi"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("load one first")
+    );
+}
+
+#[tokio::test]
+async fn embeddings_return_one_vector_per_input() {
+    let (router, _dir) = loaded_router().await;
+    // A single string input.
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": "hello world"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["object"], "list");
+    assert_eq!(body["model"], "alpha");
+    assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"][0]["object"], "embedding");
+    assert_eq!(body["data"][0]["index"], 0);
+    assert_eq!(body["data"][0]["embedding"].as_array().unwrap().len(), 8);
+    // Mock prompt tokens are word counts.
+    assert_eq!(body["usage"]["prompt_tokens"], 2);
+    assert_eq!(body["usage"]["total_tokens"], 2);
+    // A list input gives one vector per text, in order.
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": ["one two", "three"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"].as_array().unwrap().len(), 2);
+    assert_eq!(body["data"][1]["index"], 1);
+    assert_eq!(body["usage"]["prompt_tokens"], 3);
+    // A wrong model name is a 409, and empty input is a 400.
+    let (router, _dir) = loaded_router().await;
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "beta", "input": "hi"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        router,
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -910,6 +995,12 @@ impl InferenceBackend for SlowBackend {
         Ok(GenerationStream::new(rx))
     }
 
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "slow backend cannot embed".to_string(),
+        ))
+    }
+
     fn apply_chat_template(
         &mut self,
         _handle: ModelHandle,
@@ -1057,4 +1148,303 @@ async fn shutdown_mid_generation_cancels_it_and_stops_promptly() {
     assert_eq!(rt.scheduler_status().running, 0);
     assert_eq!(rt.memory_reserved_bytes(), reserved_before);
     client.join().expect("client thread panicked");
+}
+
+/// A backend that emits a tool call when the request carries the
+/// tool instruction, and plain text otherwise. The instruction is
+/// in the chat messages (the real backend renders them into the
+/// prompt first); this stand-in reads them directly.
+struct ToolCallBackend {
+    loaded: std::collections::HashSet<ModelHandle>,
+    next_handle: u64,
+}
+
+impl ToolCallBackend {
+    fn new() -> Self {
+        Self {
+            loaded: std::collections::HashSet::new(),
+            next_handle: 1,
+        }
+    }
+}
+
+impl InferenceBackend for ToolCallBackend {
+    fn id(&self) -> BackendId {
+        BackendId::new("tool-call")
+    }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cpu
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            max_context_tokens: Some(8192),
+            streaming: true,
+            cancellation: true,
+            gpu_offload: false,
+            max_concurrent_generations: 1,
+        }
+    }
+
+    fn health(&self) -> BackendHealth {
+        BackendHealth::Healthy
+    }
+
+    fn load_model(&mut self, spec: &ModelSpec) -> Result<ModelHandle> {
+        if !spec.path.exists() {
+            return Err(FalconError::Io {
+                path: Some(spec.path.clone()),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "model file not found"),
+            });
+        }
+        let handle = ModelHandle(self.next_handle);
+        self.next_handle += 1;
+        self.loaded.insert(handle);
+        Ok(handle)
+    }
+
+    fn unload_model(&mut self, handle: ModelHandle) -> Result<()> {
+        if self.loaded.remove(&handle) {
+            Ok(())
+        } else {
+            Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )))
+        }
+    }
+
+    fn generate(
+        &mut self,
+        handle: ModelHandle,
+        req: &GenerationRequest,
+    ) -> Result<GenerationStream> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        let has_tools = req
+            .chat_messages
+            .iter()
+            .any(|m| m.content.contains("Available tools:"));
+        let tokens: Vec<String> = if has_tools {
+            vec![
+                "<tool_call>{\"name\": \"get_weather\", ".into(),
+                "\"arguments\": {\"city\": \"Paris\"}}</tool_call>".into(),
+            ]
+        } else {
+            vec!["Hello".into(), " from".into()]
+        };
+        let count = tokens.len() as u32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for token_text in tokens {
+                if tx.send(GenerationEvent::Token(token_text)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(GenerationEvent::Finished {
+                tokens_generated: count,
+            });
+        });
+        Ok(GenerationStream::new(rx))
+    }
+
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "tool-call backend cannot embed".to_string(),
+        ))
+    }
+
+    fn apply_chat_template(
+        &mut self,
+        _handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        Ok(messages
+            .iter()
+            .map(|m| format!("{}: {}", m.role, m.content))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn memory_usage(&self) -> BackendMemoryReport {
+        BackendMemoryReport {
+            used_bytes: 0,
+            available_bytes: None,
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        self.loaded.clear();
+        Ok(())
+    }
+}
+
+fn weather_tool() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}}
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn completions_json_mode_returns_valid_json() {
+    let (router, _dir) = loaded_router().await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi", "max_tokens": 2,
+               "response_format": {"type": "json_object"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The mock honours json_mode with JSON-shaped fixed tokens.
+    let text = body["choices"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).expect("json mode output is not JSON");
+    assert_eq!(parsed["hello"], "mock");
+}
+
+#[tokio::test]
+async fn json_schema_response_format_is_rejected() {
+    let (router, _dir) = loaded_router().await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi",
+               "response_format": {"type": "json_schema"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("only 'json_object' is supported")
+    );
+}
+
+#[tokio::test]
+async fn chat_with_tools_returns_tool_calls() {
+    let (router, _dir) = loaded_router_with(Box::new(ToolCallBackend::new())).await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "Weather in Paris?"}],
+               "max_tokens": 8,
+               "tools": [weather_tool()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert!(body["choices"][0]["message"]["content"].is_null());
+    let calls = body["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("no tool_calls in the message");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "function");
+    assert_eq!(calls[0]["function"]["name"], "get_weather");
+    let args: Value =
+        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["city"], "Paris");
+}
+
+#[tokio::test]
+async fn chat_with_tools_but_no_call_returns_a_plain_message() {
+    // The mock emits plain text, so no call is parsed out.
+    let (router, _dir) = loaded_router().await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "hi"}],
+               "max_tokens": 2,
+               "tools": [weather_tool()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello from");
+    assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+}
+
+#[tokio::test]
+async fn chat_with_tool_choice_none_skips_the_tools() {
+    let (router, _dir) = loaded_router_with(Box::new(ToolCallBackend::new())).await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "Weather in Paris?"}],
+               "max_tokens": 2,
+               "tools": [weather_tool()],
+               "tool_choice": "none"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // No instruction was injected, so the backend answered plainly.
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["choices"][0]["message"]["content"], "Hello from");
+}
+
+#[tokio::test]
+async fn chat_with_tools_and_streaming_is_rejected() {
+    let (router, _dir) = loaded_router().await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "hi"}],
+               "stream": true,
+               "tools": [weather_tool()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not supported with streaming")
+    );
+}
+
+#[tokio::test]
+async fn chat_with_unknown_named_tool_choice_is_rejected() {
+    let (router, _dir) = loaded_router().await;
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "hi"}],
+               "tools": [weather_tool()],
+               "tool_choice": {"type": "function",
+                               "function": {"name": "no_such_tool"}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool")
+    );
 }

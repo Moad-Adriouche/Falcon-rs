@@ -229,6 +229,24 @@ pub struct ModelSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModelHandle(pub u64);
 
+/// One token from a model's own tokenizer: the vocabulary id and
+/// the piece it decodes to. Joining the pieces in order gives back
+/// the tokenized text, plus any special tokens the tokenizer added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub id: i32,
+    pub piece: String,
+}
+
+impl Token {
+    pub fn new(id: i32, piece: impl Into<String>) -> Self {
+        Self {
+            id,
+            piece: piece.into(),
+        }
+    }
+}
+
 /// One generation request. Validation (ranges, empty prompt, context
 /// overflow) happens in `falcon-inference` before the backend sees
 /// it, so every backend gets the same guarantees. Exactly one of
@@ -244,6 +262,21 @@ pub struct GenerationRequest {
     pub top_k: i32,
     pub top_p: f32,
     pub repeat_penalty: f32,
+    /// Minimum-p filtering, [0.0, 1.0]. 0.0 disables it.
+    pub min_p: f32,
+    /// Sampler seed. `None` means the backend picks one (currently
+    /// the wall clock), so runs differ. A set seed repeats the run
+    /// for the same model, prompt and flags; greedy decoding
+    /// ignores it, since no sampling happens.
+    pub seed: Option<u64>,
+    /// Inference threads for the backend context. `None` means the
+    /// backend default. Applies when the context is created, on the
+    /// first generation after a load; a later request reuses it.
+    pub threads: Option<u32>,
+    /// Ask the backend for flash attention. `false` leaves the
+    /// backend default. The backend warns and continues without it
+    /// when it cannot honour the request.
+    pub flash_attn: bool,
     pub stop_sequences: Vec<String>,
     /// Overrides the model's context window for this request.
     pub context_limit: Option<u32>,
@@ -254,6 +287,12 @@ pub struct GenerationRequest {
     /// tokens; cancelling it stops the generation. `None` means the
     /// request cannot be cancelled except by dropping the stream.
     pub cancellation: Option<CancellationToken>,
+    /// JSON mode: constrain sampling to valid JSON (an object or
+    /// array, any shape) with a grammar. Backends that cannot
+    /// constrain sampling ignore this; the llama.cpp backend
+    /// applies the JSON grammar. Not a schema: no field is
+    /// guaranteed, only that the output parses as JSON.
+    pub json_mode: bool,
 }
 
 impl Default for GenerationRequest {
@@ -266,10 +305,15 @@ impl Default for GenerationRequest {
             top_k: 40,
             top_p: 0.9,
             repeat_penalty: 1.1,
+            min_p: 0.0,
+            seed: None,
+            threads: None,
+            flash_attn: false,
             stop_sequences: Vec::new(),
             context_limit: None,
             timeout: None,
             cancellation: None,
+            json_mode: false,
         }
     }
 }
@@ -349,6 +393,17 @@ impl GenerationStream {
     }
 }
 
+/// One embedding run: one vector per input text, in input order.
+/// Every vector is L2-normalised (unit length) by the backend, so
+/// cosine similarity is a plain dot product. `prompt_tokens` is the
+/// total the backend tokenized across all texts, from its own
+/// tokenizer, never a guess.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbeddingResult {
+    pub vectors: Vec<Vec<f32>>,
+    pub prompt_tokens: u32,
+}
+
 /// What a model needs from a backend. Used by the selector; the full
 /// `ModelSpec` (with a file path) only exists once a model is picked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,5 +460,14 @@ mod tests {
         assert!(req.timeout.is_none());
         assert!(req.cancellation.is_none());
         assert!(req.chat_messages.is_empty());
+    }
+
+    #[test]
+    fn request_defaults_leave_new_sampling_fields_off() {
+        let req = GenerationRequest::default();
+        assert_eq!(req.min_p, 0.0);
+        assert_eq!(req.seed, None);
+        assert_eq!(req.threads, None);
+        assert!(!req.flash_attn);
     }
 }

@@ -3,7 +3,7 @@ name = "falcon-scheduler"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "FALCON.rs workload scheduler: queues, priorities, leases, borrow and return"
 
 [dependencies]

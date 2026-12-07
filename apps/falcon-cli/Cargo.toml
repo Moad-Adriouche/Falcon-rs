@@ -3,7 +3,7 @@ name = "falcon-cli"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "FALCON.rs command-line interface"
 
 [[bin]]
@@ -12,6 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+clap_complete.workspace = true
+toml.workspace = true
+ureq.workspace = true
 falcon-backends = { path = "../../crates/falcon-backends", version = "0.1.0" }
 falcon-api = { path = "../../crates/falcon-api", version = "0.1.0" }
 falcon-core = { path = "../../crates/falcon-core", version = "0.1.0" }
@@ -21,5 +24,10 @@ falcon-memory = { path = "../../crates/falcon-memory", version = "0.1.0" }
 falcon-scheduler = { path = "../../crates/falcon-scheduler", version = "0.1.0" }
 falcon-telemetry = { path = "../../crates/falcon-telemetry", version = "0.1.0" }
 falcon-hardware = { path = "../../crates/falcon-hardware", version = "0.1.0" }
+falcon-history = { path = "../../crates/falcon-history", version = "0.1.0" }
 serde_json.workspace = true
+serde.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

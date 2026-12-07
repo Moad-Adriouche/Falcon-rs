@@ -94,6 +94,13 @@ impl Runtime {
         &self.admin_token
     }
 
+    /// Admin auth: the D-06 token, or any live stored API key.
+    /// The key file is re-read on every call, so CLI changes
+    /// apply without a server restart.
+    pub fn is_admin(&self, presented: &str) -> bool {
+        crate::apikeys::verify_admin(&self.admin_token, presented)
+    }
+
     pub fn admin_token_generated(&self) -> bool {
         self.admin_token_generated
     }

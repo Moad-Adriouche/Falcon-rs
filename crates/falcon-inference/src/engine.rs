@@ -3,8 +3,9 @@
 //! the CLI and (later) the API never touch a backend directly.
 
 use falcon_backends::{
-    BackendId, BackendRegistry, ChatMessage, GenerationRequest, GenerationStream, ModelHandle,
-    ModelRequirements, ModelSpec, SelectionRequest, WorkloadKind, default_registry, select,
+    BackendId, BackendRegistry, ChatMessage, EmbeddingResult, GenerationRequest, GenerationStream,
+    ModelHandle, ModelRequirements, ModelSpec, SelectionRequest, Token, WorkloadKind,
+    default_registry, select,
 };
 use falcon_core::{FalconError, Result};
 use falcon_hardware::HardwareProfile;
@@ -246,6 +247,41 @@ impl InferenceEngine {
         self.generate_stream(&req)
     }
 
+    /// Tokenize text with the loaded model's own tokenizer. The
+    /// model stays loaded. Fails when nothing is loaded, or when
+    /// the backend has no tokenizer.
+    pub fn tokenize(&mut self, text: &str) -> Result<Vec<Token>> {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or_else(|| FalconError::Internal("no model is loaded".to_string()))?;
+        let backend = self.registry.get_mut(&loaded.backend_id).ok_or_else(|| {
+            FalconError::Internal(format!(
+                "loaded backend '{}' is not registered",
+                loaded.backend_id
+            ))
+        })?;
+        backend.tokenize(loaded.handle, text)
+    }
+
+    /// Embed texts with the loaded model: one L2-normalised
+    /// vector per text. Errors when no model is loaded. This is a
+    /// blocking call: the API runs it on a blocking thread holding
+    /// the engine lock, so it serialises with generations.
+    pub fn embed(&mut self, texts: &[String]) -> Result<EmbeddingResult> {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or_else(|| FalconError::Internal("no model is loaded".to_string()))?;
+        let backend = self.registry.get_mut(&loaded.backend_id).ok_or_else(|| {
+            FalconError::Internal(format!(
+                "loaded backend '{}' is not registered",
+                loaded.backend_id
+            ))
+        })?;
+        backend.embed(loaded.handle, texts)
+    }
+
     /// Record tokens a streamed generation actually produced.
     /// Call once, when the stream ends, with the drained count.
     pub fn record_generated(&mut self, tokens: u32) {
@@ -317,6 +353,43 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.to_string().contains("no model is loaded"));
+    }
+
+    #[test]
+    fn tokenize_without_a_model_is_an_error() {
+        let mut engine = engine_with_mock();
+        let err = engine.tokenize("hi").unwrap_err();
+        assert!(err.to_string().contains("no model is loaded"));
+    }
+
+    #[test]
+    fn tokenize_uses_the_loaded_backends_tokenizer() {
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 2048,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        let tokens = engine.tokenize("hello brave new world").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::new(1000, "hello"),
+                Token::new(1001, "brave"),
+                Token::new(1002, "new"),
+                Token::new(1003, "world"),
+            ]
+        );
+        engine.unload().unwrap();
+        assert!(engine.tokenize("hi").is_err());
     }
 
     #[test]

@@ -3,7 +3,7 @@ name = "falcon-api"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "FALCON.rs local HTTP API: axum server, OpenAI-shaped endpoints, SSE streaming"
 
 [dependencies]
@@ -11,6 +11,7 @@ axum = "0.8"
 falcon-backends = { path = "../falcon-backends", version = "0.1.0" }
 falcon-core = { path = "../falcon-core", version = "0.1.0" }
 falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }
+falcon-history = { path = "../falcon-history", version = "0.1.0" }
 falcon-inference = { path = "../falcon-inference", version = "0.1.0" }
 falcon-memory = { path = "../falcon-memory", version = "0.1.0" }
 falcon-models = { path = "../falcon-models", version = "0.1.0" }
@@ -18,6 +19,7 @@ falcon-scheduler = { path = "../falcon-scheduler", version = "0.1.0" }
 falcon-telemetry = { path = "../falcon-telemetry", version = "0.1.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
 tokio-stream = "0.1"
 tracing = { workspace = true }

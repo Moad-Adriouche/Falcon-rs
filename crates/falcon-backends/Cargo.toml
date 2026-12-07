@@ -3,7 +3,7 @@ name = "falcon-backends"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "FALCON.rs inference backends: trait, registry, selector"
 
 [dependencies]
@@ -13,6 +13,9 @@ falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }
 # `vulkan` feature builds llama.cpp with GGML_VULKAN; it needs a
 # Vulkan SDK at build time (headers, SPIRV-Headers, glslc).
 llama-cpp-2 = "=0.1.161"
+# Direct dep, same pin: only used to name the flash-attention
+# enum constant for `LlamaContextParams::with_flash_attention_policy`.
+llama-cpp-sys-2 = "=0.1.161"
 tracing.workspace = true
 
 [dev-dependencies]

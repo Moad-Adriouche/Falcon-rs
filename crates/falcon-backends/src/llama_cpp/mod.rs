@@ -2,6 +2,7 @@
 //! `llama-cpp-2` types; everything above it speaks `ModelSpec`,
 //! `GenerationRequest`, `GenerationStream`.
 
+mod embed;
 mod generate;
 
 use std::collections::{HashMap, HashSet};
@@ -15,6 +16,7 @@ use falcon_core::{FalconError, Result};
 use llama_cpp_2::LlamaCppError;
 use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::LlamaPoolingType;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -22,7 +24,8 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use crate::traits::InferenceBackend;
 use crate::types::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
-    GenerationEvent, GenerationRequest, GenerationStream, ModelFormat, ModelHandle, ModelSpec,
+    EmbeddingResult, GenerationEvent, GenerationRequest, GenerationStream, ModelFormat,
+    ModelHandle, ModelSpec, Token,
 };
 
 /// The process-wide llama.cpp backend. `LlamaBackend::init` succeeds
@@ -47,8 +50,26 @@ fn llama_backend() -> Result<&'static LlamaBackend> {
 /// one. Creating a context per generation cost 44-53 ms on the
 /// Phase 11 baseline (about a fifth of prompt processing), all of
 /// it allocation; reusing it removes that cost.
-fn ensure_context(loaded: &mut LoadedModel) -> Result<Option<Duration>> {
+///
+/// Threads and flash attention are context settings, so they apply
+/// at creation only. A later request asking for different values
+/// gets a warning, not a silent pretence that they took effect.
+fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<Option<Duration>> {
     if loaded.context.is_some() {
+        if loaded.context_threads != req.threads {
+            tracing::warn!(
+                "threads {:?} requested but the context was created with {:?}; ignoring",
+                req.threads,
+                loaded.context_threads
+            );
+        }
+        if loaded.context_flash_attn != req.flash_attn {
+            tracing::warn!(
+                "flash attention {} requested but the context was created with {}; ignoring",
+                req.flash_attn,
+                loaded.context_flash_attn
+            );
+        }
         return Ok(None);
     }
     let backend = llama_backend()?;
@@ -57,9 +78,21 @@ fn ensure_context(loaded: &mut LoadedModel) -> Result<Option<Duration>> {
     // See the `no_perf` note in D-13: llama.cpp's own default
     // disables perf timings, which would leave the backend timing
     // counters at zero.
-    let params = LlamaContextParams::default()
+    let mut params = LlamaContextParams::default()
         .with_n_ctx(Some(n_ctx))
         .with_no_perf(false);
+    if let Some(threads) = req.threads {
+        params = params
+            .with_n_threads(threads as i32)
+            .with_n_threads_batch(threads as i32);
+    }
+    if req.flash_attn {
+        // Forced on, not auto: llama.cpp skips its support probe
+        // for an explicit request, so the CPU kernels run when the
+        // architecture has them. The context log reports
+        // `flash_attn = enabled` when it took effect.
+        params = params.with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED);
+    }
     let started = Instant::now();
     let ctx = loaded
         .model
@@ -79,7 +112,55 @@ fn ensure_context(loaded: &mut LoadedModel) -> Result<Option<Duration>> {
     // it to `'static` changes no data, only the check.
     let ctx: LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
     loaded.context = Some(ctx);
+    loaded.context_threads = req.threads;
+    loaded.context_flash_attn = req.flash_attn;
     Ok(Some(elapsed))
+}
+
+/// Create the embedding context on first use: a second context on
+/// the same model, with embeddings enabled and mean pooling forced.
+/// The generation context cannot serve here: it is built without
+/// embeddings, and a generative model reports pooling none, so
+/// `embeddings_seq_ith` would fail on it. Mean pooling is the
+/// standard choice for sentence vectors from a generative model.
+/// Same lifetime rule as `ensure_context`: the context and the
+/// model live in one `LoadedModel`, dropped as a whole.
+fn ensure_embed_context(loaded: &mut LoadedModel) -> Result<()> {
+    if loaded.embed_context.is_some() {
+        return Ok(());
+    }
+    let backend = llama_backend()?;
+    let n_ctx = NonZeroU32::new(loaded.spec.context_tokens)
+        .ok_or_else(|| FalconError::Internal("context_tokens must be at least 1".to_string()))?;
+    let params = LlamaContextParams::default()
+        .with_n_ctx(Some(n_ctx))
+        .with_no_perf(false)
+        .with_embeddings(true)
+        .with_pooling_type(LlamaPoolingType::Mean);
+    let ctx = loaded.model.new_context(backend, params).map_err(|e| {
+        FalconError::Internal(format!(
+            "llama.cpp failed to create an embedding context: {e}"
+        ))
+    })?;
+    // SAFETY: same invariant as `ensure_context`.
+    let ctx: LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
+    loaded.embed_context = Some(ctx);
+    Ok(())
+}
+
+/// Tokenize with a model's own vocab, decoding each token's
+/// piece. Same flags as generation: special tokens added when the
+/// model adds them, special tokens in the text parsed.
+fn tokenize_with(model: &LlamaModel, text: &str) -> Vec<Token> {
+    let vocab = model.vocab();
+    vocab
+        .tokenize(text.as_bytes(), true, true)
+        .iter()
+        .map(|token| {
+            let piece = vocab.token_to_piece(*token, true, None);
+            Token::new(token.0, String::from_utf8_lossy(&piece))
+        })
+        .collect()
 }
 
 /// Run one generation on a loaded model, creating its context on
@@ -90,7 +171,7 @@ fn generate_with_context(
     req: &GenerationRequest,
     tx: &Sender<GenerationEvent>,
 ) -> Result<u32> {
-    let context_init = ensure_context(loaded)?;
+    let context_init = ensure_context(loaded, req)?;
     let ctx = loaded.context.as_mut().unwrap();
     generate::run(&mut loaded.model, ctx, req, tx, context_init)
 }
@@ -103,6 +184,14 @@ struct LoadedModel {
     /// model: the context points at the model and must never
     /// outlive it. See `ensure_context` for the full invariant.
     context: Option<LlamaContext<'static>>,
+    /// The embedding context, created on first `embed` and reused
+    /// after that. Declared next to `context` so it also drops
+    /// before the model. Never used for generation.
+    embed_context: Option<LlamaContext<'static>>,
+    /// Threads and flash attention the generation context was
+    /// created with, for the reuse warning in `ensure_context`.
+    context_threads: Option<u32>,
+    context_flash_attn: bool,
     model: LlamaModel,
     spec: ModelSpec,
     file_size_bytes: u64,
@@ -264,6 +353,9 @@ impl InferenceBackend for LlamaCppBackend {
             handle,
             LoadedModel {
                 context: None,
+                embed_context: None,
+                context_threads: None,
+                context_flash_attn: false,
                 model,
                 spec: spec.clone(),
                 file_size_bytes,
@@ -372,6 +464,42 @@ impl InferenceBackend for LlamaCppBackend {
         Ok(GenerationStream::new(rx))
     }
 
+    fn embed(&mut self, handle: ModelHandle, texts: &[String]) -> Result<EmbeddingResult> {
+        if texts.is_empty() {
+            return Err(FalconError::Internal(
+                "at least one text is required".to_string(),
+            ));
+        }
+        // Same handoff as `generate`: take the model out of the
+        // map, run synchronously on this thread, put it back on
+        // every path out, so a failed embed never loses the model.
+        // A generation worker holding the model is waited for
+        // first, up to 30 seconds.
+        let loaded = self.lock_models().remove(&handle);
+        let mut loaded = match loaded {
+            Some(loaded) => loaded,
+            None => {
+                self.wait_for_model(handle)?;
+                match self.lock_models().remove(&handle) {
+                    Some(loaded) => loaded,
+                    None => {
+                        return Err(FalconError::Internal(format!(
+                            "unknown model handle {}",
+                            handle.0
+                        )));
+                    }
+                }
+            }
+        };
+        let result = (|| {
+            ensure_embed_context(&mut loaded)?;
+            let ctx = loaded.embed_context.as_mut().unwrap();
+            embed::run(&loaded.model, ctx, texts)
+        })();
+        self.lock_models().insert(handle, loaded);
+        result
+    }
+
     fn apply_chat_template(
         &mut self,
         handle: ModelHandle,
@@ -391,6 +519,27 @@ impl InferenceBackend for LlamaCppBackend {
             .get(&handle)
             .ok_or_else(|| FalconError::Internal(format!("unknown model handle {}", handle.0)))?;
         generate::render_chat_template(&loaded.model, messages)
+    }
+
+    fn tokenize(&mut self, handle: ModelHandle, text: &str) -> Result<Vec<Token>> {
+        // Tokenizing needs the model, not a context: the vocab
+        // lives on the model, so no context is created here.
+        let models = self.lock_models();
+        match models.get(&handle) {
+            Some(loaded) => Ok(tokenize_with(&loaded.model, text)),
+            None => {
+                drop(models);
+                // As in `generate`: the model may be out on a
+                // worker that has finished but not yet put it
+                // back.
+                self.wait_for_model(handle)?;
+                let models = self.lock_models();
+                let loaded = models.get(&handle).ok_or_else(|| {
+                    FalconError::Internal(format!("unknown model handle {}", handle.0))
+                })?;
+                Ok(tokenize_with(&loaded.model, text))
+            }
+        }
     }
 
     fn memory_usage(&self) -> BackendMemoryReport {

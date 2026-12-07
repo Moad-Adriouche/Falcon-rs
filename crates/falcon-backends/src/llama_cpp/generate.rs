@@ -12,6 +12,35 @@ use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::types::{ChatMessage, GenerationEvent, GenerationRequest};
 
+/// JSON grammar for JSON mode, copied from llama.cpp's
+/// `json.gbnf` (llama-cpp-2 0.1.161 ships the same file under
+/// `src/grammar/`). Root rule `root`: any JSON value. A grammar
+/// only constrains the shape, never the fields: the model can
+/// still emit any keys.
+const JSON_GBNF: &str = r#"root   ::= object
+value  ::= object | array | string | number | ("true" | "false" | "null")
+
+object ::=
+  "{" (
+            string ":" value
+    ("," string ":" value)*
+  )? "}"
+
+array  ::=
+  "[" (
+            value
+    ("," value)*
+  )? "]"
+
+string ::=
+  "\"" (
+    [^"\\] |
+    "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])
+  )* "\""
+
+number ::= ("-"? ([0-9] | [1-9] [0-9]*)) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
+"#;
+
 /// Render a conversation through the model's own chat template.
 /// Fails when the model has no template; FALCON never invents one.
 pub fn render_chat_template(model: &LlamaModel, messages: &[ChatMessage]) -> Result<String> {
@@ -121,7 +150,7 @@ pub fn run(
         FalconError::Internal(format!("llama.cpp failed to decode the prompt: {e}"))
     })?;
 
-    let mut sampler = sampler_chain(model.n_vocab(), req);
+    let mut sampler = sampler_chain(model, model.n_vocab(), req)?;
     let mut generated: u32 = 0;
     let mut text = String::new();
     while generated < req.max_tokens {
@@ -185,10 +214,22 @@ pub fn run(
     Ok(generated)
 }
 
-/// Sampler chain for the request: repeat penalty, temperature (or
-/// greedy at 0), top-k, top-p, then the distribution sampler.
-fn sampler_chain(n_vocab: i32, req: &GenerationRequest) -> LlamaSampler {
+/// Sampler chain for the request: the JSON grammar first when
+/// JSON mode is on (it filters the candidates before the other
+/// samplers shape them), then repeat penalty, temperature (or
+/// greedy at 0), top-k, top-p, min-p, then the distribution sampler.
+fn sampler_chain(
+    model: &LlamaModel,
+    n_vocab: i32,
+    req: &GenerationRequest,
+) -> Result<LlamaSampler> {
     let mut chain: Vec<LlamaSampler> = Vec::new();
+    if req.json_mode {
+        chain.push(
+            LlamaSampler::grammar(model, JSON_GBNF, "root")
+                .map_err(|e| FalconError::Internal(format!("JSON grammar failed to build: {e}")))?,
+        );
+    }
     if req.repeat_penalty != 1.0 {
         chain.push(LlamaSampler::penalties(
             n_vocab,
@@ -208,9 +249,20 @@ fn sampler_chain(n_vocab: i32, req: &GenerationRequest) -> LlamaSampler {
         if req.top_p < 1.0 {
             chain.push(LlamaSampler::top_p(req.top_p, 1));
         }
-        chain.push(LlamaSampler::dist(seed()));
+        if req.min_p > 0.0 {
+            chain.push(LlamaSampler::min_p(req.min_p, 1));
+        }
+        chain.push(LlamaSampler::dist(seed_for(req)));
     }
-    LlamaSampler::chain_simple(chain)
+    Ok(LlamaSampler::chain_simple(chain))
+}
+
+/// Seed for the distribution sampler: the request seed when set,
+/// truncated to the u32 llama.cpp takes, else the wall clock as
+/// before. Greedy decoding builds no distribution sampler, so a
+/// seed is ignored there.
+fn seed_for(req: &GenerationRequest) -> u32 {
+    req.seed.map(|s| s as u32).unwrap_or_else(seed)
 }
 
 fn seed() -> u32 {

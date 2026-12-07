@@ -123,6 +123,47 @@ records nothing at all. `GET /metrics` also reports the live
 RSS and open file descriptor count, so a leak across repeated
 loads shows up there (Phase 12).
 
+### `[missions]`
+
+A mission is a named task-to-model routing: a model, an
+optional system prompt, and sampling defaults. See D-23 in
+`docs/TECHNICAL_DECISIONS.md`.
+
+```toml
+[missions.code]
+model = "qwen2.5-0.5b-instruct-q4_k_m"   # a registered model name, or a path to a .gguf file
+system = "You write Rust."               # optional system prompt
+context = 4096                           # optional, default 4096
+temperature = 0.7                        # optional, default 0.7
+top_p = 0.9                              # optional, default 0.9
+max_tokens = 128                         # optional, default 128
+```
+
+`falcon mission list/show/run` and `falcon chat --mission <name>`
+use a mission. The model is resolved at run time: an existing
+path wins, then a registered model name, then
+`<model_dir>/<name>[.gguf]`. An explicit CLI flag wins over the
+mission value, which wins over the built-in default.
+
+## Managing the config from the CLI
+
+`falcon config list` prints the effective config and the file it
+came from. `falcon config get <key>` / `falcon config set <key>
+<value>` read and write single keys (`model_dir`, `api.host`,
+`api.port`, `api.admin_token`, `memory.max_ram_bytes`,
+`memory.max_vram_bytes`, `memory.os_headroom_bytes`,
+`gpu.default_layers`, `logging.level`, `telemetry.enabled`).
+`set` validates the key and the value before writing, so a bad
+value never reaches disk; it rewrites the whole file, so
+hand-written comments do not survive a `set`. `set <key> unset`
+clears an optional key. `falcon config reset` deletes the file
+and restores defaults. `get api.admin_token` prints `<set>` or
+`unset`, never the token value.
+
+Named API keys (D-21) are not config keys: they live in
+`~/.local/share/falcon/api_keys.json` and are managed with
+`falcon apikeys generate/list/revoke/delete`.
+
 ## Validation errors
 
 `falcon doctor` reports config problems with the file, the key,

@@ -62,6 +62,19 @@ pub struct ModelRecord {
     pub last_error: Option<String>,
 }
 
+/// What a removal deleted: the file and its registry entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedModel {
+    pub name: String,
+    pub path: PathBuf,
+    /// Bytes freed by deleting the file. Zero when the file was
+    /// already gone.
+    pub bytes_freed: u64,
+    /// True when the file was already gone and only the registry
+    /// entry was left to clean up.
+    pub file_was_missing: bool,
+}
+
 struct LoadedModel {
     backend_id: BackendId,
     handle: ModelHandle,
@@ -214,6 +227,56 @@ impl ModelManager {
         }
         self.registry.unregister(name);
         Ok(self.records.remove(name).unwrap())
+    }
+
+    /// Remove a registered model: delete its file and drop its
+    /// registry entry. Refused while the model is loaded or in
+    /// flight; unload it first. A file that is already gone is a
+    /// stale entry, not an error: plain `rm` cleans it up and says
+    /// so, no `--force` needed. An unknown name is an error.
+    pub fn remove(&mut self, name: &str) -> Result<RemovedModel> {
+        let record = self.require_record(name)?;
+        match record.state {
+            ModelState::Discovered
+            | ModelState::Registered
+            | ModelState::Unloaded
+            | ModelState::Failed => {}
+            ModelState::Loaded => {
+                return Err(FalconError::Lifecycle(format!(
+                    "cannot remove model '{name}': it is loaded; unload it first (`falcon unload {name}`)"
+                )));
+            }
+            _ => {
+                return Err(FalconError::Lifecycle(format!(
+                    "cannot remove model '{name}': it is {:?}",
+                    record.state
+                )));
+            }
+        }
+        let path = record.path.clone();
+        let bytes_freed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        // Delete the file first, then drop the entry: a failure
+        // here leaves the registry intact, so the model stays
+        // listed instead of vanishing from the record while the
+        // file is still on disk.
+        let file_was_missing = match std::fs::remove_file(&path) {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                return Err(FalconError::Io {
+                    path: Some(path),
+                    source: e,
+                });
+            }
+        };
+        self.registry.unregister(name);
+        self.records.remove(name);
+        Ok(RemovedModel {
+            name: name.to_string(),
+            path,
+            bytes_freed,
+            file_was_missing,
+        })
     }
 
     pub fn state(&self, name: &str) -> Option<ModelState> {
@@ -570,6 +633,110 @@ mod tests {
         assert!(manager.unregister("one").is_err());
         manager.unload("one").unwrap();
         assert!(manager.unregister("one").is_ok());
+    }
+
+    #[test]
+    fn remove_deletes_the_file_and_drops_the_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        let removed = manager.remove("one").unwrap();
+        assert_eq!(removed.name, "one");
+        assert_eq!(removed.path, path);
+        assert_eq!(removed.bytes_freed, 4);
+        assert!(!removed.file_was_missing);
+        assert!(!path.exists());
+        assert!(manager.records().get("one").is_none());
+        assert!(!manager.registry().contains("one"));
+        // Removing again is an unknown-name error.
+        assert!(manager.remove("one").is_err());
+    }
+
+    #[test]
+    fn remove_of_an_unknown_name_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        gguf_file(dir.path(), "one.gguf");
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        let err = manager.remove("nope").unwrap_err();
+        assert!(err.to_string().contains("unknown model 'nope'"));
+    }
+
+    #[test]
+    fn remove_refuses_a_loaded_model_until_it_is_unloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        manager.load("one", 2048, None, &hardware).unwrap();
+        let err = manager.remove("one").unwrap_err();
+        assert!(err.to_string().contains("it is loaded"));
+        assert!(err.to_string().contains("unload it first"));
+        assert_eq!(manager.state("one"), Some(ModelState::Loaded));
+        assert!(path.exists());
+        manager.unload("one").unwrap();
+        assert!(manager.remove("one").is_ok());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn remove_of_a_running_model_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        manager.load("one", 2048, None, &hardware).unwrap();
+        manager.begin_generation("one").unwrap();
+        assert!(manager.remove("one").is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn remove_of_a_stale_entry_cleans_it_up_without_force() {
+        // The file vanished after registration; plain remove
+        // drops the entry and reports the file was already gone.
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let removed = manager.remove("one").unwrap();
+        assert!(removed.file_was_missing);
+        assert_eq!(removed.bytes_freed, 0);
+        assert!(manager.records().get("one").is_none());
+        assert!(!manager.registry().contains("one"));
+    }
+
+    #[test]
+    fn remove_of_failed_and_unloaded_models_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        manager.register(&path).unwrap();
+        manager.load("one", 2048, None, &hardware).unwrap();
+        manager.unload("one").unwrap();
+        assert_eq!(manager.state("one"), Some(ModelState::Unloaded));
+        assert!(manager.remove("one").is_ok());
+
+        let path2 = gguf_file(dir.path(), "two.gguf");
+        manager.register(&path2).unwrap();
+        std::fs::remove_file(&path2).unwrap();
+        assert!(manager.load("two", 2048, None, &hardware).is_err());
+        assert_eq!(manager.state("two"), Some(ModelState::Failed));
+        // The file is already gone, so this is a stale cleanup.
+        assert!(manager.remove("two").is_ok());
+    }
+
+    #[test]
+    fn remove_of_a_discovered_model_deletes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        assert_eq!(manager.state("one"), Some(ModelState::Discovered));
+        let removed = manager.remove("one").unwrap();
+        assert!(!removed.file_was_missing);
+        assert!(!path.exists());
+        assert!(manager.records().get("one").is_none());
     }
 
     #[test]

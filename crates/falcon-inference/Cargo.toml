@@ -3,7 +3,7 @@ name = "falcon-inference"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "FALCON.rs inference orchestration: engine, request validation, generation"
 
 [dependencies]
@@ -12,6 +12,8 @@ falcon-core = { path = "../falcon-core", version = "0.1.0" }
 falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }
 falcon-memory = { path = "../falcon-memory", version = "0.1.0" }
 falcon-telemetry = { path = "../falcon-telemetry", version = "0.1.0" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tracing.workspace = true
 
 [dev-dependencies]

@@ -7,6 +7,7 @@
 //! (Phase 8) and the engine, so a slow generation never blocks
 //! HTTP handling.
 
+pub mod apikeys;
 pub mod errors;
 pub mod handlers;
 pub mod routes;

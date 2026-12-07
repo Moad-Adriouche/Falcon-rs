@@ -11,7 +11,8 @@ use falcon_core::{FalconError, Result};
 use crate::traits::InferenceBackend;
 use crate::types::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
-    GenerationEvent, GenerationRequest, GenerationStream, ModelFormat, ModelHandle, ModelSpec,
+    EmbeddingResult, GenerationEvent, GenerationRequest, GenerationStream, ModelFormat,
+    ModelHandle, ModelSpec, Token,
 };
 
 /// A backend that pretends to run a model. Loading only checks the
@@ -82,6 +83,30 @@ impl MockBackend {
         self.health = health;
         self
     }
+}
+
+/// Deterministic mock embedding: hash the text, feed it to a
+/// small LCG, take 8 values in [-1, 1], then L2-normalise. Same
+/// text always gives the same vector; different texts differ.
+fn mock_embedding(text: &str) -> Vec<f32> {
+    let mut state: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        state ^= *b as u64;
+        state = state.wrapping_mul(0x100000001b3);
+    }
+    let mut out = Vec::with_capacity(8);
+    for _ in 0..8 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let unit = ((state >> 11) as f64) / ((1u64 << 53) as f64);
+        out.push((unit * 2.0 - 1.0) as f32);
+    }
+    let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for v in &mut out {
+            *v /= norm;
+        }
+    }
+    out
 }
 
 impl InferenceBackend for MockBackend {
@@ -157,7 +182,14 @@ impl InferenceBackend for MockBackend {
         // thread so the caller can drain the stream lazily. The token
         // and the timeout are checked before each token, so a
         // cancelled request ends with `Cancelled`, not `Finished`.
-        let tokens: Vec<String> = ["Hello", " from", " the", " mock", " backend", "."]
+        // JSON mode emits JSON-shaped fixed tokens instead, so API
+        // tests can check the output parses as JSON end to end.
+        let words: &[&str] = if req.json_mode {
+            &["{\"hello\":", " \"mock\"}"]
+        } else {
+            &["Hello", " from", " the", " mock", " backend", "."]
+        };
+        let tokens: Vec<String> = words
             .iter()
             .map(|s| s.to_string())
             .take(req.max_tokens as usize)
@@ -189,6 +221,38 @@ impl InferenceBackend for MockBackend {
         Ok(GenerationStream::new(rx))
     }
 
+    /// Embed texts. Mock-only: 8-dim vectors from a hash of the
+    /// text, L2-normalised like the real backend's. Similar texts
+    /// do not land near each other; the mock only proves the
+    /// plumbing, never similarity. Prompt tokens are whitespace
+    /// word counts, not real tokenization.
+    fn embed(&mut self, handle: ModelHandle, texts: &[String]) -> Result<EmbeddingResult> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        if texts.is_empty() {
+            return Err(FalconError::Internal(
+                "at least one text is required".to_string(),
+            ));
+        }
+        let mut vectors = Vec::with_capacity(texts.len());
+        let mut prompt_tokens = 0u32;
+        for text in texts {
+            if text.trim().is_empty() {
+                return Err(FalconError::Internal("text must not be empty".to_string()));
+            }
+            prompt_tokens += text.split_whitespace().count() as u32;
+            vectors.push(mock_embedding(text));
+        }
+        Ok(EmbeddingResult {
+            vectors,
+            prompt_tokens,
+        })
+    }
+
     fn apply_chat_template(
         &mut self,
         handle: ModelHandle,
@@ -208,6 +272,23 @@ impl InferenceBackend for MockBackend {
             .map(|m| format!("{}: {}", m.role, m.content))
             .collect::<Vec<_>>()
             .join("\n"))
+    }
+
+    fn tokenize(&mut self, handle: ModelHandle, text: &str) -> Result<Vec<Token>> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        // Mock-only split, not a real tokenizer: one token per
+        // whitespace-separated word, ids from 1000 up. Tests use
+        // it to check plumbing, never as a real token count.
+        Ok(text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, word)| Token::new(1000 + i as i32, word))
+            .collect())
     }
 
     fn memory_usage(&self) -> BackendMemoryReport {
@@ -284,6 +365,12 @@ impl InferenceBackend for FailingBackend {
     ) -> Result<GenerationStream> {
         Err(FalconError::Internal(
             "failing backend cannot generate".to_string(),
+        ))
+    }
+
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "failing backend cannot embed".to_string(),
         ))
     }
 
@@ -416,6 +503,62 @@ mod tests {
             .unwrap();
         assert!(rendered.contains("user: hi"));
         assert!(rendered.contains("assistant: hello"));
+        backend.unload_model(handle).unwrap();
+    }
+
+    #[test]
+    fn tokenize_splits_on_whitespace_with_mock_ids() {
+        let mut backend = MockBackend::cpu();
+        let file = model_file();
+        let handle = backend
+            .load_model(&spec(file.path().to_path_buf()))
+            .unwrap();
+        let tokens = backend.tokenize(handle, "hello brave new world").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::new(1000, "hello"),
+                Token::new(1001, "brave"),
+                Token::new(1002, "new"),
+                Token::new(1003, "world"),
+            ]
+        );
+        assert!(backend.tokenize(handle, "").unwrap().is_empty());
+        assert!(backend.tokenize(handle, "  spaced   out  ").unwrap().len() == 2);
+        backend.unload_model(handle).unwrap();
+    }
+
+    #[test]
+    fn tokenize_unknown_handle_fails() {
+        let mut backend = MockBackend::cpu();
+        assert!(backend.tokenize(ModelHandle(99), "hi").is_err());
+    }
+
+    #[test]
+    fn embed_returns_one_normalised_vector_per_text() {
+        let mut backend = MockBackend::cpu();
+        let file = model_file();
+        let handle = backend
+            .load_model(&spec(file.path().to_path_buf()))
+            .unwrap();
+        let out = backend
+            .embed(
+                handle,
+                &["hello world".to_string(), "hello world".to_string()],
+            )
+            .unwrap();
+        assert_eq!(out.vectors.len(), 2);
+        assert_eq!(out.vectors[0].len(), 8);
+        // Same text gives the same vector, and it is unit length.
+        assert_eq!(out.vectors[0], out.vectors[1]);
+        let norm = out.vectors[0].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "norm was {norm}");
+        // Mock prompt tokens are word counts: 2 + 2.
+        assert_eq!(out.prompt_tokens, 4);
+        // Unknown handle, empty input and empty text all fail.
+        assert!(backend.embed(ModelHandle(99), &["x".to_string()]).is_err());
+        assert!(backend.embed(handle, &[]).is_err());
+        assert!(backend.embed(handle, &["  ".to_string()]).is_err());
         backend.unload_model(handle).unwrap();
     }
 

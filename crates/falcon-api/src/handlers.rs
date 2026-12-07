@@ -16,7 +16,8 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use falcon_backends::{CancellationToken, ChatMessage, ChatRole, GenerationRequest};
 use falcon_core::FalconError;
-use falcon_inference::validate_request;
+use falcon_inference::tool_calls::{ToolChoice, ToolDefinition};
+use falcon_inference::{inject_tools, parse_tool_calls, validate_request};
 use falcon_memory::{MemorySnapshot, RamBudget};
 use falcon_scheduler::{Admission, Priority, Workload, WorkloadOutcome};
 use serde::de::DeserializeOwned;
@@ -28,7 +29,8 @@ use crate::errors::ApiError;
 use crate::state::{Runtime, estimate_inputs};
 use crate::streaming::{StreamKind, StreamOutcome, drain_to_sse};
 use crate::types::{
-    ChatCompletionRequestBody, CompletionRequestBody, LoadRequestBody, UnloadRequestBody,
+    ChatCompletionRequestBody, CompletionRequestBody, CreateKeyRequestBody, LoadRequestBody,
+    ResponseFormatBody, UnloadRequestBody,
 };
 
 pub type SharedRuntime = Arc<Runtime>;
@@ -61,27 +63,15 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Constant-time token compare, so a wrong token does not fail
-/// faster than a right one. Localhost only, but cheap to do.
-fn tokens_equal(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Admin endpoints (D-06) need `Authorization: Bearer <token>`.
+/// Admin endpoints (D-06) need `Authorization: Bearer <token>`,
+/// or a live API key from the key store (same admin rights).
 fn require_admin(rt: &Runtime, headers: &HeaderMap) -> Result<(), ApiError> {
     let given = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    if tokens_equal(given, rt.admin_token()) {
+    if rt.is_admin(given) {
         Ok(())
     } else {
         Err(ApiError::unauthorized(
@@ -184,6 +174,74 @@ pub async fn unload_model(
             Err(falcon_err(&rt, e))
         }
     }
+}
+
+/// List API keys (metadata only, never hashes or secrets).
+/// Admin auth, same as the load/unload endpoints.
+pub async fn list_keys(
+    State(rt): State<SharedRuntime>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    rt.record_request();
+    if let Err(e) = require_admin(&rt, &headers) {
+        rt.record_error();
+        return Err(e);
+    }
+    let store = crate::apikeys::load(&crate::apikeys::keys_path()).map_err(|e| {
+        rt.record_error();
+        falcon_err(&rt, e)
+    })?;
+    let keys: Vec<Value> = store
+        .keys
+        .iter()
+        .map(crate::apikeys::public_metadata)
+        .collect();
+    Ok(Json(json!({
+        "object": "list",
+        "data": keys,
+    })))
+}
+
+/// Create an API key. Returns the secret once: the caller must
+/// copy it now, it is never shown again. Admin auth.
+pub async fn create_key(
+    State(rt): State<SharedRuntime>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<CreateKeyRequestBody>,
+) -> Result<Json<Value>, ApiError> {
+    rt.record_request();
+    if let Err(e) = require_admin(&rt, &headers) {
+        rt.record_error();
+        return Err(e);
+    }
+    let (entry, secret) =
+        crate::apikeys::create(&crate::apikeys::keys_path(), &body.name, body.expires_days)
+            .map_err(|e| {
+                rt.record_error();
+                falcon_err(&rt, e)
+            })?;
+    let mut out = crate::apikeys::public_metadata(&entry);
+    out["secret"] = json!(secret);
+    Ok(Json(out))
+}
+
+/// Revoke an API key by id or prefix. The record stays, marked
+/// revoked. Admin auth.
+pub async fn revoke_key(
+    State(rt): State<SharedRuntime>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    rt.record_request();
+    if let Err(e) = require_admin(&rt, &headers) {
+        rt.record_error();
+        return Err(e);
+    }
+    let entry = crate::apikeys::revoke(&crate::apikeys::keys_path(), &id).map_err(|e| {
+        rt.record_error();
+        falcon_err(&rt, e)
+    })?;
+    Ok(Json(crate::apikeys::public_metadata(&entry)))
 }
 
 pub async fn hardware(State(rt): State<SharedRuntime>) -> Result<Json<Value>, ApiError> {
@@ -298,6 +356,82 @@ fn parse_chat_role(role: &str) -> Result<ChatRole, ApiError> {
     }
 }
 
+/// Validate `response_format`: only `{"type": "json_object"}` is
+/// supported. Returns true when JSON mode is on.
+fn json_mode(format: Option<&ResponseFormatBody>) -> Result<bool, ApiError> {
+    match format {
+        None => Ok(false),
+        Some(f) if f.kind == "json_object" => Ok(true),
+        Some(f) => Err(ApiError::bad_request(format!(
+            "unsupported response_format type '{}': only 'json_object' is supported",
+            f.kind
+        ))),
+    }
+}
+
+/// Validate the tools and choice for a chat request. Returns the
+/// tools and the effective choice when tool calling is active,
+/// else `None` (no tools, or an explicit "none" choice).
+fn active_tools(
+    tools: Option<Vec<ToolDefinition>>,
+    choice: Option<ToolChoice>,
+) -> Result<Option<(Vec<ToolDefinition>, ToolChoice)>, ApiError> {
+    let tools = match tools {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            // A choice without tools is a client error, except
+            // "none", which simply means no tools.
+            if let Some(c) = &choice {
+                if !c.is_none() {
+                    return Err(ApiError::bad_request(
+                        "tool_choice needs tools: send a tools list with the choice",
+                    ));
+                }
+            }
+            return Ok(None);
+        }
+    };
+    for tool in &tools {
+        if tool.kind != "function" {
+            return Err(ApiError::bad_request(format!(
+                "unsupported tool type '{}': only 'function' tools are supported",
+                tool.kind
+            )));
+        }
+        if tool.function.name.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "tool function name must not be empty",
+            ));
+        }
+    }
+    let choice = choice.unwrap_or(ToolChoice::Simple("auto".to_string()));
+    match &choice {
+        ToolChoice::Simple(s) if s == "auto" || s == "none" => {}
+        ToolChoice::Simple(s) => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported tool_choice '{s}': expected 'auto' or 'none'"
+            )));
+        }
+        ToolChoice::Named { kind, function } => {
+            if kind != "function" {
+                return Err(ApiError::bad_request(format!(
+                    "unsupported tool_choice type '{kind}': only 'function' is supported"
+                )));
+            }
+            if !tools.iter().any(|t| t.function.name == function.name) {
+                return Err(ApiError::bad_request(format!(
+                    "tool_choice names unknown tool '{}'",
+                    function.name
+                )));
+            }
+        }
+    }
+    if choice.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((tools, choice)))
+}
+
 /// One generation, from admission to response. Shared by the
 /// completion and chat endpoints; only the request shape and the
 /// chunk shape differ.
@@ -307,6 +441,7 @@ async fn run_generation(
     mut req: GenerationRequest,
     kind: StreamKind,
     stream: bool,
+    parse_tools: bool,
 ) -> Result<Response, ApiError> {
     let loaded = rt.loaded_model().ok_or_else(|| {
         ApiError::conflict("no model is loaded; load one first with POST /models/load")
@@ -440,13 +575,41 @@ async fn run_generation(
             return Err(falcon_err(&rt, e));
         }
     };
-    let finish_reason = if outcome.finished {
+    let mut finish_reason = if outcome.finished {
         Value::String("stop".to_string())
     } else if outcome.cancelled {
         Value::String("cancelled".to_string())
     } else {
         Value::Null
     };
+    // Tool calling is prompt-based: parse the calls out of the
+    // assistant text and shape the message the OpenAI way. The
+    // call markup is stripped from the content; when nothing is
+    // left, the content is null. No tool is ever executed here.
+    let mut message_text = outcome.text.clone();
+    let mut tool_calls_json: Option<Value> = None;
+    if kind == StreamKind::Chat && parse_tools {
+        let (calls, rest) = parse_tool_calls(&outcome.text);
+        if !calls.is_empty() {
+            finish_reason = Value::String("tool_calls".to_string());
+            message_text = rest;
+            tool_calls_json = Some(json!(
+                calls
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id": rt.next_id("call"),
+                            "type": "function",
+                            "function": {
+                                "name": c.name,
+                                "arguments": c.arguments_json(),
+                            },
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
     let usage = json!({
         "prompt_tokens": outcome.prompt_tokens,
         "completion_tokens": outcome.tokens_generated,
@@ -468,21 +631,31 @@ async fn run_generation(
             }],
             "usage": usage,
         }),
-        StreamKind::Chat => json!({
-            "id": id,
-            "object": "chat.completion",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": outcome.text,
+        StreamKind::Chat => {
+            let mut message = json!({
+                "role": "assistant",
+                "content": if message_text.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(message_text)
                 },
-                "index": 0,
-                "finish_reason": finish_reason,
-            }],
-            "usage": usage,
-        }),
+            });
+            if let Some(calls) = tool_calls_json {
+                message["tool_calls"] = calls;
+            }
+            json!({
+                "id": id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "message": message,
+                    "index": 0,
+                    "finish_reason": finish_reason,
+                }],
+                "usage": usage,
+            })
+        }
     };
     Ok((StatusCode::OK, Json(body)).into_response())
 }
@@ -535,6 +708,9 @@ fn run_stream_blocking(
     id: &str,
     created: u64,
 ) -> Result<StreamOutcome, FalconError> {
+    let started_at = std::time::Instant::now();
+    let started_unix = falcon_history::now_unix();
+    let data_dir = falcon_core::config::default_data_dir();
     let outcome = {
         let mut engine = rt.engine();
         match engine.generate_stream(req) {
@@ -580,12 +756,37 @@ fn run_stream_blocking(
             };
             rt.complete_lease(lease, result);
             rt.record_generation_timing(&out.timing);
+            // Run history: best effort, never fails the request.
+            let mut record = falcon_history::RunRecord::new("api", model);
+            record.started_unix = started_unix;
+            record.prompt_tokens = out.prompt_tokens;
+            record.generated_tokens = out.tokens_generated;
+            record.tokens_per_sec = out.timing.tokens_per_second().map(|t| t as f32);
+            record.duration_ms = out.timing.total.as_millis() as u64;
+            record.outcome = if out.cancelled {
+                "cancelled".to_string()
+            } else if out.finished {
+                "completed".to_string()
+            } else {
+                "unfinished".to_string()
+            };
+            if let Err(e) = falcon_history::record_run(&data_dir, &record) {
+                tracing::warn!("failed to record api run: {e}");
+            }
         }
         Err(e) => {
             rt.complete_lease(lease, WorkloadOutcome::Failed(e.to_string()));
             rt.record_error();
             let message = crate::errors::redact_paths(&e.to_string(), &rt.redact_paths());
             rt.record_diagnostic_error(&message);
+            let mut record = falcon_history::RunRecord::new("api", model);
+            record.started_unix = started_unix;
+            record.duration_ms = started_at.elapsed().as_millis() as u64;
+            record.outcome = "error".to_string();
+            record.error = Some(message);
+            if let Err(e) = falcon_history::record_run(&data_dir, &record) {
+                tracing::warn!("failed to record api run: {e}");
+            }
         }
     }
     outcome
@@ -600,6 +801,7 @@ pub async fn completions(
         prompt: body.prompt.clone(),
         ..Default::default()
     };
+    req.json_mode = json_mode(body.response_format.as_ref())?;
     sampling(&mut req, &body.sampling);
     run_generation(
         rt,
@@ -607,6 +809,7 @@ pub async fn completions(
         req,
         StreamKind::Completion,
         body.stream,
+        false,
     )
     .await
 }
@@ -625,6 +828,92 @@ pub async fn chat_completions(
         chat_messages: messages,
         ..Default::default()
     };
+    req.json_mode = json_mode(body.response_format.as_ref())?;
     sampling(&mut req, &body.sampling);
-    run_generation(rt, body.model.clone(), req, StreamKind::Chat, body.stream).await
+    let mut parse_tools = false;
+    if let Some((tools, choice)) = active_tools(body.tools, body.tool_choice)? {
+        if body.stream {
+            return Err(ApiError::bad_request(
+                "tool calling is not supported with streaming; send stream: false",
+            ));
+        }
+        inject_tools(&mut req.chat_messages, &tools, &choice);
+        parse_tools = true;
+    }
+    run_generation(
+        rt,
+        body.model.clone(),
+        req,
+        StreamKind::Chat,
+        body.stream,
+        parse_tools,
+    )
+    .await
+}
+
+/// `POST /v1/embeddings`: one L2-normalised vector per input
+/// text, OpenAI shape. No scheduler admission: the model is
+/// already loaded, and the call runs on a blocking thread holding
+/// the engine lock, so it serialises with generations. Uses the
+/// loaded model; any other name, or no loaded model, is a 409
+/// like the completion endpoints.
+pub async fn embeddings(
+    State(rt): State<SharedRuntime>,
+    ApiJson(body): ApiJson<crate::types::EmbeddingRequestBody>,
+) -> Result<Json<Value>, ApiError> {
+    rt.record_request();
+    let loaded = rt.loaded_model().ok_or_else(|| {
+        ApiError::conflict("no model is loaded; load one first with POST /models/load")
+    })?;
+    if loaded.name != body.model {
+        return Err(ApiError::conflict(format!(
+            "model '{}' is not loaded; the loaded model is '{}'",
+            body.model, loaded.name
+        )));
+    }
+    let texts = body.input.into_vec();
+    if texts.is_empty() {
+        rt.record_error();
+        return Err(ApiError::bad_request("input must not be empty"));
+    }
+    if texts.iter().any(|t| t.trim().is_empty()) {
+        rt.record_error();
+        return Err(ApiError::bad_request("input texts must not be empty"));
+    }
+    let model_name = body.model.clone();
+    let rt2 = rt.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut engine = rt2.engine();
+        engine.embed(&texts)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("embedding task failed: {e}")))?;
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            rt.record_error();
+            return Err(falcon_err(&rt, e));
+        }
+    };
+    let data: Vec<Value> = result
+        .vectors
+        .into_iter()
+        .enumerate()
+        .map(|(index, embedding)| {
+            json!({
+                "object": "embedding",
+                "index": index,
+                "embedding": embedding,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "object": "list",
+        "data": data,
+        "model": model_name,
+        "usage": {
+            "prompt_tokens": result.prompt_tokens,
+            "total_tokens": result.prompt_tokens,
+        },
+    })))
 }

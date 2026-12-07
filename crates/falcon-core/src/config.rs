@@ -4,6 +4,7 @@
 //! when it exists, else built-in defaults. A bad config file is a
 //! startup error, not a silent fallback to defaults.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,62 @@ pub const DEFAULT_API_PORT: u16 = 8080;
 pub const DEFAULT_OS_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default log level.
 pub const DEFAULT_LOG_LEVEL: &str = "info";
+/// Default context window for a mission, in tokens.
+pub const DEFAULT_MISSION_CONTEXT: u32 = 4096;
+/// Default max tokens for a mission generation.
+pub const DEFAULT_MISSION_MAX_TOKENS: u32 = 128;
+/// Default sampling temperature for a mission.
+pub const DEFAULT_MISSION_TEMPERATURE: f32 = 0.7;
+/// Default top-p for a mission.
+pub const DEFAULT_MISSION_TOP_P: f32 = 0.9;
+
+/// One named mission: a model plus the defaults used when that
+/// mission runs. Missions live in the config file only; there is
+/// no separate mission store. See `[missions.<name>]` in the
+/// config, e.g. `[missions.code]` with `model`, `system`,
+/// `context`, `temperature`, `top_p`, `max_tokens`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissionConfig {
+    /// Path to a GGUF file, or a registered model name. A
+    /// registered name is resolved through the model registry
+    /// (same rules as `falcon inspect <name>`); a path that
+    /// exists on disk wins.
+    pub model: String,
+    /// System prompt sent as the first turn, when set.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// Context window in tokens. Default 4096.
+    #[serde(default)]
+    pub context: Option<u32>,
+    /// Sampling temperature (0 = greedy). Default 0.7.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Top-p (nucleus) filtering, (0.0, 1.0]. Default 0.9.
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    /// Max tokens to generate. Default 128.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+impl MissionConfig {
+    /// Context window, with the default applied.
+    pub fn effective_context(&self) -> u32 {
+        self.context.unwrap_or(DEFAULT_MISSION_CONTEXT)
+    }
+    /// Sampling temperature, with the default applied.
+    pub fn effective_temperature(&self) -> f32 {
+        self.temperature.unwrap_or(DEFAULT_MISSION_TEMPERATURE)
+    }
+    /// Top-p, with the default applied.
+    pub fn effective_top_p(&self) -> f32 {
+        self.top_p.unwrap_or(DEFAULT_MISSION_TOP_P)
+    }
+    /// Max tokens, with the default applied.
+    pub fn effective_max_tokens(&self) -> u32 {
+        self.max_tokens.unwrap_or(DEFAULT_MISSION_MAX_TOKENS)
+    }
+}
 
 fn default_model_dir() -> PathBuf {
     default_data_dir().join("models")
@@ -178,7 +235,7 @@ impl Default for LoggingConfig {
 }
 
 /// The whole runtime configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FalconConfig {
     /// Directory where local GGUF models are discovered (Phase 5).
     #[serde(default = "default_model_dir")]
@@ -198,6 +255,10 @@ pub struct FalconConfig {
     /// Logging configuration.
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// Named missions, keyed by mission name (`[missions.<name>]`).
+    /// Empty by default; a config with no missions is valid.
+    #[serde(default)]
+    pub missions: BTreeMap<String, MissionConfig>,
 }
 
 impl Default for FalconConfig {
@@ -209,6 +270,7 @@ impl Default for FalconConfig {
             gpu: GpuConfig::default(),
             telemetry: TelemetryConfig::default(),
             logging: LoggingConfig::default(),
+            missions: BTreeMap::new(),
         }
     }
 }
@@ -291,7 +353,78 @@ impl FalconConfig {
                 ));
             }
         }
+        for (name, mission) in &self.missions {
+            let key = format!("missions.{name}");
+            if mission.model.trim().is_empty() {
+                return Err(FalconError::invalid_config(
+                    format!("{key}.model"),
+                    "must not be empty",
+                    source.map(Path::to_path_buf),
+                ));
+            }
+            if let Some(context) = mission.context {
+                if context == 0 {
+                    return Err(FalconError::invalid_config(
+                        format!("{key}.context"),
+                        "must be greater than 0",
+                        source.map(Path::to_path_buf),
+                    ));
+                }
+            }
+            if let Some(max_tokens) = mission.max_tokens {
+                if max_tokens == 0 {
+                    return Err(FalconError::invalid_config(
+                        format!("{key}.max_tokens"),
+                        "must be greater than 0",
+                        source.map(Path::to_path_buf),
+                    ));
+                }
+            }
+            if let Some(temperature) = mission.temperature {
+                if !(0.0..=2.0).contains(&temperature) {
+                    return Err(FalconError::invalid_config(
+                        format!("{key}.temperature"),
+                        "must be between 0.0 and 2.0",
+                        source.map(Path::to_path_buf),
+                    ));
+                }
+            }
+            if let Some(top_p) = mission.top_p {
+                if !(top_p > 0.0 && top_p <= 1.0) {
+                    return Err(FalconError::invalid_config(
+                        format!("{key}.top_p"),
+                        "must be in (0.0, 1.0]",
+                        source.map(Path::to_path_buf),
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Names of the configured missions, in sorted order.
+    pub fn mission_names(&self) -> Vec<&str> {
+        self.missions.keys().map(String::as_str).collect()
+    }
+
+    /// Look up a mission by name. An unknown name is an error
+    /// that lists the configured missions, so the user can see
+    /// what exists instead of guessing.
+    pub fn mission(&self, name: &str) -> Result<&MissionConfig> {
+        match self.missions.get(name) {
+            Some(mission) => Ok(mission),
+            None => {
+                let known = self.mission_names();
+                let list = if known.is_empty() {
+                    "no missions are configured".to_string()
+                } else {
+                    format!("configured missions: {}", known.join(", "))
+                };
+                Err(FalconError::Internal(format!(
+                    "unknown mission '{name}' ({list})"
+                )))
+            }
+        }
     }
 
     /// Parse TOML text. `source` is used only in error messages.
@@ -439,5 +572,108 @@ mod tests {
     fn missing_explicit_file_is_an_error() {
         let err = FalconConfig::from_file(Path::new("/nonexistent/falcon.toml")).unwrap_err();
         assert!(matches!(err, FalconError::Io { .. }));
+    }
+
+    #[test]
+    fn mission_parses_with_defaults() {
+        let config = FalconConfig::from_toml(
+            "[missions.code]\nmodel = \"qwen2.5-0.5b-instruct-q4_k_m\"\nsystem = \"You write Rust.\"\n",
+            None,
+        )
+        .unwrap();
+        let mission = config.mission("code").unwrap();
+        assert_eq!(mission.model, "qwen2.5-0.5b-instruct-q4_k_m");
+        assert_eq!(mission.system.as_deref(), Some("You write Rust."));
+        assert_eq!(mission.effective_context(), 4096);
+        assert_eq!(mission.effective_temperature(), 0.7);
+        assert_eq!(mission.effective_top_p(), 0.9);
+        assert_eq!(mission.effective_max_tokens(), 128);
+    }
+
+    #[test]
+    fn mission_parses_explicit_sampling_and_context() {
+        let config = FalconConfig::from_toml(
+            "[missions.code]\nmodel = \"/tmp/m.gguf\"\ncontext = 2048\ntemperature = 0.2\ntop_p = 0.95\nmax_tokens = 64\n",
+            None,
+        )
+        .unwrap();
+        let mission = config.mission("code").unwrap();
+        assert_eq!(mission.effective_context(), 2048);
+        assert_eq!(mission.effective_temperature(), 0.2);
+        assert_eq!(mission.effective_top_p(), 0.95);
+        assert_eq!(mission.effective_max_tokens(), 64);
+    }
+
+    #[test]
+    fn mission_model_may_be_a_path() {
+        let config = FalconConfig::from_toml(
+            "[missions.chat]\nmodel = \"/home/user/models/qwen.gguf\"\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            config.mission("chat").unwrap().model,
+            "/home/user/models/qwen.gguf"
+        );
+    }
+
+    #[test]
+    fn unknown_mission_error_lists_configured_missions() {
+        let config = FalconConfig::from_toml(
+            "[missions.code]\nmodel = \"qwen\"\n[missions.chat]\nmodel = \"qwen\"\n",
+            None,
+        )
+        .unwrap();
+        let err = config.mission("nope").unwrap_err();
+        assert!(err.to_string().contains("unknown mission 'nope'"));
+        assert!(err.to_string().contains("code"));
+        assert!(err.to_string().contains("chat"));
+    }
+
+    #[test]
+    fn unknown_mission_with_none_configured_says_so() {
+        let config = FalconConfig::default();
+        let err = config.mission("nope").unwrap_err();
+        assert!(err.to_string().contains("no missions are configured"));
+    }
+
+    #[test]
+    fn mission_names_are_sorted() {
+        let config = FalconConfig::from_toml(
+            "[missions.zeta]\nmodel = \"qwen\"\n[missions.alpha]\nmodel = \"qwen\"\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.mission_names(), vec!["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn mission_empty_model_is_rejected() {
+        let err = FalconConfig::from_toml("[missions.code]\nmodel = \"\"\n", None).unwrap_err();
+        assert!(err.to_string().contains("missions.code.model"));
+    }
+
+    #[test]
+    fn mission_zero_context_is_rejected() {
+        let err = FalconConfig::from_toml("[missions.code]\nmodel = \"qwen\"\ncontext = 0\n", None)
+            .unwrap_err();
+        assert!(err.to_string().contains("missions.code.context"));
+    }
+
+    #[test]
+    fn mission_bad_top_p_is_rejected() {
+        let err = FalconConfig::from_toml("[missions.code]\nmodel = \"qwen\"\ntop_p = 1.5\n", None)
+            .unwrap_err();
+        assert!(err.to_string().contains("missions.code.top_p"));
+    }
+
+    #[test]
+    fn mission_bad_temperature_is_rejected() {
+        let err = FalconConfig::from_toml(
+            "[missions.code]\nmodel = \"qwen\"\ntemperature = -1.0\n",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("missions.code.temperature"));
     }
 }

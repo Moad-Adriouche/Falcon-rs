@@ -14,6 +14,10 @@ pub struct SamplingParams {
     pub top_p: f32,
     /// 1.0 disables the repeat penalty.
     pub repeat_penalty: f32,
+    /// 0.0 disables min-p filtering.
+    pub min_p: f32,
+    /// `None` means the backend picks a seed per run.
+    pub seed: Option<u64>,
 }
 
 impl SamplingParams {
@@ -23,6 +27,8 @@ impl SamplingParams {
             top_k: req.top_k,
             top_p: req.top_p,
             repeat_penalty: req.repeat_penalty,
+            min_p: req.min_p,
+            seed: req.seed,
         }
     }
 
@@ -33,6 +39,8 @@ impl SamplingParams {
             top_k: 0,
             top_p: 1.0,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            seed: None,
         }
     }
 
@@ -65,6 +73,12 @@ impl SamplingParams {
                 self.repeat_penalty
             )));
         }
+        if !(0.0..=1.0).contains(&self.min_p) {
+            return Err(FalconError::Internal(format!(
+                "min_p {} is out of range (0.0-1.0)",
+                self.min_p
+            )));
+        }
         Ok(())
     }
 }
@@ -87,6 +101,18 @@ mod tests {
         assert_eq!(params.top_k, req.top_k);
         assert_eq!(params.top_p, req.top_p);
         assert_eq!(params.repeat_penalty, req.repeat_penalty);
+        assert_eq!(params.min_p, req.min_p);
+        assert_eq!(params.seed, req.seed);
+        assert!(params.validate().is_ok());
+    }
+
+    #[test]
+    fn min_p_out_of_range_fails_validation() {
+        let mut params = SamplingParams::greedy();
+        params.min_p = 1.5;
+        assert!(params.validate().is_err());
+        let mut params = SamplingParams::greedy();
+        params.min_p = 0.05;
         assert!(params.validate().is_ok());
     }
 

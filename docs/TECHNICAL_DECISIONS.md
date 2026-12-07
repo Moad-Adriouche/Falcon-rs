@@ -350,7 +350,8 @@ is checked for the GGUF magic before it is renamed into
 place, and the rename is atomic, so a failed download leaves
 no partial file and no registry entry. No resume support in
 v1: a cut connection deletes the temp file and the user runs
-the pull again.
+the pull again. (Superseded by D-31: resume is implemented;
+the `.part` file is kept and the next pull resumes it.)
 
 **Why ureq:** the workspace had no HTTP client (only
 low-level `hyper` via axum, which would need TLS wired by
@@ -385,6 +386,110 @@ and a length check on the temp file, not a redesign.
 
 **When this would change:** if the API ever becomes a separate service with its own team, or a distributed deployment where the server and the engine live on different machines, the decision is worth revisiting. Until then it is closed.
 
+### D-17 - Shared server client, `falcon ps`, remote load/unload, restart - **Decided 2026-12-07**
+
+**Decision:** the blocking HTTP client for a running server lives in one place, `apps/falcon-cli/src/server.rs` (`ServerClient`, ureq 3). Later server-aware commands reuse it; no second HTTP client. `falcon ps [--json]` shows what the server holds (loaded model, queue, memory, uptime) via `GET /health` then `GET /runtime`. `falcon remote load <name-or-path>` / `falcon remote unload` act on the server through `POST /models/load` / `POST /models/unload`. `falcon restart [--model <name>]` is unload plus load through the API, nothing more. `--all` is identical to plain `restart` while the server holds one model at a time, and the help text says so.
+
+**Address and token:** the base URL is `http://<api.host>:<api.port>` from the loaded config (defaults 127.0.0.1:8080). The token is `api.admin_token` from the config; when unset, admin commands fail before any request with a message pointing at the config or the token the server printed once at startup. The client never prints the token. Timeouts are 5s connect, 10s read for fast endpoints, 30s read for load/unload. Non-2xx responses surface the server's own error message.
+
+### D-18 - REPL session rules - **Decided 2026-12-07**
+
+**Decision:** `falcon repl` loads the model once per process and reuses the loaded engine across turns; one-shot `falcon chat` still loads per call. The REPL is the only CLI path that holds a model across turns. A turn is only added to the transcript when its reply completes; a failed or cancelled generation drops the user message too, so the stored transcript stays valid user/assistant pairs. `--project` implies saving, and the project must already exist (same rule as `falcon chat --project`). Ctrl-C cancels the current generation and returns to the prompt; it is implemented with a raw `signal(2)` handler, and a `ctrlc`-style crate would be the cleaner form.
+
+**No history trimming yet:** the session grows until the context window overflows, at which point the generation fails with a clear error and `/clear` shrinks the history. Trimming oldest turns (keeping system plus recent) with a printed notice is a later change, not a silent one.
+
+### D-19 - Conversation and run history are plain JSON files - **Decided 2026-12-07**
+
+**Decision:** conversation and run history are stored as plain JSON files under `~/.local/share/falcon/` (one file per conversation in `conversations/`, append-only `runs.jsonl` capped at 2000 lines), not a database. Rationale: the registry already uses the same pattern (`registry.toml`); history is small, human-inspectable, and trivially deletable; no new dependency or migration story. Cost: listing is O(files) and there is no cross-process locking; acceptable for a single-user local tool. Revisit if history grows past thousands of conversations or concurrent writers appear.
+
+**Recording:** `falcon run`, `falcon chat`, and the REPL record each generation (completed, cancelled, unfinished, error) from the timing already measured; the API records kind `"api"` in the same file. A recording failure is logged and never fails the request. `falcon chat --save [name]` saves the exchange as a conversation (title defaults to the first 40 chars of the user message); `falcon conversations list/show/export/star` and `falcon activity` read the store. Export is JSON or Markdown to stdout.
+
+### D-20 - `falcon bench` methodology - **Decided 2026-12-07**
+
+**Fixed setup:** one model load, one fixed prompt ("The capital of France is", the same prompt `docs/PERFORMANCE.md` uses), fixed greedy sampling (temperature 0, top-k 0, top-p 1, repeat penalty 1), context 4096 unless the flag says otherwise. The fixed setup is what makes runs comparable; `--prompt`, `--prompt-file`, `--context` and `--max-tokens` exist to vary it deliberately, and any number quoted from a varied setup must say so.
+
+**Warmup:** one unmeasured warmup repetition runs before the measured reps, on by default (`--no-warmup` skips it). The first generation pays context init and cold caches, so it is not part of the averages.
+
+**What pp and tg mean (per D-13):** prompt tok/s is prompt tokens over prompt-processing time, generation tok/s is generated tokens over generation time. Each prefers the backend's own perf counters (llama.cpp `prompt_eval` / `eval`) and falls back to the FALCON-measured split (prompt count over TTFT; tokens over total minus TTFT). A backend that reports no prompt count leaves pp unknown; the bench never invents a count. Averages are means of the per-rep rates over the reps that measured them.
+
+**Debug vs release:** every bench report states the build profile, and the table header shows it. Debug and release numbers are never compared with each other, and neither is compared across machines or across VM load: the VM is noisy, and a contended run measures the contention, not the model. `docs/PERFORMANCE.md` records the machine and the load next to every number.
+
+### D-21 - Named API keys for admin endpoints - **Decided 2026-12-07**
+
+**Decision:** extends D-06, does not rewrite it. (a) Named keys stored in `~/.local/share/falcon/api_keys.json`, accepted wherever the D-06 admin token is accepted, with the same rights. (b) Hash-only storage: secrets look like `fk_live_<32 hex chars>` (16 bytes from `/dev/urandom`), only the SHA-256 hash is stored, plus a short display prefix (`fk_live_` + 4 hex chars); the full secret is shown once at creation and never again. (c) The server re-reads the key file on every auth check, so CLI changes apply without a restart; a missing or unreadable file falls back to D-06 token only. (d) Expiry is `created_unix + days * 86400`, `None` means no expiry, expired when `now >= expires_unix`; revocation marks the record `revoked: true` and it stays stored, deletion removes it. (e) The store file is 0600, written atomically, and the list endpoint returns metadata only, never hashes or secrets.
+
+**Rejected:** storing plaintext secrets; caching keys in memory at startup (would need a restart or reload signal for CLI changes); giving keys narrower scopes than the D-06 token in this first version (all keys are full admin; per-key scopes are a later decision if needed).
+
+### D-22 - `falcon rm`: delete the file, drop the entry - **Decided 2026-12-07**
+
+**Decision:** `falcon models remove <name>` (alias `falcon rm <name>`) deletes the GGUF file from disk and drops the registry entry, in that order, so a delete failure leaves the registry intact. It refuses a model that is Loaded, Running, Loading, or Unloading; a loaded model must be unloaded first. An unknown name is an error. If the file is already gone but the registry entry remains, plain `rm` cleans up the stale entry and says so; no `--force` flag, because deleting a file that is already gone is not destructive.
+
+**Known limit:** a one-shot CLI cannot refuse removing a model that is loaded by a running `falcon serve` process (the CLI only sees the on-disk registry, where the model comes back as Registered). The API would need its own guard; the manager-level refusal covers any caller that shares the manager.
+
+### D-23 - Missions live in the config file - **Decided 2026-12-07**
+
+**Decision:** a mission is a named entry in the TOML config file (`[missions.<name>]`), not a new concept and not a new store. There is no mission registry, no mission file, and no API for missions. A mission names a model (a GGUF path or a registered model name, resolved with the same rules as `falcon inspect`), an optional system prompt, an optional context window, and optional sampling defaults (temperature, top-p, max-tokens). The CLI resolves a mission at run time from the loaded config; `falcon mission list/show/run` and `falcon chat --mission` are the only entry points.
+
+**Why not a separate store:** missions are user configuration, like the model directory and the API port. A second store would need its own file format, load/save paths, and sync rules for something the config file already does. Keeping them in the config also means `--config` selects a whole mission set at once, which is the useful unit for testing and sharing.
+
+**Sampling precedence:** an explicit CLI flag wins, then the mission value, then the built-in default (128 tokens, 0.7, 0.9, context 4096). For `falcon chat --mission`, a flag left at its clap default is indistinguishable from unset, so the mission value applies in that case; the values coincide when the mission also uses the default.
+
+**When this would change:** if missions ever need state (usage history, per-mission conversation memory), that state belongs in the history store, not in the mission definition; the definition itself stays in the config.
+
+### D-24 - MCP registry and stdio inspection only, no tool bridging - **Decided 2026-12-07**
+
+**Decision:** FALCON keeps an MCP server registry (`~/.local/share/falcon/mcp_servers.json`) and can spawn a registered server over stdio to run the `initialize` handshake (`falcon mcp ping`) and `tools/list` (`falcon mcp tools`). That is the whole scope. MCP tools are NOT bridged into chat, generation, or the API: no MCP tool is ever called during a generation, no MCP result is ever fed to a model, and the API exposes no MCP endpoints. Bridging needs a product decision first (which tools a model may call, how results are sandboxed and shown, what a server failure does to a generation), and it is not built here. Revisit only when that decision is made.
+
+### D-25 - Embeddings as a backend-trait op - **Decided 2026-12-07**
+
+**Decision:** `InferenceBackend::embed` returns one L2-normalised vector per text plus the real tokenized prompt count (`EmbeddingResult`). The llama.cpp adapter runs embeddings on a second, lazily created context with embeddings enabled and mean pooling forced, because the generation context has no embeddings and generative models report pooling NONE; the generation context is never reused for this. Vectors are L2-normalised in FALCON (euclidean, matching llama.cpp's example default) because llama-cpp-2 exposes no normalise helper. The mock backend returns deterministic 8-dim hash vectors, documented as plumbing-only with no similarity meaning. `POST /v1/embeddings` and `falcon embed` are thin callers of `InferenceEngine::embed`; the API call holds the engine lock and bypasses scheduler admission (a gap to fix if embeddings become a hot path). No `embeddings` capability flag was added to `BackendCapabilities`: backends that cannot embed report it as an error from `embed`, and adding the flag would have touched every `BackendCapabilities` literal across the workspace. Revisit the flag if a caller needs to select on embedding support.
+
+**Limits:** overlong texts are rejected, not truncated or chunked; chunking belongs to the RAG layer above, not the backend. The embed context holds a second KV cache for the lifetime of the loaded model once the first embed runs (about 310 MiB for the Qwen 0.5B model in debug); it is freed on unload.
+
+### D-26 - Sampling flags and prompt from file - **Decided 2026-12-07**
+
+**Decision:** `--seed` is a u64 in the CLI and `GenerationRequest`; the llama.cpp backend truncates it to the u32 its `dist` sampler takes (low 32 bits). Repeatability is defined as: same model, same prompt, same flags, same seed gives identical output; verified on Qwen 0.5B. Greedy decoding ignores the seed (no distribution sampler). `--min-p` range is [0.0, 1.0]; 0.0 disables it. Applied after top-p in the sampler chain, matching llama.cpp's own order. `--threads` default is the backend default (llama.cpp: 4); 0 is rejected as an explicit value. It is a context-creation setting: the first generation after a load fixes it, and later requests asking for a different value get a warning, not a silent change. `--flash-attn` is forced on (policy ENABLED, not AUTO) when the flag is given, so llama.cpp skips its support probe and uses the CPU flash-attention kernels when the architecture has them; the context log (`flash_attn = enabled`, `FLASH_ATTN_EXT` graph nodes) is the evidence it took effect. The flag was NOT added to `falcon serve`: threads/flash-attn are load-time context settings, not per-request values, and the API schema has no place for them yet.
+
+**Prompt files:** `--prompt-file` / `--user-file` (and `--text-file` on `tokenize`) read the text verbatim (no trimming), `-` reads stdin to EOF, and they conflict with the inline flag. A missing file or invalid UTF-8 fails before any model is loaded.
+
+### D-27 - Shell completions are generated, never hand-written - **Decided 2026-12-07**
+
+**Decision:** shell completions are generated by clap_complete from the clap definition (`falcon completions <shell>`), so they can never drift from the real CLI. No hand-written completion files are kept in the repo.
+
+### D-28 - `tokenize` is a backend-trait operation - **Decided 2026-12-07**
+
+**Decision:** `InferenceBackend::tokenize` returns the loaded model's own tokens (id plus decoded piece), with the same special-token flags as generation, so the count matches the prompt-token count `falcon run` reports. The trait method has a default implementation that errors: a backend without a tokenizer says so instead of inventing a count. The mock backend implements it as a documented whitespace split (ids from 1000), mock-only, never presented as a real token count. Tokenizing needs the loaded model only, not a context: the vocab lives on the model, so `tokenize` creates no context.
+
+### D-29 - Tool calling and JSON mode - **Decided 2026-12-07**
+
+**Decision:** tool calling is prompt-based parsing with no execution. The API and the CLI render the tool schemas into the conversation as a system instruction and parse `<tool_call>{...}</tool_call>` or bare-JSON calls out of the assistant reply into OpenAI-shaped `tool_calls` (`finish_reason: "tool_calls"`). Nothing in FALCON runs a tool; the caller owns execution. JSON mode (`response_format: {"type": "json_object"}`) is grammar-constrained sampling: the llama.cpp backend applies llama.cpp's `json.gbnf` through `LlamaSampler::grammar`, so the output parses as JSON by construction. `json_schema` is rejected: the binding's schema-to-grammar helper needs the `common` feature, which is not enabled. Revisit when a schema is needed (enable `common`, or a validate-and-retry path). Tool calling needs `stream: false`; streaming tool-call deltas are not implemented.
+
+### D-30 - Config management from the CLI - **Decided 2026-12-07**
+
+**Decision:** `falcon config set` validates key and value and runs `FalconConfig::validate` before writing; a bad value never reaches disk. `reset` deletes the config file rather than writing a defaults file, so defaults stay defined in one place (the struct). `set` rewrites the whole file explicitly; hand-written comments do not survive a set. `get api.admin_token` prints `<set>` or `unset`, never the token value.
+
+### D-31 - `falcon pull`: pause, cancel, resume - **Decided 2026-12-07**
+
+**Decision:** supersedes the D-16 sentence "No resume support in v1: a cut connection deletes the temp file". A cut connection or a Ctrl-C now leaves the `.part` temp file in place, and the next pull of the same file resumes it with `Range: bytes=<existing_len>-`, continuing only when the server answers 206 with a `Content-Range` whose start matches the partial length. The final size is checked against the total from `Content-Range` / `Content-Length`, and the existing GGUF magic check still runs before the atomic rename.
+
+**`.part` retention policy:** the partial file is kept on any interrupted or failed download and on a final-size mismatch. It is deleted only in three cases: the user passes `--force` (start over); the server cannot resume (200 to a Range request, or a 416, or a 206 whose range does not match), in which case it is discarded and the download restarts from zero with a note on stderr; or the downloaded bytes fail the GGUF magic check (corrupt content is not resumable). Pause needs no flag: stop the process, run the same pull again to resume.
+
+**Length checks:** a partial file longer than the remote file (416, or range total below the partial length) is discarded and restarted. A 206 whose `Content-Length` (remaining bytes) disagrees with its `Content-Range` total is treated as a changed remote file and restarted. There is no checksum of the remote file, so a remote file replaced with different bytes of the same length is not detected; the size and magic checks are the guards.
+
+**Progress:** stderr progress shows percent, MB, transfer rate and ETA when Content-Length is known. Rate is measured from the current run only, so resumed bytes are not counted as downloaded now.
+
+**Why Range and not a redesign:** the resolve endpoint redirects to a CDN that honours Range, and ureq keeps the `Range` header across that redirect (it strips only Authorization, Cookie and Content-Length). No new dependency, no new flag, no server side.
+
+### D-32 - List filters and the update check report only what they can determine - **Decided 2026-12-07**
+
+**Decision:** `--quant` / `--arch` filter on the GGUF header (`general.file_type` label, `general.architecture`), not on the registry, because the registry stores only name/path/format. Matching is case-insensitive; unreadable headers are skipped while such a filter is on, with the count reported. `falcon check-updates` reports only what it can determine. The GitHub releases API for the private Moad-Adriouche/Falcon-rs repo is not visible unauthenticated, so the release check normally reports "cannot determine"; it never invents an "up to date" verdict. Model update comparison is not possible: neither the registry nor `falcon pull` records a model's Hugging Face source (repo/file/revision), so there is nothing to compare. Recording the pull source at pull/registration time would be needed before a real model update check can exist.
+
+### D-33 - Projects: named scoping in the data dir - **Decided 2026-12-07**
+
+**Decision:** a project is named scoping for sessions and files, not a new engine concept. One directory per project at `~/.local/share/falcon/projects/<name>/` containing a single `project.json`: `{name, model: Option<String>, created_unix}`. The model is a GGUF path or a registered model name, stored verbatim and never resolved at creation time. Project names use lowercase letters, digits, `-` and `_` only, no spaces. The rule doubles as the directory-safety rule, so no path-escaping check is needed. Conversations belong to a project by name (`Conversation.project`). `falcon chat --project <name>` implies saving the exchange under that project; `--save` only picks the title. The project must exist; an unknown name is an error listing the existing projects, raised before the model loads. Deleting a project cascades to its conversations: every conversation with that project name is deleted with the directory, and the command reports how many were removed. There is no undo and no confirmation prompt; the cascade is the documented behaviour.
+
+**Rejected alternative:** a projects table inside the config file. Projects are data-dir state like conversations, not runtime configuration, so they live next to conversations on disk.
+
 ---
 
 ## Risks (ranked)
@@ -405,5 +510,5 @@ and a length check on the temp file, not a redesign.
 1. The user can supply a small GGUF model file path for Phase 4 testing; FALCON will not auto-download models.
 2. Linux x86_64 is the only target for Phases 1-12. macOS/Windows are not goals.
 3. Rust edition 2024, stable toolchain (1.100.1 verified here). No nightly features.
-4. The project licence is undecided - default proposal is MIT OR Apache-2.0 (matches `llama-cpp-2`, `sysinfo`, `axum`).
+4. The project licence is the FALCON Community License v1.0 (see `LICENSE`): PolyForm Noncommercial 1.0.0 terms verbatim, plus a share-alike clause and a commercial-use clause. Free for personal use and new open-source projects; commercial use needs a separate paid license from Moad Adriouche.
 5. "ThinkPad" in the plan = the i5-8350U / UHD 620 / 16 GB machine in Part III. If the actual machine differs, Phase 2's hardware report is the correction point.

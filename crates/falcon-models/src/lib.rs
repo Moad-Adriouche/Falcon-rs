@@ -11,6 +11,6 @@ pub mod metadata;
 pub mod pull;
 pub mod registry;
 
-pub use manager::{ModelManager, ModelRecord, ModelState};
+pub use manager::{ModelManager, ModelRecord, ModelState, RemovedModel};
 pub use metadata::{ModelMetadata, read_metadata};
 pub use registry::{ModelRegistry, default_registry_path};

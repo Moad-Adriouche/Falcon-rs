@@ -70,6 +70,17 @@ pub fn validate_request(req: &GenerationRequest, context_tokens: u32) -> Result<
             req.repeat_penalty
         )));
     }
+    if !(0.0..=1.0).contains(&req.min_p) {
+        return Err(FalconError::Internal(format!(
+            "min_p {} is out of range (0.0-1.0)",
+            req.min_p
+        )));
+    }
+    if req.threads == Some(0) {
+        return Err(FalconError::Internal(
+            "threads must be at least 1".to_string(),
+        ));
+    }
     if let Some(timeout) = req.timeout {
         if timeout == Duration::ZERO {
             return Err(FalconError::Internal(
@@ -137,6 +148,21 @@ mod tests {
         let mut req = request();
         req.repeat_penalty = 0.0;
         assert!(validate_request(&req, 4096).is_err());
+        let mut req = request();
+        req.min_p = -0.1;
+        assert!(validate_request(&req, 4096).is_err());
+        let mut req = request();
+        req.min_p = 1.5;
+        assert!(validate_request(&req, 4096).is_err());
+        let mut req = request();
+        req.min_p = 0.05;
+        assert!(validate_request(&req, 4096).is_ok());
+        let mut req = request();
+        req.threads = Some(0);
+        assert!(validate_request(&req, 4096).is_err());
+        let mut req = request();
+        req.threads = Some(2);
+        assert!(validate_request(&req, 4096).is_ok());
     }
 
     #[test]

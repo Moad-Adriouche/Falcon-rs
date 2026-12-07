@@ -2,11 +2,11 @@
 //! backend-specific types in the signatures. Everything above this
 //! crate speaks `ModelSpec`, `GenerationRequest`, `GenerationStream`.
 
-use falcon_core::Result;
+use falcon_core::{FalconError, Result};
 
 use crate::types::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
-    GenerationRequest, GenerationStream, ModelHandle, ModelSpec,
+    EmbeddingResult, GenerationRequest, GenerationStream, ModelHandle, ModelSpec, Token,
 };
 
 /// An inference backend. The llama.cpp adapter implements this in
@@ -45,6 +45,27 @@ pub trait InferenceBackend: Send + Sync {
         handle: ModelHandle,
         messages: &[ChatMessage],
     ) -> Result<String>;
+
+    /// Embed texts with a loaded model: one L2-normalised vector
+    /// per text, in input order. The backend picks the pooling:
+    /// the llama.cpp adapter uses mean pooling over the text's
+    /// tokens. Empty input, or an empty text, is an error. A
+    /// backend that cannot embed reports that instead of vectors.
+    fn embed(&mut self, handle: ModelHandle, texts: &[String]) -> Result<EmbeddingResult>;
+
+    /// Tokenize text with the loaded model's own tokenizer, in
+    /// order, with the decoded piece for each token. The flags
+    /// match generation: special tokens are added when the model
+    /// adds them, and special tokens in the text are parsed. The
+    /// default is an error: a backend without a tokenizer says so
+    /// instead of making up a count.
+    fn tokenize(&mut self, handle: ModelHandle, text: &str) -> Result<Vec<Token>> {
+        let _ = (handle, text);
+        Err(FalconError::Internal(format!(
+            "backend '{}' has no tokenizer",
+            self.id()
+        )))
+    }
 
     /// Memory the backend holds right now.
     fn memory_usage(&self) -> BackendMemoryReport;

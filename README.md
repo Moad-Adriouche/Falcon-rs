@@ -155,11 +155,45 @@ cargo run -p falcon-cli -- memory estimate --model /path/to/model.gguf
 cargo run -p falcon-cli -- memory status
 cargo run -p falcon-cli -- serve
 cargo run -p falcon-cli -- serve --port 8080
+cargo run -p falcon-cli -- ps
+cargo run -p falcon-cli -- remote load <name>
+cargo run -p falcon-cli -- remote unload
+cargo run -p falcon-cli -- restart [--model <name>]
+cargo run -p falcon-cli -- repl --model /path/to/model.gguf
+cargo run -p falcon-cli -- bench --model /path/to/model.gguf
+cargo run -p falcon-cli -- tokenize --model /path/to/model.gguf --text "hello"
+cargo run -p falcon-cli -- embed --model /path/to/model.gguf --text "hello"
+cargo run -p falcon-cli -- rm <name>
+cargo run -p falcon-cli -- conversations list
+cargo run -p falcon-cli -- activity
+cargo run -p falcon-cli -- mission list
+cargo run -p falcon-cli -- mcp list
+cargo run -p falcon-cli -- apikeys list
+cargo run -p falcon-cli -- project list
+cargo run -p falcon-cli -- completions bash
+cargo run -p falcon-cli -- config list
+cargo run -p falcon-cli -- check-updates
 ```
 
 `doctor` loads and validates the config, initialises logging and the runtime, then shuts it down cleanly, and reports the result. It does not claim hardware or inference capability.
 
-`pull` downloads a GGUF model from Hugging Face into the model directory and registers it, so `falcon list` shows it. Use `owner/repo` with `--file <name.gguf>` when the file name is long, and `--force` to re-download a file that is already there. Gated repos need `HF_TOKEN` set in the environment; public repos need no token.
+`pull` downloads a GGUF model from Hugging Face into the model directory and registers it, so `falcon list` shows it. Use `owner/repo` with `--file <name.gguf>` when the file name is long, and `--force` to re-download a file that is already there. Gated repos need `HF_TOKEN` set in the environment; public repos need no token. An interrupted download keeps its `<file>.gguf.part` file; running the same pull again resumes it where it left off (Ctrl-C is the pause).
+
+`ps` shows what a running server holds: loaded model, queue, memory, uptime. It needs a server; start one with `falcon serve`. `remote load` / `remote unload` load and unload a model on that server through the API, and `restart` unloads the loaded model and loads it again (or loads `--model` instead). These need `api.admin_token` in the config, the same token the server prints once at startup when the config has none.
+
+`repl` is interactive chat: it loads the model once and chats until `/quit` or Ctrl-D. Replies stream as they arrive. In-session commands are `/help`, `/quit` (or `/exit`), `/save [name]`, `/clear`, `/model`. Ctrl-C cancels the current reply and returns to the prompt. `chat --save [name]` saves a one-shot chat instead; `conversations list/show/export` reads saved chats, `conversations star` marks one, and `activity` shows recent runs with tokens and tokens/s. History is plain JSON under `~/.local/share/falcon/`: one file per conversation in `conversations/`, and one JSON object per line in `runs.jsonl` (kept to the newest 2000 runs). No database.
+
+`bench --model <path>` loads the model once and runs the fixed prompt "The capital of France is" N times (default 3, plus one unmeasured warmup rep), with fixed greedy sampling and context 4096. It prints a per-rep table (prompt tok/s, generation tok/s, time to first token, total, tokens) plus averages and a one-line summary; `--json` prints the full report and `--output <path>` writes it to a file. Every report states whether the binary is a debug or release build: never compare a debug number with a release number. See `docs/PERFORMANCE.md`.
+
+`run` and `chat` take `--seed`, `--min-p`, `--threads`, and `--flash-attn`. `--seed` makes a run repeatable (same model, prompt, and flags); `--prompt-file` / `--user-file` read the prompt from a file, `-` reads stdin. `tokenize --model <path> --text <text>` prints the token count, each token id, and its decoded piece, from the model's own tokenizer. `embed --model <path> --text <text>` prints one L2-normalised vector per text (mean-pooled, unit length, so cosine similarity is a plain dot product); the API equivalent is `POST /v1/embeddings`.
+
+`mission` routes a task to a model: a mission is a named entry in the config file (`[missions.<name>]`) with a model, an optional system prompt, and sampling defaults. `mission list/show/run` and `chat --mission <name>` use it. `mcp` keeps a registry of MCP servers (`~/.local/share/falcon/mcp_servers.json`) and can ping one or list its tools over stdio; MCP tools are not bridged into chat or generation. `project` groups conversations under a named project; `chat --project <name>` saves the exchange under that project, and deleting a project deletes its conversations too.
+
+`apikeys generate --name <name> [--expires-days <n>]` creates a named API key and prints its secret once; only the SHA-256 hash is stored, in `~/.local/share/falcon/api_keys.json` (0600). Keys work as bearer tokens on every admin endpoint, exactly like the D-06 admin token, and take effect without restarting the server. `apikeys list/revoke/delete` manage them; the API offers the same operations at `GET /v1/keys`, `POST /v1/keys`, `POST /v1/keys/{id}/revoke`.
+
+`completions <bash|zsh|fish|powershell|elvish>` prints a shell completion script generated from the CLI definition, so it cannot drift from the real commands. `config list/get/set/reset` reads and writes the config file (`set` validates the key and the value before writing; `reset` deletes the file and restores defaults). `list --state/--quant/--arch` filters the model list; quant and arch come from each file's GGUF header. `check-updates` prints the installed version and the latest GitHub release when it can be determined; the repo is private, so an unauthenticated check normally reports "cannot determine" instead of claiming the install is up to date, and model updates cannot be checked because the registry does not record where a model came from.
+
+The API also accepts `tools` and `response_format: {"type": "json_object"}` on `POST /v1/chat/completions`. Tool calling is prompt-based parsing with no execution: the tools are described to the model in the prompt, and when the model calls one the reply carries `tool_calls` and `finish_reason` is `"tool_calls"`. JSON mode is grammar-constrained sampling, so the output always parses as JSON. `falcon chat --tools <tools.json>` does the same from the CLI.
 
 Short aliases for the most-used nested commands. Each alias runs the same command with the same flags and output; the long forms above still work.
 
@@ -172,6 +206,7 @@ Short aliases for the most-used nested commands. Each alias runs the same comman
 | `falcon estimate --model <path>` | `falcon memory estimate --model <path>` |
 | `falcon mem` | `falcon memory status` |
 | `falcon sched` | `falcon scheduler status` |
+| `falcon rm <name>` | `falcon models remove <name>` |
 
 Configuration is optional. With no config file, FALCON uses built-in defaults (CPU backend, API on `127.0.0.1:8080`, conservative memory headroom). An example is in `docs/EXAMPLE_CONFIG.toml` - copy it to `~/.config/falcon/config.toml` to use it. Every key is documented in `docs/CONFIGURATION.md`; common failures are in `docs/TROUBLESHOOTING.md`.
 
@@ -189,6 +224,7 @@ falcon/
 │   ├── falcon-memory/          # estimation, reservations, budgets, eviction
 │   ├── falcon-scheduler/       # queues, priorities, leases, borrow and return
 │   ├── falcon-telemetry/       # metrics, timing splits, diagnostics
+│   ├── falcon-history/         # conversation and run history (plain JSON)
 │   └── falcon-api/             # axum server, routes, SSE streaming
 ├── apps/
 │   └── falcon-cli/             # falcon CLI
@@ -197,6 +233,6 @@ falcon/
 
 More crates get added when their phase starts - not before. See `docs/ARCHITECTURE.md`. Install, configuration, and troubleshooting docs are `docs/INSTALL.md`, `docs/CONFIGURATION.md`, and `docs/TROUBLESHOOTING.md`.
 
-## Licence
+## License
 
-MIT OR Apache-2.0. See `LICENSE-MIT` and `LICENSE-APACHE`.
+FALCON is free for personal use and for new open source projects, under the FALCON Community License (based on PolyForm Noncommercial 1.0.0, with an added share-alike clause). Anything you build on FALCON must also stay open source and noncommercial. Commercial use requires a separate paid license; contact Moad Adriouche through this repository.

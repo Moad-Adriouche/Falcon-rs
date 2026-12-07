@@ -281,3 +281,31 @@ Reading it against the debug numbers above:
   server RSS across cycles instead: 80.8 MiB after the first
   unload, rising to a flat 138.3 MiB from the fourth cycle
   on, file descriptors flat at 10.
+
+## `falcon bench` (CLI update, 2026-12-07)
+
+`falcon bench --model <path>` loads the model once and runs the
+fixed prompt "The capital of France is" N times (default 3, plus
+one unmeasured warmup rep), with fixed greedy sampling
+(temperature 0, top-k 0, top-p 1, repeat penalty 1) and context
+4096. It prints a per-rep table (prompt tok/s, generation tok/s,
+time to first token, total, tokens) plus averages and a one-line
+summary; `--json` prints the full machine-readable report and
+`--output <path>` writes it to a file. Prompt tok/s comes from
+the backend's prompt-eval counters when reported, else from the
+prompt count over time to first token; generation tok/s from the
+backend's token-eval counters, else tokens over (total minus
+TTFT). A backend that reports no prompt count leaves prompt
+tok/s unknown instead of guessed. Every report states whether
+the binary is a debug or release build: never compare a debug
+number with a release number, and never compare numbers from a
+loaded VM with numbers from a quiet one. The methodology is
+D-20 in `docs/TECHNICAL_DECISIONS.md`.
+
+No quiet-VM release number has been recorded with `falcon bench`
+yet. The first bench runs on this VM (2026-12-07, debug build,
+13 agents compiling in parallel) measured the contention, not
+the model: 0.2 tok/s on a loaded VM, back to 18.0 prompt tok/s
+once the load cleared. Do not quote those runs as benchmarks;
+re-run `falcon bench` on a quiet VM (or the ThinkPad) for a
+real number.

@@ -238,3 +238,61 @@ fn five_load_generate_unload_cycles_on_the_real_model() {
     }
     assert!(backend.shutdown().is_ok());
 }
+
+/// Cosine similarity of two unit vectors: a plain dot product.
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// Embeddings on the real model: one vector per text, all the
+/// same width and unit length, and similar sentences land closer
+/// than unrelated ones. Mean pooling over a generative model, so
+/// the bar is relative closeness, not an absolute score.
+#[test]
+#[ignore]
+fn embed_real_model_vectors_are_unit_length_and_similar_texts_are_closer() {
+    let Some(path) = test_model() else {
+        eprintln!("FALCON_TEST_MODEL is not set, skipping");
+        return;
+    };
+    let mut backend = LlamaCppBackend::new().unwrap();
+    let handle = backend
+        .load_model(&ModelSpec {
+            path,
+            format: ModelFormat::Gguf,
+            context_tokens: 4096,
+            gpu_layers: None,
+        })
+        .unwrap();
+    let out = backend
+        .embed(
+            handle,
+            &[
+                "The cat sat on the mat".to_string(),
+                "A cat rests on a rug".to_string(),
+                "Quantum chromodynamics describes quarks".to_string(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(out.vectors.len(), 3);
+    let dim = out.vectors[0].len();
+    assert!(dim > 0, "embedding dimension was zero");
+    for vector in &out.vectors {
+        assert_eq!(vector.len(), dim, "vectors have different widths");
+        let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4, "vector norm was {norm}");
+    }
+    assert!(out.prompt_tokens > 0, "prompt token count was zero");
+    let similar = cosine(&out.vectors[0], &out.vectors[1]);
+    let unrelated = cosine(&out.vectors[0], &out.vectors[2]);
+    eprintln!(
+        "dim={dim} prompt_tokens={} cosine(similar)={similar:.4} cosine(unrelated)={unrelated:.4}",
+        out.prompt_tokens
+    );
+    assert!(
+        similar > unrelated,
+        "similar texts were not closer: similar={similar:.4} unrelated={unrelated:.4}"
+    );
+    backend.unload_model(handle).unwrap();
+    assert!(backend.shutdown().is_ok());
+}
