@@ -1,0 +1,94 @@
+/* FALCON accounts: full-screen auth overlay (v0.0.2).
+   Two-column liquid-glass page. Tokens match the login mockup:
+   accent #3fd8f2, teal #2dd4bf, danger #ff7161, ok #34d399,
+   card radius 26px, button radius 14px. Glass blur follows the
+   app glass mode: liquid 18px saturate 1.8, blurry 46px saturate 1.12. */
+html[data-auth="locked"] #app{display:none}
+#falcon-auth-root{position:fixed;inset:0;z-index:200;display:none;overflow-y:auto}
+#falcon-auth-root.open{display:block}
+.fa-auth{min-height:100%;display:flex;flex-direction:column;font-family:inherit}
+.fa-auth-inner{flex:1;display:grid;grid-template-columns:minmax(320px,1.05fr) minmax(380px,1fr);gap:56px;max-width:1080px;width:100%;margin:0 auto;padding:48px 40px 24px;align-items:center}
+.fa-brand{display:flex;flex-direction:column;gap:28px}
+.fa-tile{width:118px;height:118px;border-radius:28px;display:flex;align-items:center;justify-content:center;background:linear-gradient(160deg,rgba(255,255,255,0.28),rgba(255,255,255,0.06) 55%,rgba(255,255,255,0.16));border:1px solid rgba(255,255,255,0.55);box-shadow:0 18px 44px -12px rgba(18,49,79,0.30),inset 0 2px 0 rgba(255,255,255,0.9),inset 0 -10px 18px -8px rgba(28,64,104,0.35)}
+.fa-tile img{width:84px;height:84px;object-fit:contain}
+.fa-brand h1{font-size:34px;line-height:1.18;font-weight:700;letter-spacing:-0.02em;margin:0;color:#0d1b31}
+.fa-brand h1 .fa-accent{color:#3fd8f2}
+.fa-points{display:flex;flex-direction:column;gap:14px}
+.fa-point{display:flex;align-items:center;gap:12px;font-size:14px;font-weight:600;color:#0d1b31}
+.fa-point .ms{font-size:20px;color:#2dd4bf}
+.fa-chip{width:38px;height:38px;flex:0 0 38px;border-radius:12px;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,0.5);border:1px solid rgba(255,255,255,0.6);box-shadow:0 4px 12px -4px rgba(18,49,79,0.18)}
+.fa-card{border-radius:26px;padding:28px 28px 24px;background:rgba(255,255,255,0.55);border:1px solid rgba(255,255,255,0.6);box-shadow:0 24px 54px -12px rgba(18,49,79,0.35),inset 0 2px 0 rgba(255,255,255,0.9)}
+html[data-glass="liquid"] .fa-card,html[data-glass="liquid"] .fa-tile{backdrop-filter:blur(18px) saturate(1.8);-webkit-backdrop-filter:blur(18px) saturate(1.8)}
+html[data-glass="blurry"] .fa-card,html[data-glass="blurry"] .fa-tile{backdrop-filter:blur(46px) saturate(1.12);-webkit-backdrop-filter:blur(46px) saturate(1.12)}
+.fa-tabs{display:flex;gap:4px;border-bottom:1px solid rgba(13,27,49,0.12);margin-bottom:20px}
+.fa-tab{border:none;background:transparent;padding:10px 12px;font-size:14px;font-weight:600;color:#5b6b80;border-bottom:2px solid transparent;margin-bottom:-1px;min-height:40px}
+.fa-tab.active{color:#0d1b31;border-bottom-color:#3fd8f2}
+.fa-card h2{font-size:22px;margin:0;letter-spacing:-0.01em;color:#0d1b31}
+.fa-card .fa-sub{color:#5b6b80;font-size:13px;margin:6px 0 18px;line-height:1.5}
+.fa-label{display:block;font-size:11px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;color:#5b6b80;margin:16px 0 8px}
+.fa-field{width:100%;height:44px;border:1px solid rgba(13,27,49,0.16);border-radius:12px;background:rgba(255,255,255,0.75);padding:0 12px;font-size:14px;color:#0d1b31;outline:none}
+.fa-field:focus{border-color:#3fd8f2;box-shadow:0 0 0 3px rgba(63,216,242,0.25)}
+.fa-field::placeholder{color:#8a97a8}
+.fa-field-wrap{position:relative}
+.fa-field-wrap .fa-field{padding-right:52px}
+.fa-eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);border:none;background:transparent;color:#5b6b80;font-size:13px;font-weight:600;padding:6px 8px;min-height:28px;border-radius:8px}
+.fa-eye:hover{background:rgba(13,27,49,0.06);color:#0d1b31}
+.fa-hint{font-size:12px;color:#5b6b80;margin-top:6px}
+.fa-err{font-size:12.5px;color:#ff7161;margin-top:6px;min-height:0}
+.fa-err:empty{display:none}
+.fa-form-err{font-size:13px;color:#ff7161;margin:12px 0 0;line-height:1.5}
+.fa-form-err:empty{display:none}
+.fa-primary{width:100%;height:48px;margin-top:20px;border:none;border-radius:14px;background:linear-gradient(90deg,#7ce7fb,#3fd8f2,#2bb3d6);color:#03222e;font-size:15px;font-weight:700;box-shadow:0 8px 20px -6px rgba(43,179,214,0.55),inset 0 1px 0 rgba(255,255,255,0.7)}
+.fa-primary:hover{filter:brightness(1.04)}
+.fa-primary:disabled{opacity:0.55;cursor:default}
+.fa-link{border:none;background:transparent;color:#2bb3d6;font-size:13px;font-weight:600;padding:4px 0;min-height:28px}
+.fa-link:hover{text-decoration:underline}
+.fa-row-between{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px}
+.fa-picker{display:flex;flex-direction:column;gap:8px}
+.fa-pick{display:flex;align-items:center;gap:12px;width:100%;text-align:left;border:1px solid rgba(13,27,49,0.14);background:rgba(255,255,255,0.6);border-radius:14px;padding:10px 12px;font-size:14px;color:#0d1b31}
+.fa-pick:hover{border-color:#3fd8f2}
+.fa-pick.selected{border-color:#3fd8f2;background:rgba(63,216,242,0.12);box-shadow:0 0 0 1px #3fd8f2}
+.fa-pick .fa-avatar{width:38px;height:38px;border-radius:50%;background:linear-gradient(135deg,#3fd8f2,#2bb3d6);color:#03222e;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;flex:0 0 38px}
+.fa-pick b{display:block;font-size:14px}
+.fa-pick span{font-size:12px;color:#5b6b80}
+.fa-pick .fa-new{margin-left:auto;color:#2bb3d6;font-weight:700;font-size:13px}
+.fa-meter{display:flex;gap:6px;margin:10px 0 4px}
+.fa-meter i{flex:1;height:6px;border-radius:3px;background:rgba(13,27,49,0.14)}
+.fa-meter-label{font-size:12px;font-weight:600;color:#5b6b80}
+.fa-boot{display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;padding:12px 0 4px}
+.fa-boot-avatar{width:52px;height:52px;border-radius:50%;background:linear-gradient(135deg,#2dd4bf,#2bb3d6);color:#03222e;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700}
+.fa-boot h2{font-size:22px}
+.fa-steps{width:100%;text-align:left;display:flex;flex-direction:column;gap:10px;margin:18px 0 8px}
+.fa-step{display:flex;align-items:center;gap:12px;font-size:14px;color:#5b6b80}
+.fa-step .fa-num{width:26px;height:26px;flex:0 0 26px;border-radius:50%;border:1.5px solid rgba(13,27,49,0.2);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;background:rgba(255,255,255,0.5)}
+.fa-step.done{color:#0d1b31}
+.fa-step.done .fa-num{background:#2dd4bf;border-color:#2dd4bf;color:#03222e}
+.fa-step.active{color:#0d1b31;font-weight:600}
+.fa-step.active .fa-num{border-color:#3fd8f2;color:#2bb3d6}
+.fa-step.failed{color:#ff7161}
+.fa-step.failed .fa-num{border-color:#ff7161;color:#ff7161}
+.fa-step-note{font-size:12px;color:#ff7161;margin-left:38px;margin-top:-6px}
+.fa-ghost{width:100%;height:44px;margin-top:12px;border:1px solid rgba(13,27,49,0.2);border-radius:14px;background:rgba(255,255,255,0.45);color:#0d1b31;font-size:14px;font-weight:600}
+.fa-ghost:hover{background:rgba(255,255,255,0.7)}
+.fa-footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;max-width:1080px;width:100%;margin:0 auto;padding:0 40px 28px;font-size:12px;color:#5b6b80}
+.fa-note{font-size:13px;color:#5b6b80;line-height:1.55;background:rgba(255,255,255,0.5);border:1px solid rgba(13,27,49,0.1);border-radius:12px;padding:12px 14px;margin-top:16px}
+html[data-theme="dark"] .fa-brand h1,html[data-theme="dark"] .fa-point,html[data-theme="dark"] .fa-card h2,html[data-theme="dark"] .fa-tab.active,html[data-theme="dark"] .fa-pick,html[data-theme="dark"] .fa-step.done,html[data-theme="dark"] .fa-step.active,html[data-theme="dark"] .fa-ghost{color:#eef3fc}
+html[data-theme="dark"] .fa-card{background:rgba(36,40,59,0.6);border-color:rgba(65,72,104,0.6)}
+html[data-theme="dark"] .fa-tile{background:linear-gradient(160deg,rgba(192,202,245,0.22),rgba(192,202,245,0.05) 55%,rgba(192,202,245,0.14));border-color:rgba(192,202,245,0.4)}
+html[data-theme="dark"] .fa-card .fa-sub,html[data-theme="dark"] .fa-label,html[data-theme="dark"] .fa-hint,html[data-theme="dark"] .fa-meter-label,html[data-theme="dark"] .fa-footer,html[data-theme="dark"] .fa-note,html[data-theme="dark"] .fa-tab,html[data-theme="dark"] .fa-pick span,html[data-theme="dark"] .fa-step{color:#a9b1d6}
+html[data-theme="dark"] .fa-field{background:rgba(26,27,38,0.7);border-color:rgba(65,72,104,0.7);color:#eef3fc}
+html[data-theme="dark"] .fa-field::placeholder{color:#6b7394}
+html[data-theme="dark"] .fa-pick{background:rgba(26,27,38,0.55);border-color:rgba(65,72,104,0.6)}
+html[data-theme="dark"] .fa-pick.selected{background:rgba(63,216,242,0.12)}
+html[data-theme="dark"] .fa-chip{background:rgba(36,40,59,0.6);border-color:rgba(65,72,104,0.6)}
+html[data-theme="dark"] .fa-eye{color:#a9b1d6}
+html[data-theme="dark"] .fa-eye:hover{background:rgba(192,202,245,0.1);color:#eef3fc}
+html[data-theme="dark"] .fa-ghost{background:rgba(36,40,59,0.5);border-color:rgba(65,72,104,0.6)}
+html[data-theme="dark"] .fa-note{background:rgba(36,40,59,0.5);border-color:rgba(65,72,104,0.5)}
+html[data-theme="dark"] .fa-meter i{background:rgba(192,202,245,0.18)}
+html[data-theme="dark"] .fa-step .fa-num{border-color:rgba(192,202,245,0.35);background:rgba(36,40,59,0.5)}
+@media (max-width:860px){
+  .fa-auth-inner{grid-template-columns:1fr;gap:28px;padding:32px 20px 16px}
+  .fa-brand h1{font-size:28px}
+  .fa-footer{padding:0 20px 20px}
+}

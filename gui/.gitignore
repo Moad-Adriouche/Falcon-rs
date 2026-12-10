@@ -1,0 +1,22 @@
+# Rust build output
+/target/
+src-tauri/target/
+
+# Tauri bundles
+src-tauri/target/release/bundle/
+*.deb
+*.AppImage
+*.rpm
+*.dmg
+*.msi
+*.exe
+
+# Generated icon PNGs (regenerate with scripts/generate-assets.sh)
+src-tauri/icons/*.png
+src-tauri/resources/brand-png/*.png
+
+# Editor files
+.idea/
+.vscode/
+*.swp
+.DS_Store

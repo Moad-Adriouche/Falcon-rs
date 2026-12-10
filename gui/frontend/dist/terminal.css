@@ -1,0 +1,115 @@
+/* Terminal page (v0.0.2). Reuses the app .btn/.card/.glass-sm classes;
+   only terminal-specific surfaces live here. */
+#page-terminal .term-output {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  background: #0d1117;
+  color: #c9d1d9;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  padding: 12px 14px;
+  min-height: 180px;
+  max-height: 420px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+html[data-theme="dark"] #page-terminal .term-output {
+  background: #161b22;
+  border-color: rgba(192, 202, 245, 0.18);
+}
+#page-terminal .term-line {
+  margin: 0;
+}
+#page-terminal .term-line-err {
+  color: #ff9d97;
+}
+#page-terminal .term-line-out {
+  color: #c9d1d9;
+}
+#page-terminal .term-dim {
+  color: #8b949e;
+}
+#page-terminal .term-run-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  border-top: 1px solid var(--hatch-widget-border, rgba(28, 43, 58, 0.12));
+  cursor: pointer;
+}
+#page-terminal .term-run-row:first-child {
+  border-top: none;
+}
+#page-terminal .term-run-row.selected {
+  background: rgba(220, 235, 250, 0.45);
+  border-radius: 8px;
+}
+html[data-theme="dark"] #page-terminal .term-run-row.selected {
+  background: rgba(122, 162, 247, 0.12);
+}
+#page-terminal .term-run-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12.5px;
+}
+#page-terminal .term-history-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 7px 6px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+#page-terminal .term-history-item:hover {
+  background: rgba(220, 235, 250, 0.5);
+}
+html[data-theme="dark"] #page-terminal .term-history-item:hover {
+  background: rgba(122, 162, 247, 0.1);
+}
+#page-terminal .term-history-item .term-history-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+#page-terminal .term-approval-card {
+  border: 1px solid var(--hatch-widget-border, rgba(28, 43, 58, 0.16));
+  border-radius: 12px;
+  padding: 12px;
+  margin-top: 10px;
+  background: rgba(255, 255, 255, 0.4);
+}
+html[data-theme="dark"] #page-terminal .term-approval-card {
+  background: rgba(36, 40, 59, 0.5);
+}
+#page-terminal .term-approval-card.destructive {
+  border-color: var(--danger-rim);
+  background: rgba(217, 45, 32, 0.07);
+}
+#page-terminal .term-approval-card.destructive .term-approval-label {
+  color: var(--danger);
+}
+#page-terminal .term-approval-cmd {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12.5px;
+  word-break: break-all;
+  margin: 6px 0 10px;
+}
+#page-terminal .term-approval-label {
+  font-size: 12px;
+  font-weight: 600;
+}
