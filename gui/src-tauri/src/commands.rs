@@ -113,6 +113,24 @@ pub fn falcon_revoke_api_key(id: String) -> Result<(), String> {
     api::revoke_api_key(&id)
 }
 
+// Deletes are real: the model weights file and registry entry, or
+// the conversation JSON files, are removed from disk. Model delete
+// refuses while the server holds the model loaded.
+#[tauri::command]
+pub fn falcon_delete_model(model: String) -> Result<(), String> {
+    api::delete_model(&model)
+}
+
+#[tauri::command]
+pub fn falcon_delete_conversations(ids: Vec<String>) -> Vec<String> {
+    api::delete_conversations(&ids)
+}
+
+#[tauri::command]
+pub fn falcon_clear_conversations() -> Vec<String> {
+    api::clear_conversations()
+}
+
 // Streaming chat: each SSE delta goes through the channel, then a
 // final "[DONE]" marker. The full reply is persisted like a normal
 // send. A failed stream returns the error string instead.

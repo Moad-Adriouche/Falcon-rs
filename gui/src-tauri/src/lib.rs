@@ -14,6 +14,17 @@ mod terminal;
 use tauri::Manager;
 
 pub fn run() {
+    // SIGTERM (and SIGINT/SIGHUP) must stop an owned `falcon serve`:
+    // a plain kill otherwise leaves the server holding port 8080 and
+    // the loaded model in RAM. ctrlc runs the closure on its own
+    // thread, so calling the backend shutdown from here is safe.
+    if let Err(e) = ctrlc::set_handler(|| {
+        eprintln!("[falcon] signal received, stopping owned server");
+        backend::stop_owned_server();
+        std::process::exit(0);
+    }) {
+        eprintln!("[falcon] signal handler not installed: {e}");
+    }
     tauri::Builder::default()
         .setup(|app| {
             // Restore the persisted desktop icon as the window icon.
@@ -57,6 +68,9 @@ pub fn run() {
             commands::falcon_unload_model,
             commands::falcon_create_api_key,
             commands::falcon_revoke_api_key,
+            commands::falcon_delete_model,
+            commands::falcon_delete_conversations,
+            commands::falcon_clear_conversations,
             accounts::falcon_list_accounts,
             accounts::falcon_create_account,
             accounts::falcon_sign_in,

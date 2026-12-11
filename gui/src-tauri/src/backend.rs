@@ -361,6 +361,31 @@ fn shutdown_owned() -> Result<(), String> {
     result
 }
 
+// Stop only the server we own, without an unload round-trip first.
+// Used by the SIGTERM handler: the server process dies with the
+// GUI, so unloading first would only delay the exit.
+pub fn stop_owned_server() {
+    let _ = shutdown_owned();
+}
+
+// Forget a deleted model: drop last/default prefs pointing at it so
+// the next boot does not try to reload a model that is gone.
+pub fn forget_model(name: &str) {
+    let mut prefs = read_prefs();
+    let mut changed = false;
+    if prefs.last_model.as_deref() == Some(name) {
+        prefs.last_model = None;
+        changed = true;
+    }
+    if prefs.default_model.as_deref() == Some(name) {
+        prefs.default_model = None;
+        changed = true;
+    }
+    if changed {
+        let _ = write_prefs(&prefs);
+    }
+}
+
 pub fn base_url() -> String {
     let cfg = read_api_config();
     format!("http://{}:{}", cfg.host, cfg.port)

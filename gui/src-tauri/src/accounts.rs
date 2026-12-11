@@ -232,6 +232,14 @@ pub fn falcon_sign_in(username: String, password: String) -> Result<AccountPubli
 
 #[tauri::command]
 pub fn falcon_sign_out() {
+    // Sign-out must not hand the next account a loaded model or a
+    // running server: unload whatever /runtime reports, stop a
+    // server we own, then clear the session. The next sign-in boots
+    // the backend again from scratch (renderBoot in accounts.js).
+    if let Some(name) = crate::api::runtime_status().loaded_model {
+        let _ = crate::backend::unload_model(&name);
+    }
+    crate::backend::shutdown();
     session::set_current_account(None);
 }
 

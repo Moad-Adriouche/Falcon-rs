@@ -295,7 +295,6 @@ h3{font-size:15px;font-weight:600;letter-spacing:-0.01em;margin:0}
    DESTRUCTIVE ACTIONS block at the end of this stylesheet. */
 .btn.danger-solid{background:linear-gradient(180deg,#ff5a4e,#e0241a);color:#fff;border-color:rgba(160,10,0,.35);box-shadow:inset 0 1.5px 0 rgba(255,255,255,.55),0 4px 12px -4px rgba(224,36,26,.55)}
 .btn.danger-solid .ms{color:#fff}
-.btn.danger-solid .lg-tint{background:linear-gradient(180deg,rgba(255,120,110,0.22),rgba(224,36,26,0.08) 60%,rgba(255,120,110,0.16))}
 .modal-card .btn.primary,.drawer .btn.primary{background:linear-gradient(165deg,rgba(255,255,255,.62),rgba(168,205,246,.42) 45%,rgba(131,181,235,.38));backdrop-filter:blur(var(--glass-blur,1px)) saturate(170%);-webkit-backdrop-filter:blur(var(--glass-blur,1px)) saturate(170%);box-shadow:inset 0 2px 0 rgba(255,255,255,1),inset 0 -8px 14px -8px rgba(28,64,104,.4),0 8px 20px -6px rgba(18,49,79,.35)}
 .btn.sm{padding:3px 9px;font-size:12px;min-height:28px}
 .btn:disabled{opacity:.55;cursor:default}
@@ -789,7 +788,7 @@ html[data-theme="dark"] .send-btn.zap-send .lg-tint{background:linear-gradient(1
    rim with a soft red glow - the signal is the colour, in Light
    and in Tokyo Night Dark alike. The dark red is a brighter coral
    so it stays unmistakably red (and readable) on dark glass. The
-   red lives on the button's own background, its clone tint and
+   red lives on the button's own background and
    its ::after rim, so it holds in every glass mode (Liquid,
    Blurry and Minimal). Only the final confirm action inside a
    dialog is solid red instead (.btn.danger-solid, defined with
@@ -1304,7 +1303,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
   <div class="row mt2"><b>Active Mission Assignments</b><span class="chip" id="missionConfiguredChip">0 Configured</span><span class="meta">Click any model pill to reassign engine instantly</span></div>
   <div class="grid mt" id="missionGrid">
   </div>
-  <div id="missionEmpty" class="meta" style="padding:18px 4px">No missions mapped yet. Missions come from the falcon config [missions.&lt;name&gt;] in Phase 2.</div>
+  <div id="missionEmpty" class="meta" style="padding:18px 4px">No missions mapped yet. Missions come from the falcon config [missions.&lt;name&gt;].</div>
 </section>
 
 <!-- PAGE: MCP SERVERS -->
@@ -1422,7 +1421,6 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     <span class="chip">v0.0.2</span>
     <div class="sp"></div>
     <button class="btn" data-proto><span class="ms">restart_alt</span> Reset Defaults</button>
-    <button class="btn primary" id="saveSettings"><span class="ms">check</span> Save Changes</button>
   </div>
 
   <div class="glass-sm card mt">
@@ -1443,8 +1441,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
       <p class="sub" id="glassModeDesc" style="margin-top:8px">Full liquid glass: surface rims refract and bend the wallpaper behind them.</p>
       <p class="mono" id="glassParams" style="margin-top:6px;font-size:11.5px;color:var(--deep)">Refraction 22.0px · Blur 1.0px · Canvas 100% · Tint 34%</p>
     </div>
-    <div class="row mt" style="justify-content:space-between"><div><b>Launch on System Startup</b><div class="meta">Automatically open Falcon upon system login</div></div><button class="switch" role="switch" aria-checked="true" aria-label="Launch on System Startup"></button></div>
-    <div class="row mt" style="justify-content:space-between"><div><b>Start Local API Server in Background</b><div class="meta">Serve the local API as soon as Falcon launches</div></div><button class="switch" role="switch" aria-checked="true" aria-label="Start Local API Server in Background"></button></div>
+    <div class="row mt" style="justify-content:space-between"><div><b>Start Local API Server in Background</b><div class="meta">Serve the local API as soon as Falcon launches</div></div><span class="chip green">On</span></div>
   </div>
 
   <div class="glass-sm card mt" id="desktopIconCard">
@@ -1466,10 +1463,10 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
 
   <div class="glass-sm card mt">
     <div class="top"><div class="icobox"><span class="ms">memory</span></div><div><h3>Hardware &amp; Performance</h3><p class="sub">Local acceleration and memory headroom</p></div></div>
-    <div class="glass-sm card mt" style="padding:12px 14px" id="hardwareCard"><div class="top"><span class="ms lg" style="color:var(--deep)">memory</span><div style="flex:1"><b id="hardwareName">Hardware info not available yet</b><div class="meta" id="hardwareDetail">Hardware info loads from the real backend in Phase 2.</div></div><span class="chip" id="hardwareChip">Not connected</span></div></div>
+    <div class="glass-sm card mt" style="padding:12px 14px" id="hardwareCard"><div class="top"><span class="ms lg" style="color:var(--deep)">memory</span><div style="flex:1"><b id="hardwareName">Hardware info not available yet</b><div class="meta" id="hardwareDetail">Hardware info loads from the running backend.</div></div><span class="chip" id="hardwareChip">Not connected</span></div></div>
     <div class="mt"><b>Memory Allocation Preset</b> <span class="meta">18 GB (Recommended)</span></div>
     <div class="seg mt" role="group" aria-label="Memory allocation preset"><button>Conservative 12 GB</button><button class="active">Recommended 18 GB</button><button>Maximum 22 GB</button></div>
-    <p class="sub">Presets apply when the backend connects in Phase 2.</p>
+    <p class="sub">Presets are not applied yet.</p>
     <div class="row mt"><span style="min-width:170px"><b>Acceleration Backend</b></span>
       <div class="glass-select" aria-label="Acceleration Backend">
         <select class="field" aria-label="Acceleration Backend" tabindex="-1" aria-hidden="true"><option>Auto (recommended)</option><option>CPU only</option></select>
@@ -1486,7 +1483,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     <div class="top"><div class="icobox"><span class="ms">folder_data</span></div><div style="flex:1"><h3>Models &amp; Storage</h3><p class="sub">Storage location, model weights, and context lengths</p></div><button class="btn sm" data-proto><span class="ms sm">folder_open</span> Open Models Folder</button></div>
     <div class="mt"><b>Default Models Folder</b></div>
     <div class="row mt"><div class="input" style="flex:1"><span class="ms">inventory_2</span><input type="text" id="modelsFolderInput" value="~/.local/share/falcon/models" readonly aria-label="Default models folder"></div><button class="btn" data-proto><span class="ms">edit</span> Browse...</button></div>
-    <div class="row mt"><span class="ms" style="color:var(--deep)">hard_drive</span><b>Internal Storage</b><span class="meta" id="storageSummary">Storage info loads in Phase 2.</span></div>
+    <div class="row mt"><span class="ms" style="color:var(--deep)">hard_drive</span><b>Internal Storage</b><span class="meta" id="storageSummary">Storage info loads from the local models folder.</span></div>
     <div class="prog mt" id="storageBar"><i style="width:0%"></i></div>
     <div class="row" style="justify-content:space-between;margin-top:6px"><span class="meta">Models &amp; cached weights</span><span class="meta mono" id="storageTotal">No data yet</span></div>
     <div class="row mt"><span style="min-width:170px"><b>Default Context Length</b></span>
@@ -1506,7 +1503,6 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
   <div class="glass-sm card mt">
     <div class="top"><div class="icobox"><span class="ms">system_update_alt</span></div><div><h3>Updates &amp; Maintenance</h3><p class="sub">Application engine updates and release channels</p></div></div>
     <div class="row mt"><b>FALCON</b><span class="mono">v0.0.2</span><span class="meta">Update check is not wired yet.</span></div>
-    <div class="row mt" style="justify-content:space-between"><div><b>Automatic Updates</b><div class="meta">Download and install updates in the background</div></div><button class="switch" role="switch" aria-checked="true" aria-label="Automatic Updates"></button></div>
     <div class="row mt"><button class="btn" data-proto><span class="ms">sync</span> Check for Updates Now</button></div>
   </div>
 </section>
@@ -1554,12 +1550,12 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
 <script>
 /* Clean up wiring points for Activity and Settings. Every FalconData call
    is guarded: if the layer is absent or not connected, the honest empty
-   states above stay untouched. Phase 2 fills these values live. */
+   states above stay untouched. The data layer fills these values live. */
 (function(){
   "use strict";
   function setText(id, txt){ var el = document.getElementById(id); if(el) el.textContent = txt; }
   /* The data layer returns snake_case fields; accept camelCase too so
-     either spelling fills the values in Phase 2. */
+     either spelling fills the values. */
   function pick(o, snake, camel){ if(!o) return null; return o[snake] != null ? o[snake] : o[camel]; }
   function fmtBytes(n){
     if(n == null) return "";
@@ -1732,7 +1728,6 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     <div class="row mt"><span class="meta" style="flex:1">Arguments (args)</span><button class="btn sm" data-proto><span class="ms sm">add</span> Add Arg</button></div>
     <div class="row mt" id="mcpArgList"></div>
     <div class="row mt"><span class="meta" style="flex:1">Environment Variables (env)</span><span class="chip">0 set</span><span class="ms sm" style="color:var(--muted)">expand_more</span></div>
-    <div class="row mt" style="justify-content:space-between"><div><b>Auto-connect on launch</b><div class="meta">Spawn and bridge process whenever Falcon launches</div></div><button class="switch" role="switch" aria-checked="true" aria-label="Auto-connect on launch"></button></div>
     <p class="sub" style="color:var(--green)"><span class="ms sm">check_circle</span> Falcon will automatically exchange scene data and commands with the connected application.</p>
 
     <div class="glass-sm card mt">
@@ -1815,7 +1810,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     toasts.appendChild(t);
     setTimeout(function(){ t.style.opacity = '0'; t.style.transition = 'opacity .3s'; setTimeout(function(){ t.remove(); }, 320); }, 3400);
   }
-  function protoToast(){ toast('Not connected', 'Not connected yet - backend wiring lands in Phase 2.', 'science'); }
+  function protoToast(){ toast('Not implemented yet', 'This is not built yet.', 'science'); }
   function copyToast(){ toast('Copied to clipboard', '', 'check_circle'); }
   function copyText(txt){
     if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(txt).then(copyToast, copyToast); }
@@ -1955,12 +1950,9 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     });
   });
 
-  /* Toggle switches */
-  document.querySelectorAll('.switch').forEach(function(sw){
-    sw.addEventListener('click', function(){
-      sw.setAttribute('aria-checked', sw.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
-    });
-  });
+  /* No generic switch handler: a switch only exists when it controls
+     something real (the terminal auto-run switch wires itself in
+     terminal.js). A bare aria-checked flip would lie about state. */
 
   /* Radio rows in download modal */
   document.querySelectorAll('.radio-row').forEach(function(r){
@@ -2063,18 +2055,81 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     var bulkCount = document.querySelectorAll('.conv-chk:checked').length;
     closeModal(confirmModal);
     if(kind === 'delete-conv'){
-      var tr = btn.closest('tr'); if(tr) tr.remove();
-      updateConvCounts();
+      var tr = btn.closest('tr');
+      var cid = tr ? tr.getAttribute('data-conv-id') : '';
+      if(!cid || !window.FalconData || !window.FalconData.conversations || typeof window.FalconData.conversations.delete !== 'function'){
+        toast('Delete failed', 'Conversation delete is not available in this build.', 'error');
+        confirmState = null;
+        return;
+      }
+      window.FalconData.conversations.delete([cid]).then(function(deleted){
+        if(deleted && deleted.indexOf(cid) !== -1){
+          if(tr) tr.remove();
+          updateConvCounts();
+          if(window.FalconRefresh) window.FalconRefresh();
+          toast('Conversation deleted', '\u201c' + name + '\u201d was removed from your history.', 'check_circle');
+        } else {
+          toast('Delete failed', '\u201c' + name + '\u201d is still on disk.', 'error');
+        }
+      }).catch(function(err){
+        toast('Delete failed', err && err.message ? err.message : String(err), 'error');
+      });
+      confirmState = null;
+      return;
     } else if(kind === 'delete-conv-bulk'){
-      document.querySelectorAll('.conv-chk:checked').forEach(function(c){ var r = c.closest('tr'); if(r) r.remove(); });
-      updateConvCounts();
+      var ids = [];
+      document.querySelectorAll('.conv-chk:checked').forEach(function(c){ var r = c.closest('tr'); var id = r ? r.getAttribute('data-conv-id') : ''; if(id) ids.push(id); });
+      if(!ids.length || !window.FalconData || !window.FalconData.conversations || typeof window.FalconData.conversations.delete !== 'function'){
+        toast('Delete failed', 'Conversation delete is not available in this build.', 'error');
+        confirmState = null;
+        return;
+      }
+      window.FalconData.conversations.delete(ids).then(function(deleted){
+        deleted = deleted || [];
+        document.querySelectorAll('.conv-chk:checked').forEach(function(c){ var r = c.closest('tr'); var id = r ? r.getAttribute('data-conv-id') : ''; if(r && id && deleted.indexOf(id) !== -1) r.remove(); });
+        updateConvCounts();
+        if(window.FalconRefresh) window.FalconRefresh();
+        if(deleted.length === ids.length) toast('Conversations deleted', deleted.length + ' selected conversation(s) were removed.', 'check_circle');
+        else toast('Delete incomplete', deleted.length + ' of ' + ids.length + ' selected conversation(s) were removed.', 'error');
+      }).catch(function(err){
+        toast('Delete failed', err && err.message ? err.message : String(err), 'error');
+      });
+      confirmState = null;
+      return;
     } else if(kind === 'clear-history'){
-      document.querySelectorAll('#convTable tbody tr').forEach(function(r){ r.remove(); });
-      updateConvCounts();
-      var railList = document.getElementById('railConvList');
-      if(railList){ railList.innerHTML = '<div class="meta" id="railEmptyState" style="padding:10px 4px">No conversations yet</div>'; }
+      if(!window.FalconData || !window.FalconData.conversations || typeof window.FalconData.conversations.clearAll !== 'function'){
+        toast('Clear failed', 'History clearing is not available in this build.', 'error');
+        confirmState = null;
+        return;
+      }
+      window.FalconData.conversations.clearAll().then(function(deleted){
+        var n = (deleted || []).length;
+        document.querySelectorAll('#convTable tbody tr').forEach(function(r){ r.remove(); });
+        updateConvCounts();
+        if(window.FalconRefresh) window.FalconRefresh();
+        toast('History cleared', n + (n === 1 ? ' conversation was removed.' : ' conversations were removed.'), 'check_circle');
+      }).catch(function(err){
+        toast('Clear failed', err && err.message ? err.message : String(err), 'error');
+      });
+      confirmState = null;
+      return;
     } else if(kind === 'delete-model'){
-      var card = btn.closest('.card'); if(card) card.remove();
+      var card = btn.closest('.card');
+      if(!window.FalconData || !window.FalconData.models || typeof window.FalconData.models.delete !== 'function'){
+        toast('Delete failed', 'Model delete is not available in this build.', 'error');
+        confirmState = null;
+        return;
+      }
+      window.FalconData.models.delete(name).then(function(){
+        if(card) card.remove();
+        loadModels();
+        if(window.FalconRefresh) window.FalconRefresh();
+        toast('Model deleted', '\u201c' + name + '\u201d was removed from local storage.', 'check_circle');
+      }).catch(function(err){
+        toast('Delete failed', err && err.message ? err.message : String(err), 'error');
+      });
+      confirmState = null;
+      return;
     } else if(kind === 'unload-model'){
       var mcard = btn.closest('.card');
       var mname = '';
@@ -2084,6 +2139,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
       }
       if(!window.FalconData || !window.FalconData.models || typeof window.FalconData.models.unload !== 'function'){
         toast('Not connected', 'Model unload is not available in this build.', 'science');
+        confirmState = null;
         return;
       }
       window.FalconData.models.unload(mname).then(function(){
@@ -2093,6 +2149,8 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
       }).catch(function(err){
         toast('Unload failed', err && err.message ? err.message : String(err), 'error');
       });
+      confirmState = null;
+      return;
     } else if(kind === 'stop-engine'){
       var ecard = btn.closest('.card');
       if(ecard){
@@ -2105,6 +2163,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
       var kid = kcard ? (kcard.getAttribute('data-key-id') || '') : '';
       if(!window.FalconData || !window.FalconData.apiKeys || typeof window.FalconData.apiKeys.revoke !== 'function'){
         toast('Not connected', 'Key revocation is not available in this build.', 'science');
+        confirmState = null;
         return;
       }
       window.FalconData.apiKeys.revoke(kid).then(function(){
@@ -2113,6 +2172,8 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
       }).catch(function(err){
         toast('Revoke failed', err && err.message ? err.message : String(err), 'error');
       });
+      confirmState = null;
+      return;
     } else if(kind === 'remove-arg'){
       var argChip = btn.closest('.chip'); if(argChip) argChip.remove();
     } else if(kind === 'delete-env-var'){
@@ -2173,9 +2234,9 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
   var rd = document.getElementById('revokeDismiss');
   if(rd) rd.addEventListener('click', function(){ var c = document.getElementById('revokeCard'); if(c) c.remove(); });
 
-  /* Settings save */
-  var sv = document.getElementById('saveSettings');
-  if(sv) sv.addEventListener('click', function(){ toast('Settings saved', 'Your preferences were saved on this device.', 'check_circle'); });
+  /* No Save button on this page: theme, glass and the desktop icon
+     apply and persist the moment they change, and nothing else here
+     has a setting to save. */
 
   /* Appearance: theme (Light / Tokyo Night dark) + glass mode slider.
      Both persist in localStorage; the <head> bootstrap restores them
@@ -2520,7 +2581,11 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
   document.addEventListener('scroll', function(){ if(openGlassMenu) closeGlassMenu(); }, true);
 
   /* Clean up: Conversations, Projects and Missions render from FalconData
-     when it exists, else the honest empty state. Phase 2 fills the data. */
+     when it exists, else the honest empty state. */
+  /* Snake_case from Rust, camelCase accepted too (same pick pattern
+     as the Activity renderers), and unix seconds shown as a date. */
+  function pickField(o, snake, camel){ if(!o) return null; return o[snake] != null ? o[snake] : o[camel]; }
+  function fmtUnix(s){ if(s == null || s === '' || +s === 0) return '-'; var d = new Date((+s) * 1000); if(isNaN(d.getTime())) return '-'; return d.toLocaleDateString(); }
   var convData = [], projData = [], missionData = [];
   function updateConvEmpty(){
     var empty = document.getElementById('convEmpty'); if(!empty) return;
@@ -2537,8 +2602,8 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
       var star = c.starred ? ' fill' : '';
       var tokens = (c.tokens != null) ? c.tokens + ' tokens' : '-';
       var model = c.model ? esc(c.model) : '-';
-      var when = c.updatedAt ? esc(c.updatedAt) : '-';
-      html += '<tr><td><label class="chk" style="padding:0;min-height:0"><input type="checkbox" class="conv-chk" aria-label="Select conversation"></label></td><td><div class="row" style="gap:6px"><button class="icon-btn star" style="width:26px;height:26px;min-height:26px" aria-label="Star"><span class="ms sm' + star + '">star</span></button><b>' + esc(c.title || 'Untitled') + '</b></div></td><td><span class="chip">' + model + '</span></td><td><span class="mono">' + esc(tokens) + '</span></td><td class="meta">' + when + '</td><td><button class="icon-btn" data-proto aria-label="Open"><span class="ms sm">open_in_new</span></button><button class="icon-btn" data-proto aria-label="Download"><span class="ms sm">download</span></button><button class="icon-btn danger-icon" data-confirm="delete-conv" aria-label="Delete"><span class="ms sm">delete</span></button></td></tr>';
+      var when = fmtUnix(pickField(c, "updated_at", "updatedAt"));
+      html += '<tr data-conv-id="' + esc(c.id || '') + '"><td><label class="chk" style="padding:0;min-height:0"><input type="checkbox" class="conv-chk" aria-label="Select conversation"></label></td><td><div class="row" style="gap:6px"><button class="icon-btn star" style="width:26px;height:26px;min-height:26px" aria-label="Star"><span class="ms sm' + star + '">star</span></button><b>' + esc(c.title || 'Untitled') + '</b></div></td><td><span class="chip">' + model + '</span></td><td><span class="mono">' + esc(tokens) + '</span></td><td class="meta">' + when + '</td><td><button class="icon-btn" data-proto aria-label="Open"><span class="ms sm">open_in_new</span></button><button class="icon-btn" data-proto aria-label="Download"><span class="ms sm">download</span></button><button class="icon-btn danger-icon" data-confirm="delete-conv" aria-label="Delete"><span class="ms sm">delete</span></button></td></tr>';
     });
     body.innerHTML = html;
     updateConvCounts();
@@ -2714,7 +2779,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
         toast('Send failed', err || 'The backend did not answer.', 'error');
       }
       if(typeof window.FalconData.chat.sendStream === 'function'){
-        req.onDelta = function(chunk){ replyP.textContent += chunk; chatScroll.scrollTop = chatScroll.scrollHeight; };
+        req.onDelta = function(chunk){ var stick = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 40; replyP.textContent += chunk; if(stick) chatScroll.scrollTop = chatScroll.scrollHeight; };
         window.FalconData.chat.sendStream(req).then(function(){
           chatHistory.push({ role: 'assistant', content: replyP.textContent });
           renderRailConversations();
@@ -2931,7 +2996,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     pill.addEventListener('pointercancel', endDrag);
   }
 
-  /* Models page: rendered from FalconData, empty until Phase 2 fills it.
+  /* Models page: rendered from FalconData, empty until the data loads.
      Cards are built after load, so their buttons are wired here directly
      (the load-time data-proto / data-confirm pass cannot see them). */
   var modelState = { models: [], query: '', tab: 'all', typeFilter: 'all', quantFilter: 'all' };
@@ -3169,7 +3234,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
       empty.className = 'glass-sm card';
       var p = document.createElement('p');
       p.className = 'sub'; p.style.margin = '0';
-      p.textContent = 'No engines registered yet. Engine list lands in Phase 2.';
+      p.textContent = 'No engines registered yet.';
       empty.appendChild(p);
       grid.appendChild(empty);
       return;
@@ -3222,7 +3287,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     t.addEventListener('click', function(){ engineState.tab = t.getAttribute('data-engine-tab') || 'all'; renderEngines(); });
   });
   /* MCP Servers page + API Keys page: rendered from FalconData, empty
-     until Phase 2 fills it. Cards are built after load, so their buttons
+     until the data loads. Cards are built after load, so their buttons
      are wired here directly (the load-time data-proto / data-confirm
      pass cannot see them). */
   var mcpState = { servers: [], query: '', tab: 'all' };
@@ -3331,8 +3396,10 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     head.appendChild(chip);
     var meta = document.createElement('div'); meta.className = 'meta';
     var bits = [];
-    if(k.createdAt) bits.push('Created ' + k.createdAt);
-    if(k.expiresAt) bits.push('Expires ' + k.expiresAt);
+    var created = pickField(k, "created_at", "createdAt");
+    var expires = pickField(k, "expires_at", "expiresAt");
+    if(created) bits.push('Created ' + fmtUnix(created));
+    if(expires) bits.push('Expires ' + fmtUnix(expires));
     else bits.push('No Expiration');
     meta.textContent = bits.join('  ');
     head.appendChild(meta);
@@ -3697,7 +3764,7 @@ html[data-theme="dark"] .hero .eyebrow{color:#9fd4ff}
     if(sceneDirty) drawScene();
     for(var i = 0; i < hosts.length; i++) renderSurface(hosts[i]);
   }
-  document.querySelectorAll('.glass,.glass-sm,.card,.sidebar,.topbar,.rail,.modal-card,.drawer,.composer,.toast,.input,.icon-btn,.pill-model,.model-pill,.btn:not(.ghost),.send-btn,.nav-glide,.rail-glide,.seg,.seg-lens,.glass-select-trigger,.glass-menu,.glass-input,.glass-pill-btn').forEach(build);
+  document.querySelectorAll('.glass,.glass-sm,.card,.sidebar,.topbar,.rail,.modal-card,.drawer,.composer,.toast,.input,.icon-btn,.pill-model,.model-pill,.btn:not(.ghost):not(.danger-solid),.send-btn,.nav-glide,.rail-glide,.seg,.seg-lens,.glass-select-trigger,.glass-menu,.glass-input,.glass-pill-btn').forEach(build);
   renderAll();
   var queued = false;
   function schedule(){

@@ -169,6 +169,7 @@
     if (!p) return;
     p.then(function (res) {
       if (!res || !res.lines) return;
+      var added = res.lines.length;
       res.lines.forEach(function (line) {
         run.lines.push(line);
         if (line.seq > run.lastSeq) run.lastSeq = line.seq;
@@ -179,6 +180,10 @@
         if (run.timer) { clearInterval(run.timer); run.timer = null; }
         refreshHistory();
       }
+      // A quiet poll changes nothing on screen: skip both DOM
+      // rebuilds when zero new lines arrived and the run is still
+      // going. A finished run still renders once for its exit state.
+      if (added === 0 && !res.done) return;
       if (run.id === selectedRunId) renderOutput();
       renderRuns();
     }).catch(function () {});

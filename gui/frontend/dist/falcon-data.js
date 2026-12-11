@@ -3,11 +3,10 @@
 // matching Tauri command in src-tauri/src/commands.rs returns.
 // Inside the Tauri app it invokes those commands; in a plain
 // browser (no window.__TAURI__) it falls back to identical stub
-// shapes, so the page works standalone. Until Phase 2 wires the
-// commands to `falcon serve`, every call resolves a not-connected
-// result. chat.send resolves, never rejects, so UI code has one path.
+// shapes, so the page works standalone. chat.send resolves, never
+// rejects, so UI code has one path.
 (function () {
-  var NOT_CONNECTED = "Backend not connected yet. Backend wiring lands in Phase 2.";
+  var NOT_CONNECTED = "Backend not connected.";
   var MODEL_DIR = "~/.local/share/falcon/models";
 
   function invoke(name, args) {
@@ -40,7 +39,7 @@
         return call("falcon_get_status", null, {
           connected: false,
           server_url: null,
-          note: "Backend wiring lands in Phase 2",
+          note: "Backend not connected.",
         });
       },
     },
@@ -57,6 +56,11 @@
       },
       unload: function (model) {
         return call("falcon_unload_model", { model: model }, notConnected);
+      },
+      // Deletes the weights file and the registry entry for real.
+      // Rejects while the server holds the model loaded.
+      delete: function (model) {
+        return call("falcon_delete_model", { model: model }, notConnected);
       },
     },
     runtime: {
@@ -94,6 +98,14 @@
           connected: false,
           conversations: [],
         });
+      },
+      // Deletes the conversation JSON files for real. Resolves with
+      // the ids actually deleted, so the UI only removes those rows.
+      delete: function (ids) {
+        return call("falcon_delete_conversations", { ids: ids || [] }, notConnected);
+      },
+      clearAll: function () {
+        return call("falcon_clear_conversations", null, notConnected);
       },
     },
     projects: {

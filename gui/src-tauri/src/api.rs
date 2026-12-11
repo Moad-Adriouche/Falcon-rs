@@ -314,10 +314,14 @@ struct RegistryEntry {
 }
 
 fn read_registry() -> Vec<RegistryEntry> {
-    let text = match std::fs::read_to_string(registry_path()) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
+    match std::fs::read_to_string(registry_path()) {
+        Ok(t) => parse_registry(&t),
+        Err(_) => Vec::new(),
+    }
+}
+
+// Parse [[models]] blocks from registry text: name, path, format.
+fn parse_registry(text: &str) -> Vec<RegistryEntry> {
     let mut out = Vec::new();
     let mut cur: Option<RegistryEntry> = None;
     for line in text.lines() {
@@ -349,6 +353,109 @@ fn read_registry() -> Vec<RegistryEntry> {
         }
     }
     out
+}
+
+// Render entries back in the same [[models]] shape the CLI writes.
+fn render_registry(entries: &[RegistryEntry]) -> String {
+    let mut text = String::new();
+    for e in entries {
+        text.push_str("[[models]]\n");
+        text.push_str(&format!("name = \"{}\"\n", e.name));
+        text.push_str(&format!("path = \"{}\"\n", e.path));
+        text.push_str(&format!("format = \"{}\"\n", e.format));
+        text.push('\n');
+    }
+    text
+}
+
+// Rewrite registry.toml with exactly these entries (atomic rename).
+fn write_registry(entries: &[RegistryEntry]) -> Result<(), String> {
+    let path = registry_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create registry dir: {e}"))?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, render_registry(entries))
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .map_err(|e| format!("cannot save registry: {e}"))?;
+    Ok(())
+}
+
+// Expand a leading ~/ in a stored model path.
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+// Delete a model for real: refuse while the server holds it loaded,
+// then remove the weights file and its registry entry. A missing
+// file still clears the registry entry, so a stale entry is gone.
+pub fn delete_model(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("No model name given.".to_string());
+    }
+    if runtime_status().loaded_model.as_deref() == Some(name) {
+        return Err(format!(
+            "{name} is currently loaded. Unload it first, then delete it."
+        ));
+    }
+    let mut entries = read_registry();
+    let pos = entries
+        .iter()
+        .position(|e| e.name == name)
+        .ok_or_else(|| format!("{name} is not in the model registry."))?;
+    let entry = entries.remove(pos);
+    let file = expand_home(&entry.path);
+    if file.exists() {
+        std::fs::remove_file(&file)
+            .map_err(|e| format!("cannot delete {}: {e}", file.display()))?;
+    }
+    write_registry(&entries)?;
+    crate::backend::forget_model(name);
+    Ok(())
+}
+
+// Delete conversation files by id. Ids are validated like the
+// persist path does, so no id can escape the conversations dir.
+// Returns the ids actually deleted.
+pub fn delete_conversations(ids: &[String]) -> Vec<String> {
+    let dir = session::current_data_dir_or_shared().join("conversations");
+    let mut deleted = Vec::new();
+    for id in ids {
+        if !valid_conv_id(id) {
+            continue;
+        }
+        let path = dir.join(format!("{id}.json"));
+        if std::fs::remove_file(&path).is_ok() {
+            deleted.push(id.clone());
+        }
+    }
+    deleted
+}
+
+// Delete every conversation file in the current account dir.
+// Returns the ids actually deleted.
+pub fn clear_conversations() -> Vec<String> {
+    let dir = session::current_data_dir_or_shared().join("conversations");
+    let mut deleted = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if valid_conv_id(stem) && std::fs::remove_file(&path).is_ok() {
+                    deleted.push(stem.to_string());
+                }
+            }
+        }
+    }
+    deleted
 }
 
 // Quant tag from a model filename, e.g. q4_k_m, q8_0, f16.
@@ -1214,11 +1321,43 @@ mod tests {
     #[test]
     fn registry_parser_reads_models() {
         let text = "[[models]]\nname = \"a-q4_k_m\"\npath = \"/tmp/a.gguf\"\nformat = \"gguf\"\n\n[[models]]\nname = \"b\"\npath = \"/tmp/b.gguf\"\nformat = \"gguf\"\n";
-        // Parser reads from the real registry path, so test the
-        // same logic on inline text via a temp file is not possible
-        // here; instead assert the quant helper on the parsed names.
+        let parsed = parse_registry(text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "a-q4_k_m");
+        assert_eq!(parsed[0].path, "/tmp/a.gguf");
+        assert_eq!(parsed[1].name, "b");
+        // Rendered text parses back to the same entries.
+        let back = parse_registry(&render_registry(&parsed));
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].name, "a-q4_k_m");
+        assert_eq!(back[1].path, "/tmp/b.gguf");
         assert_eq!(parse_quant("a-q4_k_m"), Some("q4_k_m".to_string()));
-        assert!(text.contains("[[models]]"));
+        // Removing one entry renders without it.
+        let mut kept = parsed.clone();
+        kept.remove(0);
+        let rendered = render_registry(&kept);
+        assert!(!rendered.contains("a-q4_k_m"));
+        assert!(rendered.contains("name = \"b\""));
+        assert!(parse_registry(&rendered).len() == 1);
+    }
+
+    #[test]
+    fn conv_id_validation_blocks_traversal() {
+        assert!(valid_conv_id("abc-123_X"));
+        assert!(!valid_conv_id(""));
+        assert!(!valid_conv_id("../secret"));
+        assert!(!valid_conv_id("a/b"));
+        assert!(!valid_conv_id("a.json"));
+        assert!(!valid_conv_id("has space"));
+    }
+
+    #[test]
+    fn expand_home_handles_tilde() {
+        assert_eq!(
+            expand_home("~/models/a.gguf"),
+            home_dir().join("models/a.gguf")
+        );
+        assert_eq!(expand_home("/abs/a.gguf"), PathBuf::from("/abs/a.gguf"));
     }
 
     #[test]
