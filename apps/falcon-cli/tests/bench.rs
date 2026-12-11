@@ -3,11 +3,9 @@
 //! backend) and by a real-model smoke run; no test here loads a
 //! model.
 
-use std::process::Command;
+mod common;
 
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
+use common::falcon;
 
 fn run_output(args: &[&str]) -> std::process::Output {
     falcon()

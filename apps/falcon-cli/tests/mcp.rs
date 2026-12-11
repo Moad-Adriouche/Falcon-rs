@@ -4,6 +4,8 @@
 //! `tools/list`. The registry lives under a throwaway HOME so the
 //! real `~/.local/share/falcon` is never touched.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -58,7 +60,8 @@ impl Drop for Home {
 }
 
 fn falcon(home: &Home) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_falcon"));
+    // Isolated by default; this HOME override is the test's own.
+    let mut cmd = common::falcon();
     cmd.env("HOME", &home.dir);
     cmd
 }

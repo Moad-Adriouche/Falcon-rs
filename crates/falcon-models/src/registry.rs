@@ -1,8 +1,9 @@
 //! The model registry: which model files FALCON knows about.
 //! Persisted as TOML under the FALCON data dir. It stores metadata
-//! only (name, path, format) - never model weights, never state:
-//! a loaded model is not loaded anymore after a restart, so state
-//! is runtime-only and comes back as Registered.
+//! only (name, path, format, and the pull source when known) -
+//! never model weights, never state: a loaded model is not loaded
+//! anymore after a restart, so state is runtime-only and comes
+//! back as Registered.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,6 +26,12 @@ struct StoredRecord {
     name: String,
     path: PathBuf,
     format: String,
+    /// Where `falcon pull` got the file: `owner/repo/file.gguf`.
+    /// Absent in registry files written before v0.0.3 and for
+    /// local files, so it defaults to `None` on load and is not
+    /// written back when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +54,10 @@ pub struct RegisteredModel {
     pub name: String,
     pub path: PathBuf,
     pub format: ModelFormat,
+    /// Pull source (`owner/repo/file.gguf`) when the model came
+    /// from `falcon pull`; `None` for local files and for models
+    /// pulled before the source was recorded.
+    pub source: Option<String>,
 }
 
 impl ModelRegistry {
@@ -100,6 +111,7 @@ impl ModelRegistry {
                     name: name.clone(),
                     path,
                     format,
+                    source: None,
                 },
             );
             added.push(name);
@@ -130,9 +142,27 @@ impl ModelRegistry {
                 name: name.clone(),
                 path: path.to_path_buf(),
                 format,
+                source: None,
             },
         );
         Ok(name)
+    }
+
+    /// Record where a model was pulled from, so update checks
+    /// know what to compare against. Works on a record that
+    /// already exists (a re-pull with `--force`); an unknown name
+    /// is an error.
+    pub fn set_source(&mut self, name: &str, source: &str) -> Result<()> {
+        let record = self.records.get_mut(name).ok_or_else(|| {
+            FalconError::Internal(format!("unknown model '{name}': cannot record its source"))
+        })?;
+        record.source = Some(source.to_string());
+        Ok(())
+    }
+
+    /// Every record, by name.
+    pub fn all(&self) -> impl Iterator<Item = &RegisteredModel> {
+        self.records.values()
     }
 
     /// Remove a record by name. Returns it, or `None`.
@@ -177,6 +207,7 @@ impl ModelRegistry {
                     name: r.name.clone(),
                     path: r.path.clone(),
                     format: r.format.to_string(),
+                    source: r.source.clone(),
                 })
                 .collect(),
         };
@@ -230,6 +261,7 @@ impl ModelRegistry {
                     name: record.name,
                     path: record.path,
                     format,
+                    source: record.source,
                 },
             );
         }
@@ -303,6 +335,55 @@ mod tests {
         let loaded = ModelRegistry::load(&file).unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(loaded.contains("one"));
+    }
+
+    #[test]
+    fn source_round_trips_through_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let mut registry = ModelRegistry::new();
+        registry.register(&path).unwrap();
+        registry.set_source("one", "owner/repo/one.gguf").unwrap();
+        let file = dir.path().join("registry.toml");
+        registry.save(&file).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains(r#"source = "owner/repo/one.gguf""#),
+            "registry file:\n{text}"
+        );
+        let loaded = ModelRegistry::load(&file).unwrap();
+        assert_eq!(
+            loaded.get("one").unwrap().source.as_deref(),
+            Some("owner/repo/one.gguf")
+        );
+    }
+
+    #[test]
+    fn old_registry_without_source_still_loads() {
+        // The pre-v0.0.3 format: name, path, format, no source.
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let file = dir.path().join("registry.toml");
+        fs::write(
+            &file,
+            format!(
+                "[[models]]\nname = \"one\"\npath = \"{}\"\nformat = \"gguf\"\n",
+                path.display()
+            ),
+        )
+        .unwrap();
+        let loaded = ModelRegistry::load(&file).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("one").unwrap().source, None);
+        // Saving it back does not invent a source.
+        loaded.save(&file).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("source"));
+    }
+
+    #[test]
+    fn set_source_on_an_unknown_model_is_an_error() {
+        let mut registry = ModelRegistry::new();
+        assert!(registry.set_source("nope", "owner/repo/nope.gguf").is_err());
     }
 
     #[test]

@@ -300,6 +300,11 @@ enum Commands {
         /// Bind port. Overrides the config file.
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
+        /// Server-wide sampling defaults for requests that do
+        /// not set their own. Each flag overrides the matching
+        /// `[api.sampling]` config value for this run.
+        #[command(flatten)]
+        sampling: ServeSamplingArgs,
     },
 
     /// Show what a running server holds: loaded model, queue,
@@ -441,9 +446,10 @@ enum Commands {
         action: ConfigCommands,
     },
 
-    /// Check for a newer FALCON release. Reports only what can
-    /// actually be determined; a check that cannot reach the
-    /// release list says so instead of claiming "up to date".
+    /// Check for a newer FALCON release and for model updates.
+    /// Reports only what can actually be determined; a check
+    /// that cannot reach the release list or Hugging Face says
+    /// so instead of claiming "up to date".
     CheckUpdates,
 
     /// Manage API keys for the server's admin endpoints. Keys
@@ -555,6 +561,35 @@ impl SamplingArgs {
                 .unwrap_or(8),
         )
     }
+}
+
+/// Sampling defaults for `falcon serve`, same flags as
+/// `run`/`chat`. Every field is optional: a flag wins, then
+/// `[api.sampling]` in the config, then the built-in default.
+/// A request that sets its own sampling still wins over both.
+#[derive(Debug, Args)]
+struct ServeSamplingArgs {
+    /// Default max tokens to generate.
+    #[arg(long)]
+    max_tokens: Option<u32>,
+    /// Default sampling temperature (0 = greedy).
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Default top-k filtering (0 disables it).
+    #[arg(long)]
+    top_k: Option<i32>,
+    /// Default top-p (nucleus) filtering, (0.0, 1.0].
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// Default repeat penalty (1.0 disables it).
+    #[arg(long)]
+    repeat_penalty: Option<f32>,
+    /// Default sampler seed for repeatable runs.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Default min-p filtering, 0.0-1.0. 0.0 disables it.
+    #[arg(long, value_parser = parse_min_p)]
+    min_p: Option<f32>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -987,7 +1022,11 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Models { action }) => models(cli.config.as_deref(), action),
         Some(Commands::Memory { action }) => memory(cli.config.as_deref(), action),
         Some(Commands::Scheduler { action }) => scheduler(cli.config.as_deref(), action),
-        Some(Commands::Serve { host, port }) => serve(cli.config.as_deref(), host, port),
+        Some(Commands::Serve {
+            host,
+            port,
+            sampling,
+        }) => serve(cli.config.as_deref(), host, port, sampling),
         Some(Commands::Ps { json }) => ps(cli.config.as_deref(), json),
         Some(Commands::Remote { action }) => remote(cli.config.as_deref(), action),
         Some(Commands::Restart { model, all }) => {
@@ -1077,7 +1116,7 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Mcp { action }) => mcp(action),
         Some(Commands::Completions { shell }) => completions(shell),
         Some(Commands::Config { action }) => config_cmd(cli.config.as_deref(), action),
-        Some(Commands::CheckUpdates) => check_updates(),
+        Some(Commands::CheckUpdates) => check_updates(cli.config.as_deref()),
         Some(Commands::Apikeys { action }) => apikeys(action),
         None => {
             // No subcommand: show help, as `falcon --help` does.
@@ -2302,6 +2341,9 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
                     format!("{:?}", record.state).to_lowercase()
                 );
                 println!("    {}", record.path.display());
+                if let Some(source) = &record.source {
+                    println!("    source: {source}");
+                }
                 if let Some(meta) = &meta {
                     println!(
                         "    quant: {}, arch: {}",
@@ -2349,6 +2391,11 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
                 Some(n) => println!("  layers:       {n}"),
                 None => println!("  layers:       unknown"),
             }
+            let source = manager
+                .records()
+                .get(&meta.name)
+                .and_then(|r| r.source.as_deref());
+            println!("  source:       {}", source.unwrap_or("not recorded"));
             Ok(())
         }
         ModelCommands::Load {
@@ -2379,9 +2426,29 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
         }
         ModelCommands::Unload { model } => {
             let name = resolve_model_name(&manager, &config.model_dir, &model)?;
-            manager.unload(&name)?;
-            println!("unloaded '{name}'.");
-            Ok(())
+            // Loaded in this process: unload it here. A one-shot
+            // CLI normally holds nothing, so this is the rare path.
+            if manager.state(&name) == Some(falcon_models::ModelState::Loaded) {
+                manager.unload(&name)?;
+                println!("unloaded '{name}'.");
+                return Ok(());
+            }
+            // The usual case: a running server holds the model
+            // and this process never loaded it. Say that plainly
+            // instead of leaking the state machine (BUG-15), and
+            // name the command that actually unloads it.
+            let client = server::ServerClient::from_config(&config);
+            if server::server_holds_model(&client, &name)? {
+                return Err(FalconError::InvalidRequest(format!(
+                    "cannot unload model '{name}' from here: a running server holds it loaded. \
+                     Unload it on the server with `falcon remote unload`, or stop the server."
+                )));
+            }
+            Err(FalconError::InvalidRequest(format!(
+                "model '{name}' is not loaded: nothing to unload in this process, \
+                 and no running server holds it. Load it with `falcon load {name}`, \
+                 or on a server with `falcon remote load {name}`."
+            )))
         }
         ModelCommands::Remove { model } => {
             let name = resolve_model_name(&manager, &config.model_dir, &model)?;
@@ -2509,10 +2576,16 @@ fn pull(
     })?;
     eprintln!();
     let name = manager.register(&path)?;
+    // Record where it came from, so `check-updates` can compare
+    // against Hugging Face later. The stored form is the pull
+    // spec itself, ready to re-run.
+    let source = format!("{repo}/{file_name}");
+    manager.set_source(&name, &source)?;
     manager.registry().save(&registry_path)?;
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     println!("pulled '{name}' ({})", falcon_hardware::format_bytes(size));
-    println!("  path: {}", path.display());
+    println!("  path:   {}", path.display());
+    println!("  source: {source}");
     println!("registered '{name}'; see it with `falcon list`.");
     Ok(())
 }
@@ -3150,6 +3223,7 @@ fn serve(
     config_path: Option<&std::path::Path>,
     host: Option<String>,
     port: Option<u16>,
+    sampling: ServeSamplingArgs,
 ) -> Result<()> {
     let mut config = load_config(config_path)?;
     if let Some(host) = host {
@@ -3157,6 +3231,29 @@ fn serve(
     }
     if let Some(port) = port {
         config.api.port = port;
+    }
+    // Sampling flags override [api.sampling] field by field;
+    // unset flags keep the config value.
+    if sampling.temperature.is_some() {
+        config.api.sampling.temperature = sampling.temperature;
+    }
+    if sampling.top_k.is_some() {
+        config.api.sampling.top_k = sampling.top_k;
+    }
+    if sampling.top_p.is_some() {
+        config.api.sampling.top_p = sampling.top_p;
+    }
+    if sampling.min_p.is_some() {
+        config.api.sampling.min_p = sampling.min_p;
+    }
+    if sampling.repeat_penalty.is_some() {
+        config.api.sampling.repeat_penalty = sampling.repeat_penalty;
+    }
+    if sampling.seed.is_some() {
+        config.api.sampling.seed = sampling.seed;
+    }
+    if sampling.max_tokens.is_some() {
+        config.api.sampling.max_tokens = sampling.max_tokens;
     }
     config.validate(None)?;
     init_logging(&config.logging.level)?;
@@ -3590,7 +3687,7 @@ fn parse_model_state(name: &str) -> Result<falcon_models::ModelState> {
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/Moad-Adriouche/Falcon-rs/releases/latest";
 
-fn check_updates() -> Result<()> {
+fn check_updates(config_path: Option<&std::path::Path>) -> Result<()> {
     let installed = env!("CARGO_PKG_VERSION");
     println!("falcon {installed} (installed)");
     println!();
@@ -3616,12 +3713,87 @@ fn check_updates() -> Result<()> {
             println!("latest release: cannot determine ({why})");
         }
     }
-    // The registry stores only name, path and format: it never
-    // records where a model came from, so no local model can be
-    // compared against Hugging Face. Nothing is guessed here.
-    println!(
-        "model updates: cannot determine (the registry does not record a model's Hugging Face source)"
-    );
+    println!();
+    check_model_updates(config_path)
+}
+
+/// Per-model update check. Models pulled since v0.0.3 carry
+/// their source in the registry, so the remote file size can
+/// be compared with the local one (one HEAD request, no
+/// download). Size is the only signal checked: same size is
+/// reported as same size, never as proof the bytes are
+/// identical. Models without a recorded source say so and how
+/// to record one. Nothing is guessed.
+fn check_model_updates(config_path: Option<&std::path::Path>) -> Result<()> {
+    use falcon_models::pull::{parse_pull_spec, remote_file_size};
+    use falcon_models::{ModelRegistry, default_registry_path};
+
+    let config = load_config(config_path)?;
+    let mut registry = ModelRegistry::load(&default_registry_path())?;
+    // Files in the model dir that were never registered still
+    // get a line: they have no recorded source by definition.
+    registry.discover(&config.model_dir)?;
+    if registry.is_empty() {
+        println!(
+            "model updates: no models registered; get one with `falcon pull owner/repo/file.gguf`"
+        );
+        return Ok(());
+    }
+    // Same seams as `falcon pull`: HF_TOKEN for gated repos,
+    // FALCON_HF_BASE_URL for tests.
+    let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.is_empty());
+    let base_url = std::env::var("FALCON_HF_BASE_URL").ok();
+    println!("model updates:");
+    for record in registry.all() {
+        let Some(source) = &record.source else {
+            println!(
+                "  {}: no recorded source (pulled before v0.0.3, or added as a local file); \
+                 re-pull with `falcon pull owner/repo/file.gguf` to record one",
+                record.name
+            );
+            continue;
+        };
+        println!("  {}: source {source}", record.name);
+        let local_size = std::fs::metadata(&record.path).map(|m| m.len()).ok();
+        let checked = parse_pull_spec(source, None)
+            .map_err(|e| e.to_string())
+            .and_then(|(repo, file)| {
+                remote_file_size(&repo, &file, token.as_deref(), base_url.as_deref())
+            });
+        match (checked, local_size) {
+            (Ok(Some(remote)), Some(local)) if remote == local => {
+                println!(
+                    "    remote size {} matches the local file (size check only, bytes not compared)",
+                    falcon_hardware::format_bytes(remote)
+                );
+            }
+            (Ok(Some(remote)), Some(local)) => {
+                println!(
+                    "    remote size {} differs from the local {}: update with `falcon pull {source} --force`",
+                    falcon_hardware::format_bytes(remote),
+                    falcon_hardware::format_bytes(local)
+                );
+            }
+            (Ok(Some(remote)), None) => {
+                println!(
+                    "    remote size {}; local file size unknown, update with `falcon pull {source} --force`",
+                    falcon_hardware::format_bytes(remote)
+                );
+            }
+            (Ok(None), _) => {
+                println!(
+                    "    network check done, but the server reported no size; \
+                     to update anyway: `falcon pull {source} --force`"
+                );
+            }
+            (Err(why), _) => {
+                println!(
+                    "    network check failed ({why}); not verified. \
+                     To update anyway: `falcon pull {source} --force`"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3919,6 +4091,55 @@ mod sampling_tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn serve_parses_sampling_flags() {
+        let cli = Cli::try_parse_from([
+            "falcon",
+            "serve",
+            "--port",
+            "9090",
+            "--temperature",
+            "0.2",
+            "--top-k",
+            "20",
+            "--top-p",
+            "0.95",
+            "--min-p",
+            "0.05",
+            "--repeat-penalty",
+            "1.05",
+            "--seed",
+            "7",
+            "--max-tokens",
+            "256",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Serve { port, sampling, .. }) => {
+                assert_eq!(port, Some(9090));
+                assert_eq!(sampling.temperature, Some(0.2));
+                assert_eq!(sampling.top_k, Some(20));
+                assert_eq!(sampling.top_p, Some(0.95));
+                assert_eq!(sampling.min_p, Some(0.05));
+                assert_eq!(sampling.repeat_penalty, Some(1.05));
+                assert_eq!(sampling.seed, Some(7));
+                assert_eq!(sampling.max_tokens, Some(256));
+            }
+            _ => panic!("expected Serve"),
+        }
+        // No flags: every field stays unset, config decides.
+        let cli = Cli::try_parse_from(["falcon", "serve"]).unwrap();
+        match cli.command {
+            Some(Commands::Serve { sampling, .. }) => {
+                assert_eq!(sampling.temperature, None);
+                assert_eq!(sampling.max_tokens, None);
+            }
+            _ => panic!("expected Serve"),
+        }
+        // Out-of-range min-p is rejected at parse time.
+        assert!(Cli::try_parse_from(["falcon", "serve", "--min-p", "1.5"]).is_err());
     }
 
     #[test]

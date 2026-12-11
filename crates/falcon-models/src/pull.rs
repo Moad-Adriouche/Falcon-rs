@@ -241,6 +241,57 @@ pub fn download(req: PullRequest<'_>) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Size of a file on Hugging Face, without downloading it: one
+/// HEAD request to the resolve URL. `Ok(Some(bytes))` when the
+/// server reports a size, `Ok(None)` when it does not, `Err`
+/// with a short reason when the check itself fails. Used by
+/// `falcon check-updates` to compare against the local file.
+pub fn remote_file_size(
+    repo: &str,
+    file: &str,
+    token: Option<&str>,
+    base_url: Option<&str>,
+) -> std::result::Result<Option<u64>, String> {
+    let base = base_url.unwrap_or(DEFAULT_BASE_URL);
+    let url = format!("{base}/{repo}/resolve/main/{file}");
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .into();
+    let mut request = agent
+        .head(&url)
+        .header("User-Agent", "falcon/0.1.0")
+        .header("Accept-Encoding", "identity");
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = request.call().map_err(|e| match e {
+        ureq::Error::StatusCode(404) => {
+            format!("not found on Hugging Face: '{repo}/{file}' (HTTP 404)")
+        }
+        ureq::Error::StatusCode(code @ (401 | 403)) => format!(
+            "Hugging Face refused access to '{repo}/{file}' (HTTP {code}): the repo may be gated, set HF_TOKEN"
+        ),
+        ureq::Error::StatusCode(code) => format!("size check failed (HTTP {code})"),
+        other => format!("size check failed: {other}"),
+    })?;
+    // Hugging Face reports the real file size in x-linked-size;
+    // Content-Length is the fallback (it is the CDN size after
+    // the redirect, which is the same file).
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    Ok(header("x-linked-size").or_else(|| header("content-length")))
+}
+
 /// The HTTP client for one pull.
 /// Trust the platform's certificate store, not only Mozilla's
 /// roots: on a normal machine that is the system store, and in
@@ -863,6 +914,36 @@ mod tests {
                 .any(|h| h.to_ascii_lowercase().starts_with("range:")),
             "headers seen: {seen:?}"
         );
+        server.handle.join().unwrap();
+    }
+
+    #[test]
+    fn remote_file_size_reads_the_head_response() {
+        // x-linked-size wins over Content-Length, as on HF.
+        let server = serve(vec![(
+            200,
+            vec![
+                ("Content-Length".to_string(), "12".to_string()),
+                ("x-linked-size".to_string(), "491400032".to_string()),
+            ],
+            Vec::new(),
+        )]);
+        let base = format!("http://{}", server.addr);
+        let size = remote_file_size("owner/repo", "model.gguf", None, Some(&base)).unwrap();
+        assert_eq!(size, Some(491400032));
+        server.handle.join().unwrap();
+    }
+
+    #[test]
+    fn remote_file_size_404_is_an_error_not_a_size() {
+        let server = serve(vec![(
+            404,
+            vec![("Content-Length".to_string(), "0".to_string())],
+            Vec::new(),
+        )]);
+        let base = format!("http://{}", server.addr);
+        let err = remote_file_size("owner/repo", "model.gguf", None, Some(&base)).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
         server.handle.join().unwrap();
     }
 

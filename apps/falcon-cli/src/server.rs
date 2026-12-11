@@ -16,8 +16,11 @@ use serde_json::Value;
 
 /// Connect timeout for every request.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Read timeout for model loads, which take seconds.
-const LOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Read timeout for model loads. A large model on a slow disk
+/// can take minutes to load; giving up early only misleads,
+/// because the server keeps loading after the client leaves.
+/// Ten minutes is generous without hanging forever.
+const LOAD_READ_TIMEOUT: Duration = Duration::from_secs(600);
 /// Read timeout for the fast read endpoints.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -41,6 +44,7 @@ impl ServerClient {
     pub fn new(base_url: String, token: Option<String>) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(READ_TIMEOUT))
             .timeout_recv_body(Some(READ_TIMEOUT))
             .http_status_as_error(false)
             .build()
@@ -82,7 +86,12 @@ impl ServerClient {
         self.read_json(&mut response, &url)
     }
 
-    fn post(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value> {
+    /// POST with a long read timeout. `action` names what the
+    /// server is doing ("load", "unload") for the timeout
+    /// message: the server keeps working after the client gives
+    /// up, so the message must say that instead of looking like
+    /// a failed load.
+    fn post(&self, path: &str, body: &Value, timeout: Duration, action: &str) -> Result<Value> {
         let token = self.require_token()?.to_string();
         let url = format!("{}{path}", self.base_url);
         let body_text = serde_json::to_string(body)
@@ -92,11 +101,24 @@ impl ServerClient {
             .post(&url)
             .header("Authorization", format!("Bearer {token}"))
             .config()
+            // The response headers only arrive once the load is
+            // done, so both waits need the long timeout.
+            .timeout_recv_response(Some(timeout))
             .timeout_recv_body(Some(timeout))
             .build()
             .content_type("application/json")
             .send(body_text)
-            .map_err(|e| self.map_error(e, &url))?;
+            .map_err(|e| match e {
+                ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => {
+                    self.map_error(e, &url)
+                }
+                ureq::Error::Timeout(_) => FalconError::Internal(format!(
+                    "timed out after {}s waiting for the server to {action} the model; \
+                     the server may still be working on it, check with `falcon ps`",
+                    timeout.as_secs()
+                )),
+                other => self.map_error(other, &url),
+            })?;
         self.read_json(&mut response, &url)
     }
 
@@ -163,6 +185,7 @@ impl ServerClient {
             "/models/load",
             &serde_json::json!({ "model": name_or_path }),
             LOAD_READ_TIMEOUT,
+            "load",
         )
     }
 
@@ -172,6 +195,7 @@ impl ServerClient {
             "/models/unload",
             &serde_json::json!({ "model": name }),
             LOAD_READ_TIMEOUT,
+            "unload",
         )
     }
 }
@@ -339,6 +363,45 @@ mod tests {
         let client = ServerClient::new(base, Some("secret".to_string()));
         let out = client.load_model("qwen").unwrap();
         assert_eq!(out["state"], "loaded");
+    }
+
+    #[test]
+    fn load_timeout_is_long_enough_for_slow_disks() {
+        // 30s gave up on loads that then succeeded (BUG-16).
+        assert!(LOAD_READ_TIMEOUT >= Duration::from_secs(600));
+    }
+
+    #[test]
+    fn load_timeout_says_the_server_may_still_be_loading() {
+        // A stub that accepts, then waits before answering.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_secs(2));
+                let body = r#"{"state":"loaded"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let client = ServerClient::new(format!("http://{addr}"), Some("secret".to_string()));
+        let err = client
+            .post(
+                "/models/load",
+                &serde_json::json!({ "model": "qwen" }),
+                Duration::from_millis(200),
+                "load",
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("may still be working"), "{text}");
+        assert!(text.contains("falcon ps"), "{text}");
     }
 
     #[test]

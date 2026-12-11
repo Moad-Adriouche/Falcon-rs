@@ -4,16 +4,16 @@
 //! with piped stdin against the Qwen model; they skip when the
 //! model file is not there.
 
+mod common;
+
+use common::falcon;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
 
 /// The Qwen model for the real-model tests. `FALCON_TEST_MODEL`
 /// overrides it; otherwise the usual model-dir location under

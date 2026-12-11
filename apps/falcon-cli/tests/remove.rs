@@ -6,12 +6,12 @@
 //! under the real HOME. Help and unknown-name checks need no model
 //! file and run by default.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
 
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
+use common::falcon;
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
 fn run(home: &Path, args: &[&str]) -> Output {
     falcon()
@@ -240,5 +240,41 @@ fn rm_real_model_removes_file_entry_and_listing() {
         stderr(&out)
     );
 
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unload_of_a_server_held_model_says_so() {
+    let home = temp_home("unload-held");
+    dummy_model(&home);
+    let port = stub_runtime_server(Some("dummy"));
+    write_api_config(&home, port);
+    let out = run(&home, &["unload", "dummy"]);
+    assert!(!out.status.success(), "unload should refuse");
+    let text = stderr(&out);
+    assert!(text.contains("running server holds it"), "stderr: {text}");
+    assert!(text.contains("falcon remote unload"), "stderr: {text}");
+    assert!(
+        !text.contains("invalid lifecycle transition"),
+        "state machine leaked: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unload_with_nothing_loaded_is_a_clear_message() {
+    let home = temp_home("unload-none");
+    dummy_model(&home);
+    // No server: point the config at a closed port.
+    write_api_config(&home, closed_port());
+    let out = run(&home, &["unload", "dummy"]);
+    assert!(!out.status.success(), "unload should fail");
+    let text = stderr(&out);
+    assert!(text.contains("is not loaded"), "stderr: {text}");
+    assert!(text.contains("falcon load dummy"), "stderr: {text}");
+    assert!(
+        !text.contains("invalid lifecycle transition"),
+        "state machine leaked: {text}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -4,13 +4,13 @@
 //! `FALCON_TEST_MODEL`, else the default model dir) and skip
 //! with a notice when it is not.
 
+mod common;
+
+use common::falcon;
+
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
+use std::process::Stdio;
 
 fn test_model() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("FALCON_TEST_MODEL") {
@@ -186,10 +186,12 @@ fn missing_user_file_fails_before_any_model_load() {
 }
 
 /// Run the real model once and return stdout. Skips (passes with
-/// a notice) when the test model is absent.
+/// a notice) when the test model is absent. The spawn goes
+/// through the shared helper, so HOME is a throwaway dir and
+/// the run record lands there, never in the live history.
 fn generate(args: &[String], stdin_text: Option<&str>) -> Option<String> {
     let model = test_model()?;
-    let mut cmd = falcon();
+    let (mut cmd, home) = common::falcon_with_home();
     cmd.arg("run")
         .arg("--model")
         .arg(&model)
@@ -219,6 +221,15 @@ fn generate(args: &[String], stdin_text: Option<&str>) -> Option<String> {
         out.status.success(),
         "falcon run {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // Guard: the run record must be under the throwaway HOME.
+    // This is the check that keeps test runs out of the live
+    // runs.jsonl.
+    let runs = home.join(".local/share/falcon/runs.jsonl");
+    assert!(
+        runs.exists(),
+        "run history did not land under the throwaway HOME: {}",
+        runs.display()
     );
     Some(String::from_utf8(out.stdout).expect("falcon output is UTF-8"))
 }

@@ -1,11 +1,9 @@
 //! Alias commands parse (D-15). Runs the built `falcon` binary
 //! with `--help` so nothing loads a model or touches the API.
 
-use std::process::Command;
+mod common;
 
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
+use common::falcon;
 
 fn help_output(args: &[&str]) -> String {
     let out = falcon()

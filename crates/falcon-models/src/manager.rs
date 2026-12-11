@@ -58,6 +58,9 @@ pub struct ModelRecord {
     pub name: String,
     pub path: PathBuf,
     pub state: ModelState,
+    /// Pull source (`owner/repo/file.gguf`) when known; mirrors
+    /// the registry entry. `None` for local files.
+    pub source: Option<String>,
     /// The error that put the record in `Failed`, if any.
     pub last_error: Option<String>,
 }
@@ -108,6 +111,7 @@ impl ModelManager {
                         name,
                         path: stored.path.clone(),
                         state: ModelState::Registered,
+                        source: stored.source.clone(),
                         last_error: None,
                     },
                 )
@@ -154,6 +158,7 @@ impl ModelManager {
                         name: name.clone(),
                         path: stored.path.clone(),
                         state: ModelState::Discovered,
+                        source: stored.source.clone(),
                         last_error: None,
                     },
                 );
@@ -203,10 +208,22 @@ impl ModelManager {
                 name: name.clone(),
                 path: stored.path.clone(),
                 state: ModelState::Registered,
+                source: stored.source.clone(),
                 last_error: None,
             },
         );
         Ok(name)
+    }
+
+    /// Record where a model was pulled from (`owner/repo/file.gguf`).
+    /// Updates the registry entry and the live record, so the
+    /// caller only has to save the registry afterwards.
+    pub fn set_source(&mut self, name: &str, source: &str) -> Result<()> {
+        self.registry.set_source(name, source)?;
+        if let Some(record) = self.records.get_mut(name) {
+            record.source = Some(source.to_string());
+        }
+        Ok(())
     }
 
     /// Remove a record. Refused while the model is loaded or in

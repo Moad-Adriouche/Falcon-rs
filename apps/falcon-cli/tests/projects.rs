@@ -6,15 +6,19 @@
 //! the Qwen 0.5B model and checks the chat is filed under the
 //! project.
 
-use std::process::Command;
+mod common;
+
+use common::falcon;
 
 use serde_json::json;
 
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
-
 fn qwen_path() -> String {
+    // Read-only model lookup: FALCON_TEST_MODEL wins, so the test
+    // process can run under a throwaway HOME. The spawned falcon
+    // always gets its own scratch HOME from common::falcon.
+    if let Ok(path) = std::env::var("FALCON_TEST_MODEL") {
+        return path;
+    }
     let home = std::env::var("HOME").expect("HOME is set");
     format!("{home}/.local/share/falcon/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
 }

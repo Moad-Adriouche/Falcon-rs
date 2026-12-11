@@ -3,15 +3,15 @@
 //! temp HOME and temp config/model dirs, so no real config,
 //! registry or model is ever touched.
 
+mod common;
+
+use common::falcon;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use tempfile::TempDir;
-
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
 
 /// Run falcon with a temp HOME (isolates the default config
 /// path and the registry) and return stdout/stderr/status.
@@ -368,11 +368,95 @@ fn check_updates_reports_the_installed_version_and_never_fakes_up_to_date() {
         text.contains("falcon 0.1.0 (installed)"),
         "check-updates:\n{text}"
     );
-    // The repo is private and the registry stores no HF source,
-    // so neither check can determine anything.
+    // The repo is private, so the release check cannot
+    // determine anything. No models are registered under the
+    // temp HOME, and the model section says that plainly.
     assert!(text.contains("cannot determine"), "check-updates:\n{text}");
     assert!(
-        text.contains("model updates: cannot determine"),
+        text.contains("model updates: no models registered"),
+        "check-updates:\n{text}"
+    );
+    assert!(!text.contains("up to date"), "check-updates:\n{text}");
+}
+
+#[test]
+fn serve_help_lists_sampling_flags() {
+    let home = home_dir();
+    let out = run(home.path(), &["serve", "--help"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let help = stdout(&out);
+    for flag in [
+        "--temperature",
+        "--top-k",
+        "--top-p",
+        "--min-p",
+        "--repeat-penalty",
+        "--seed",
+        "--max-tokens",
+    ] {
+        assert!(help.contains(flag), "serve --help lacks '{flag}':\n{help}");
+    }
+}
+
+/// One-shot stub answering a HEAD request with a size header,
+/// the shape Hugging Face sends. Returns the base URL.
+fn stub_hf_size_server(size: u64) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nx-linked-size: {size}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn check_updates_uses_the_recorded_pull_source() {
+    let home = home_dir();
+    let data_dir = home.path().join(".local/share/falcon");
+    let models = data_dir.join("models");
+    fs::create_dir_all(&models).unwrap();
+    // alpha has a recorded source; beta is a plain local file.
+    let alpha = model_file(&models, "alpha.gguf", "llama", 15);
+    model_file(&models, "beta.gguf", "llama", 15);
+    let size = fs::metadata(&alpha).unwrap().len();
+    fs::write(
+        data_dir.join("registry.toml"),
+        format!(
+            "[[models]]\nname = \"alpha\"\npath = \"{}\"\nformat = \"gguf\"\nsource = \"owner/repo/alpha.gguf\"\n",
+            alpha.display()
+        ),
+    )
+    .unwrap();
+    let hf = stub_hf_size_server(size);
+    let out = falcon()
+        .env("HOME", home.path())
+        .env("FALCON_HF_BASE_URL", &hf)
+        // Keep the GitHub check off the real network.
+        .env("FALCON_GITHUB_API_BASE_URL", "http://127.0.0.1:1")
+        .args(["check-updates"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("alpha: source owner/repo/alpha.gguf"),
+        "check-updates:\n{text}"
+    );
+    assert!(
+        text.contains("matches the local file"),
+        "check-updates:\n{text}"
+    );
+    assert!(
+        text.contains("beta: no recorded source"),
         "check-updates:\n{text}"
     );
     assert!(!text.contains("up to date"), "check-updates:\n{text}");

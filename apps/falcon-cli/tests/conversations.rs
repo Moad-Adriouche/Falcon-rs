@@ -6,13 +6,11 @@
 //! path (`chat --save`) is covered by the manual smoke run in
 //! the integration note, not here.
 
-use std::process::Command;
+mod common;
+
+use common::falcon;
 
 use serde_json::json;
-
-fn falcon() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_falcon"))
-}
 
 /// A temp home directory, as the binary's HOME.
 fn temp_home() -> tempfile::TempDir {
