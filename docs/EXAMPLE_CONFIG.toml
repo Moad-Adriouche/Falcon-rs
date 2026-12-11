@@ -17,6 +17,20 @@ port = 8080
 # at startup and prints it once to stderr.
 # admin_token = "a-long-random-token-here"
 
+# Server-wide sampling defaults for generation requests.
+# Every key is optional; a request field always wins over
+# the server default, and an unset key keeps the engine
+# default (temperature 0.7, top_k 40, top_p 0.9,
+# repeat_penalty 1.1, max_tokens 128).
+# [api.sampling]
+# temperature = 0.7
+# top_k = 40
+# top_p = 0.9
+# min_p = 0.0
+# repeat_penalty = 1.1
+# seed = 42
+# max_tokens = 128
+
 [memory]
 # Optional hard cap on RAM FALCON may reserve, in bytes.
 # max_ram_bytes = 8589934592

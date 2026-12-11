@@ -14,7 +14,9 @@ use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
 use axum::response::sse::Event;
-use falcon_backends::{CancellationToken, GenerationEvent, GenerationStream, StreamPoll};
+use falcon_backends::{
+    CancellationToken, FinishReason, GenerationEvent, GenerationStream, StreamPoll,
+};
 use falcon_telemetry::{BackendTimings, GenerationTiming, WaitTimer};
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
@@ -36,6 +38,16 @@ pub struct StreamOutcome {
     pub prompt_tokens: Option<u32>,
     pub finished: bool,
     pub cancelled: bool,
+    /// Why the generation finished, when it did: a natural stop
+    /// or the max_tokens cap. `None` when it did not finish.
+    pub finish_reason: Option<FinishReason>,
+    /// The backend failed mid-generation (or the stream closed
+    /// without finishing). The text is partial; the caller must
+    /// surface this instead of answering 200. When this is set
+    /// and the client is streaming, the drain sends no final
+    /// chunk and no [DONE]: the caller sends the error event
+    /// (redacted) and [DONE] itself.
+    pub error: Option<String>,
     /// The measured timing split for this generation, as in the
     /// engine drain: backend wait versus FALCON work.
     pub timing: GenerationTiming,
@@ -187,6 +199,8 @@ pub fn drain_to_sse(
     let mut backend = None;
     let mut finished = false;
     let mut cancelled = false;
+    let mut finish_reason = None;
+    let mut error = None;
     let mut client_gone = false;
     let mut first_token_at: Option<Instant> = None;
 
@@ -260,6 +274,7 @@ pub fn drain_to_sse(
                         break;
                     }
                     finished = true;
+                    finish_reason = Some(FinishReason::Stop);
                     break;
                 }
                 // Hold back the tail that could still become a stop
@@ -297,9 +312,15 @@ pub fn drain_to_sse(
             }
             GenerationEvent::Finished {
                 tokens_generated: n,
+                reason,
             } => {
                 tokens_generated = n;
                 finished = true;
+                finish_reason = Some(reason);
+                break;
+            }
+            GenerationEvent::Error { message } => {
+                error = Some(message);
                 break;
             }
             GenerationEvent::Cancelled {
@@ -310,6 +331,12 @@ pub fn drain_to_sse(
                 break;
             }
         }
+    }
+    if !finished && !cancelled && error.is_none() {
+        // The stream closed with no final event: the backend
+        // died mid-generation. That is a failure, not a short
+        // reply, however much text arrived.
+        error = Some("generation ended without finishing".to_string());
     }
     // The returned text is cut at the first stop sequence in the
     // whole text, as the non-streaming drain does, so a stop split
@@ -331,26 +358,31 @@ pub fn drain_to_sse(
             let tail = std::mem::take(&mut pending);
             let _ = send_event(tx, token_chunk(kind, model, id, created, &tail));
         }
-        let reason = if finished {
-            Some("stop")
-        } else if cancelled {
-            Some("cancelled")
-        } else {
-            None
-        };
-        let _ = send_event(
-            tx,
-            final_chunk(
-                kind,
-                model,
-                id,
-                created,
-                reason,
-                prompt_tokens,
-                tokens_generated,
-            ),
-        );
-        let _ = send_event(tx, Event::default().data("[DONE]"));
+        if error.is_none() {
+            let reason = if finished {
+                finish_reason.map(|r| r.as_str())
+            } else if cancelled {
+                Some("cancelled")
+            } else {
+                None
+            };
+            let _ = send_event(
+                tx,
+                final_chunk(
+                    kind,
+                    model,
+                    id,
+                    created,
+                    reason,
+                    prompt_tokens,
+                    tokens_generated,
+                ),
+            );
+            let _ = send_event(tx, Event::default().data("[DONE]"));
+        }
+        // On error the caller sends the error event and [DONE]:
+        // it owns redaction, and a final chunk here would claim
+        // the generation finished normally.
     }
     let total = started.elapsed();
     let backend_wait = wait.total();
@@ -363,6 +395,8 @@ pub fn drain_to_sse(
         prompt_tokens,
         finished,
         cancelled,
+        finish_reason,
+        error,
         timing: GenerationTiming {
             setup: Duration::ZERO,
             time_to_first_token,
@@ -406,6 +440,7 @@ mod tests {
             GenerationEvent::Token(" world".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 2,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let token = CancellationToken::new();
@@ -433,6 +468,7 @@ mod tests {
             GenerationEvent::Token(" is great\nbye".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 2,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let token = CancellationToken::new();
@@ -458,6 +494,7 @@ mod tests {
             GenerationEvent::Token("ND xyz".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 2,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let token = CancellationToken::new();
@@ -483,6 +520,7 @@ mod tests {
             GenerationEvent::Token("Hello".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 1,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let token = CancellationToken::new();
@@ -515,6 +553,7 @@ mod tests {
             },
             GenerationEvent::Finished {
                 tokens_generated: 1,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let token = CancellationToken::new();
@@ -534,6 +573,107 @@ mod tests {
         assert_eq!(backend.eval_tokens, 1);
         assert_eq!(out.timing.tokens_generated, 1);
         assert!(out.timing.backend_wait <= out.timing.total);
+    }
+
+    #[tokio::test]
+    async fn length_finish_reaches_the_final_chunk() {
+        let mut stream = stream_with(vec![
+            GenerationEvent::Token("Hello".to_string()),
+            GenerationEvent::Finished {
+                tokens_generated: 1,
+                reason: FinishReason::Length,
+            },
+        ]);
+        let token = CancellationToken::new();
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
+        // The drain uses blocking_send, like production: it runs
+        // on a blocking thread, never on the runtime.
+        let out = tokio::task::spawn_blocking(move || {
+            let out = drain_to_sse(
+                &mut stream,
+                &[],
+                None,
+                &token,
+                Some(&sse_tx),
+                StreamKind::Chat,
+                "m",
+                "chatcmpl-1",
+                now_unix(),
+            );
+            drop(sse_tx);
+            out
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.finish_reason, Some(FinishReason::Length));
+        assert!(out.error.is_none());
+        let mut wire = String::new();
+        while let Some(event) = sse_rx.recv().await {
+            wire.push_str(&format!("{:?}", event.unwrap()));
+        }
+        assert!(wire.contains("length"), "{wire}");
+        assert!(wire.contains("[DONE]"), "{wire}");
+    }
+
+    #[tokio::test]
+    async fn backend_error_is_on_the_outcome_without_a_final_chunk() {
+        let mut stream = stream_with(vec![
+            GenerationEvent::Token("half".to_string()),
+            GenerationEvent::Error {
+                message: "llama.cpp failed to decode a token: boom".to_string(),
+            },
+        ]);
+        let token = CancellationToken::new();
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
+        let out = tokio::task::spawn_blocking(move || {
+            let out = drain_to_sse(
+                &mut stream,
+                &[],
+                None,
+                &token,
+                Some(&sse_tx),
+                StreamKind::Chat,
+                "m",
+                "chatcmpl-1",
+                now_unix(),
+            );
+            drop(sse_tx);
+            out
+        })
+        .await
+        .unwrap();
+        assert!(!out.finished);
+        assert_eq!(
+            out.error.as_deref(),
+            Some("llama.cpp failed to decode a token: boom")
+        );
+        // No final chunk and no [DONE] from the drain: the
+        // handler sends the error event and [DONE] itself.
+        let mut wire = String::new();
+        while let Some(event) = sse_rx.recv().await {
+            wire.push_str(&format!("{:?}", event.unwrap()));
+        }
+        assert!(!wire.contains("[DONE]"), "{wire}");
+        assert!(!wire.contains("finish_reason\":\"stop"), "{wire}");
+    }
+
+    #[test]
+    fn stream_closing_without_finishing_is_an_error() {
+        let mut stream = stream_with(vec![GenerationEvent::Token("half".to_string())]);
+        let token = CancellationToken::new();
+        let out = drain_to_sse(
+            &mut stream,
+            &[],
+            None,
+            &token,
+            None,
+            StreamKind::Completion,
+            "m",
+            "cmpl-1",
+            now_unix(),
+        );
+        assert!(!out.finished);
+        assert!(out.error.is_some());
     }
 
     #[tokio::test]

@@ -47,6 +47,13 @@ pub enum FalconError {
     #[error("not implemented: {0}")]
     NotImplemented(String),
 
+    /// The caller asked for something invalid: an over-limit
+    /// embedding text, too many inputs, a bad sampling value.
+    /// Separate from `Internal` so the API can answer 400 without
+    /// guessing from the message text.
+    #[error("{0}")]
+    InvalidRequest(String),
+
     /// Anything else.
     #[error("internal error: {0}")]
     Internal(String),
@@ -79,6 +86,11 @@ impl FalconError {
     /// Build a [`FalconError::Memory`] from a message.
     pub fn memory(message: impl Into<String>) -> Self {
         Self::Memory(message.into())
+    }
+
+    /// Build a [`FalconError::InvalidRequest`] from a message.
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::InvalidRequest(message.into())
     }
 }
 

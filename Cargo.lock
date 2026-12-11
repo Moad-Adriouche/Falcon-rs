@@ -690,6 +690,7 @@ dependencies = [
  "falcon-core",
  "falcon-hardware",
  "falcon-memory",
+ "falcon-models",
  "falcon-telemetry",
  "serde",
  "serde_json",

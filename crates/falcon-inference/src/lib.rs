@@ -16,7 +16,9 @@ pub mod tool_calls;
 
 pub use cancellation::CancellationToken;
 pub use context::ContextWindow;
-pub use engine::InferenceEngine;
+pub use engine::{
+    InferenceEngine, MAX_EMBED_INPUTS, MAX_EMBED_TOKENS_PER_TEXT, MAX_EMBED_TOKENS_TOTAL,
+};
 pub use generation::{GeneratedText, drain};
 pub use request::{validate_chat_messages, validate_request};
 pub use sampling::SamplingParams;

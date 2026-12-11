@@ -26,7 +26,7 @@ use tokio::sync::mpsc::Sender;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::errors::ApiError;
-use crate::state::{Runtime, estimate_inputs};
+use crate::state::{Runtime, embed_estimate_inputs, estimate_inputs};
 use crate::streaming::{StreamKind, StreamOutcome, drain_to_sse};
 use crate::types::{
     ChatCompletionRequestBody, CompletionRequestBody, CreateKeyRequestBody, LoadRequestBody,
@@ -84,6 +84,26 @@ fn falcon_err(rt: &Runtime, err: FalconError) -> ApiError {
     ApiError::from_falcon(err, &rt.redact_paths())
 }
 
+/// Record a failure in `/metrics`, but only when it is the
+/// server's fault (5xx). A 4xx refusal (bad request, unknown
+/// model, busy model, failed auth) is the client being told
+/// no, not a server error. Each failure is recorded at exactly
+/// one place: the handler that turns it into a response, or
+/// `run_stream_blocking` for generation failures.
+fn record_failure(rt: &Runtime, err: &ApiError) {
+    if err.status().is_server_error() {
+        rt.record_error();
+    }
+}
+
+/// Map a `FalconError` to an API error and record it under the
+/// same rule as `record_failure`.
+fn falcon_failure(rt: &Runtime, err: FalconError) -> ApiError {
+    let api_err = falcon_err(rt, err);
+    record_failure(rt, &api_err);
+    api_err
+}
+
 pub async fn health(State(rt): State<SharedRuntime>) -> Json<Value> {
     rt.record_request();
     Json(json!({
@@ -120,13 +140,9 @@ pub async fn load_model(
     ApiJson(body): ApiJson<LoadRequestBody>,
 ) -> Result<Json<Value>, ApiError> {
     rt.record_request();
-    if let Err(e) = require_admin(&rt, &headers) {
-        rt.record_error();
-        return Err(e);
-    }
+    require_admin(&rt, &headers)?;
     let context = body.context_tokens.unwrap_or(4096);
     if context == 0 {
-        rt.record_error();
         return Err(ApiError::bad_request("context_tokens must be at least 1"));
     }
     let name = body.model.clone();
@@ -134,7 +150,10 @@ pub async fn load_model(
     let loaded =
         tokio::task::spawn_blocking(move || rt2.load_model(&name, context, body.gpu_layers))
             .await
-            .map_err(|e| ApiError::internal(format!("load task failed: {e}")))?;
+            .map_err(|e| {
+                rt.record_error();
+                ApiError::internal(format!("load task failed: {e}"))
+            })?;
     match loaded {
         Ok(backend) => Ok(Json(json!({
             "model": body.model,
@@ -142,10 +161,7 @@ pub async fn load_model(
             "state": "loaded",
             "context_tokens": context,
         }))),
-        Err(e) => {
-            rt.record_error();
-            Err(falcon_err(&rt, e))
-        }
+        Err(e) => Err(falcon_failure(&rt, e)),
     }
 }
 
@@ -155,24 +171,21 @@ pub async fn unload_model(
     ApiJson(body): ApiJson<UnloadRequestBody>,
 ) -> Result<Json<Value>, ApiError> {
     rt.record_request();
-    if let Err(e) = require_admin(&rt, &headers) {
-        rt.record_error();
-        return Err(e);
-    }
+    require_admin(&rt, &headers)?;
     let name = body.model.clone();
     let rt2 = rt.clone();
     let unloaded = tokio::task::spawn_blocking(move || rt2.unload_model(&name))
         .await
-        .map_err(|e| ApiError::internal(format!("unload task failed: {e}")))?;
+        .map_err(|e| {
+            rt.record_error();
+            ApiError::internal(format!("unload task failed: {e}"))
+        })?;
     match unloaded {
         Ok(()) => Ok(Json(json!({
             "model": body.model,
             "state": "unloaded",
         }))),
-        Err(e) => {
-            rt.record_error();
-            Err(falcon_err(&rt, e))
-        }
+        Err(e) => Err(falcon_failure(&rt, e)),
     }
 }
 
@@ -183,14 +196,9 @@ pub async fn list_keys(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     rt.record_request();
-    if let Err(e) = require_admin(&rt, &headers) {
-        rt.record_error();
-        return Err(e);
-    }
-    let store = crate::apikeys::load(&crate::apikeys::keys_path()).map_err(|e| {
-        rt.record_error();
-        falcon_err(&rt, e)
-    })?;
+    require_admin(&rt, &headers)?;
+    let store =
+        crate::apikeys::load(&crate::apikeys::keys_path()).map_err(|e| falcon_failure(&rt, e))?;
     let keys: Vec<Value> = store
         .keys
         .iter()
@@ -210,16 +218,10 @@ pub async fn create_key(
     ApiJson(body): ApiJson<CreateKeyRequestBody>,
 ) -> Result<Json<Value>, ApiError> {
     rt.record_request();
-    if let Err(e) = require_admin(&rt, &headers) {
-        rt.record_error();
-        return Err(e);
-    }
+    require_admin(&rt, &headers)?;
     let (entry, secret) =
         crate::apikeys::create(&crate::apikeys::keys_path(), &body.name, body.expires_days)
-            .map_err(|e| {
-                rt.record_error();
-                falcon_err(&rt, e)
-            })?;
+            .map_err(|e| falcon_failure(&rt, e))?;
     let mut out = crate::apikeys::public_metadata(&entry);
     out["secret"] = json!(secret);
     Ok(Json(out))
@@ -233,14 +235,9 @@ pub async fn revoke_key(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     rt.record_request();
-    if let Err(e) = require_admin(&rt, &headers) {
-        rt.record_error();
-        return Err(e);
-    }
-    let entry = crate::apikeys::revoke(&crate::apikeys::keys_path(), &id).map_err(|e| {
-        rt.record_error();
-        falcon_err(&rt, e)
-    })?;
+    require_admin(&rt, &headers)?;
+    let entry = crate::apikeys::revoke(&crate::apikeys::keys_path(), &id)
+        .map_err(|e| falcon_failure(&rt, e))?;
     Ok(Json(crate::apikeys::public_metadata(&entry)))
 }
 
@@ -319,9 +316,49 @@ pub async fn metrics(State(rt): State<SharedRuntime>) -> Json<Value> {
     }))
 }
 
-/// Sampling settings from a request body, on top of the engine
-/// defaults. Ranges are checked again by `validate_request`.
-fn sampling(req: &mut GenerationRequest, body: &crate::types::SamplingBody) {
+/// Sampling settings for one request: the engine defaults,
+/// then the server defaults from `[api.sampling]`, then the
+/// request body on top. A field the request names always wins
+/// over the server default. Ranges are checked again by
+/// `validate_request`.
+fn sampling(
+    req: &mut GenerationRequest,
+    defaults: &falcon_core::config::ApiSamplingConfig,
+    body: &crate::types::SamplingBody,
+) -> Result<(), ApiError> {
+    if let Some(n) = body.n {
+        if n != 1 {
+            return Err(ApiError::bad_request(format!(
+                "n={n} is not supported: only one choice is generated"
+            )));
+        }
+    }
+    if let Some(n) = defaults.max_tokens {
+        req.max_tokens = n;
+    }
+    if let Some(t) = defaults.temperature {
+        req.temperature = t;
+    }
+    if let Some(k) = defaults.top_k {
+        req.top_k = k;
+    }
+    if let Some(p) = defaults.top_p {
+        req.top_p = p;
+    }
+    if let Some(p) = defaults.min_p {
+        req.min_p = p;
+    }
+    if let Some(r) = defaults.repeat_penalty {
+        req.repeat_penalty = r;
+    }
+    if let Some(seed) = defaults.seed {
+        req.seed = Some(seed);
+    }
+    // max_completion_tokens is OpenAI's newer name for the same
+    // cap; max_tokens wins when a client sends both.
+    if let Some(n) = body.max_completion_tokens {
+        req.max_tokens = n;
+    }
     if let Some(n) = body.max_tokens {
         req.max_tokens = n;
     }
@@ -334,8 +371,20 @@ fn sampling(req: &mut GenerationRequest, body: &crate::types::SamplingBody) {
     if let Some(p) = body.top_p {
         req.top_p = p;
     }
+    if let Some(p) = body.min_p {
+        req.min_p = p;
+    }
     if let Some(r) = body.repeat_penalty {
         req.repeat_penalty = r;
+    }
+    if let Some(seed) = body.seed {
+        req.seed = Some(seed);
+    }
+    if let Some(p) = body.presence_penalty {
+        req.presence_penalty = p;
+    }
+    if let Some(p) = body.frequency_penalty {
+        req.frequency_penalty = p;
     }
     if let Some(stop) = &body.stop {
         req.stop_sequences = stop.clone().into_vec();
@@ -343,6 +392,7 @@ fn sampling(req: &mut GenerationRequest, body: &crate::types::SamplingBody) {
     if let Some(secs) = body.timeout_secs {
         req.timeout = Some(Duration::from_secs(secs));
     }
+    Ok(())
 }
 
 fn parse_chat_role(role: &str) -> Result<ChatRole, ApiError> {
@@ -432,6 +482,65 @@ fn active_tools(
     Ok(Some((tools, choice)))
 }
 
+/// Admit one workload through the scheduler, with the eviction
+/// retry generations already had: when admission asks to evict
+/// other loaded models, evict them and try once more. The model
+/// the workload needs is never evicted. A refusal is answered at
+/// once (409 busy, 503 memory), never queued, and recorded in
+/// `/metrics` only when it is a server fault. Returns the
+/// admitted workload id (for its cancellation token) and lease;
+/// the caller returns the lease on every path out.
+async fn admit(
+    rt: &SharedRuntime,
+    model: &str,
+    backend: falcon_backends::BackendId,
+    inputs: falcon_memory::EstimateInputs,
+) -> Result<(falcon_scheduler::WorkloadId, falcon_scheduler::Lease), ApiError> {
+    let workload = Workload::new(model, backend.clone(), Priority::Normal, inputs.clone());
+    let admitted_at = std::time::Instant::now();
+    let (workload_id, decision) = rt.admit_workload(workload);
+    rt.record_admission(admitted_at.elapsed());
+    match decision {
+        Admission::Admitted(lease) => Ok((workload_id, lease)),
+        Admission::Evict(names) => {
+            let others: Vec<String> = names.into_iter().filter(|n| n != model).collect();
+            if others.is_empty() {
+                rt.cancel_workload(workload_id);
+                let err = ApiError::unavailable(
+                    "insufficient memory: the model does not fit even after eviction",
+                );
+                record_failure(rt, &err);
+                return Err(err);
+            }
+            let rt2 = rt.clone();
+            tokio::task::spawn_blocking(move || rt2.evict_models(&others))
+                .await
+                .map_err(|e| {
+                    rt.record_error();
+                    ApiError::internal(format!("eviction task failed: {e}"))
+                })?;
+            rt.cancel_workload(workload_id);
+            let (retry_id, retry) =
+                rt.admit_workload(Workload::new(model, backend, Priority::Normal, inputs));
+            match retry {
+                Admission::Admitted(lease) => Ok((retry_id, lease)),
+                _ => {
+                    let err = admission_error(rt, retry_id);
+                    rt.cancel_workload(retry_id);
+                    record_failure(rt, &err);
+                    Err(err)
+                }
+            }
+        }
+        Admission::None => {
+            let err = admission_error(rt, workload_id);
+            rt.cancel_workload(workload_id);
+            record_failure(rt, &err);
+            Err(err)
+        }
+    }
+}
+
 /// One generation, from admission to response. Shared by the
 /// completion and chat endpoints; only the request shape and the
 /// chunk shape differ.
@@ -453,8 +562,7 @@ async fn run_generation(
         )));
     }
     if let Err(e) = validate_request(&req, loaded.context_tokens) {
-        rt.record_error();
-        return Err(falcon_err(&rt, e));
+        return Err(falcon_failure(&rt, e));
     }
     // The workload's own token is the generation's token: the
     // scheduler and the drain share it, so cancelling the
@@ -465,60 +573,8 @@ async fn run_generation(
         loaded.gpu_layers,
         &rt.hardware,
     );
-    let workload = Workload::new(&model, loaded.backend.clone(), Priority::Normal, inputs);
-    let admitted_at = std::time::Instant::now();
-    let (workload_id, decision) = rt.admit_workload(workload);
-    rt.record_admission(admitted_at.elapsed());
-    let lease = match decision {
-        Admission::Admitted(lease) => lease,
-        Admission::Evict(names) => {
-            // Never evict the model this generation needs; the
-            // rest can go, then admission is tried once more.
-            // The first workload is cancelled first: the API
-            // answers at once instead of queueing, so a refused
-            // workload must not sit queued forever.
-            let others: Vec<String> = names.into_iter().filter(|n| n != &model).collect();
-            if others.is_empty() {
-                rt.cancel_workload(workload_id);
-                rt.record_error();
-                return Err(ApiError::unavailable(
-                    "insufficient memory: the model does not fit even after eviction",
-                ));
-            }
-            let rt2 = rt.clone();
-            tokio::task::spawn_blocking(move || rt2.evict_models(&others))
-                .await
-                .map_err(|e| ApiError::internal(format!("eviction task failed: {e}")))?;
-            rt.cancel_workload(workload_id);
-            let (retry_id, retry) = rt.admit_workload(Workload::new(
-                &model,
-                loaded.backend.clone(),
-                Priority::Normal,
-                estimate_inputs(
-                    &loaded.path,
-                    loaded.context_tokens,
-                    loaded.gpu_layers,
-                    &rt.hardware,
-                ),
-            ));
-            match retry {
-                Admission::Admitted(lease) => lease,
-                _ => {
-                    let err = admission_error(&rt, retry_id);
-                    rt.cancel_workload(retry_id);
-                    rt.record_error();
-                    return Err(err);
-                }
-            }
-        }
-        Admission::None => {
-            let err = admission_error(&rt, workload_id);
-            rt.cancel_workload(workload_id);
-            rt.record_error();
-            return Err(err);
-        }
-    };
-    let token = rt.workload_token(workload_id).unwrap_or_default();
+    let (admitted_id, lease) = admit(&rt, &model, loaded.backend.clone(), inputs).await?;
+    let token = rt.workload_token(admitted_id).unwrap_or_default();
     req.cancellation = Some(token.clone());
     let id = rt.next_id(match kind {
         StreamKind::Completion => "cmpl",
@@ -567,16 +623,27 @@ async fn run_generation(
         )
     })
     .await
-    .map_err(|e| ApiError::internal(format!("generation task failed: {e}")))?;
+    .map_err(|e| {
+        rt.record_error();
+        ApiError::internal(format!("generation task failed: {e}"))
+    })?;
+    // A failure here was already recorded by
+    // run_stream_blocking; recording it again double-counted
+    // every failed generation in /metrics.
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(e) => {
-            rt.record_error();
-            return Err(falcon_err(&rt, e));
-        }
+        Err(e) => return Err(falcon_err(&rt, e)),
     };
     let mut finish_reason = if outcome.finished {
-        Value::String("stop".to_string())
+        // "length" when the max_tokens cap cut the reply off,
+        // "stop" for EOS or a stop sequence.
+        Value::String(
+            outcome
+                .finish_reason
+                .map(|r| r.as_str())
+                .unwrap_or("stop")
+                .to_string(),
+        )
     } else if outcome.cancelled {
         Value::String("cancelled".to_string())
     } else {
@@ -660,22 +727,31 @@ async fn run_generation(
     Ok((StatusCode::OK, Json(body)).into_response())
 }
 
-/// An SSE error event for a generation that failed before its
-/// first token. Internal errors carry the plain message, without
-/// the "internal error: " prefix, as in the JSON error body, and
-/// internal paths are redacted the same way.
+/// An SSE error event for a generation that failed, before its
+/// first token or mid-stream. The body is the same OpenAI error
+/// object the JSON path returns, with the same type and code the
+/// HTTP status would have carried, and internal paths redacted
+/// the same way.
 fn stream_error_event(rt: &Runtime, err: &FalconError) -> Event {
-    let message = match err {
-        FalconError::Internal(text) => text.clone(),
-        _ => err.to_string(),
+    let api_err = match err {
+        FalconError::Internal(text) => {
+            ApiError::from_falcon(FalconError::Internal(text.clone()), &rt.redact_paths())
+        }
+        FalconError::InvalidRequest(text) => ApiError::from_falcon(
+            FalconError::InvalidRequest(text.clone()),
+            &rt.redact_paths(),
+        ),
+        other => ApiError::internal(crate::errors::redact_paths(
+            &other.to_string(),
+            &rt.redact_paths(),
+        )),
     };
-    let message = crate::errors::redact_paths(&message, &rt.redact_paths());
     Event::default().event("error").data(
         json!({
             "error": {
-                "message": message,
-                "type": "server_error",
-                "code": "internal_error",
+                "message": api_err.message(),
+                "type": api_err.kind(),
+                "code": api_err.code(),
             },
         })
         .to_string(),
@@ -727,7 +803,24 @@ fn run_stream_blocking(
                     created,
                 );
                 engine.record_generated(out.tokens_generated);
-                Ok(out)
+                match out.error.clone() {
+                    // The backend failed mid-generation, or the
+                    // stream closed without finishing. The drain
+                    // sent no final chunk, so a streaming client
+                    // gets the error event and [DONE] here; a
+                    // non-streaming client gets the error status
+                    // from the Err below. Partial text is never
+                    // presented as a finished reply.
+                    Some(message) => {
+                        let err = FalconError::Internal(message);
+                        if let Some(tx) = tx.as_ref() {
+                            let _ = tx.blocking_send(Ok(stream_error_event(rt, &err)));
+                            let _ = tx.blocking_send(Ok(Event::default().data("[DONE]")));
+                        }
+                        Err(err)
+                    }
+                    None => Ok(out),
+                }
             }
             Err(e) => {
                 // A streaming client already holds an open SSE
@@ -776,7 +869,9 @@ fn run_stream_blocking(
         }
         Err(e) => {
             rt.complete_lease(lease, WorkloadOutcome::Failed(e.to_string()));
-            rt.record_error();
+            if crate::errors::is_server_error(e) {
+                rt.record_error();
+            }
             let message = crate::errors::redact_paths(&e.to_string(), &rt.redact_paths());
             rt.record_diagnostic_error(&message);
             let mut record = falcon_history::RunRecord::new("api", model);
@@ -802,7 +897,7 @@ pub async fn completions(
         ..Default::default()
     };
     req.json_mode = json_mode(body.response_format.as_ref())?;
-    sampling(&mut req, &body.sampling);
+    sampling(&mut req, &rt.config.api.sampling, &body.sampling)?;
     run_generation(
         rt,
         body.model.clone(),
@@ -829,7 +924,7 @@ pub async fn chat_completions(
         ..Default::default()
     };
     req.json_mode = json_mode(body.response_format.as_ref())?;
-    sampling(&mut req, &body.sampling);
+    sampling(&mut req, &rt.config.api.sampling, &body.sampling)?;
     let mut parse_tools = false;
     if let Some((tools, choice)) = active_tools(body.tools, body.tool_choice)? {
         if body.stream {
@@ -852,16 +947,28 @@ pub async fn chat_completions(
 }
 
 /// `POST /v1/embeddings`: one L2-normalised vector per input
-/// text, OpenAI shape. No scheduler admission: the model is
-/// already loaded, and the call runs on a blocking thread holding
-/// the engine lock, so it serialises with generations. Uses the
-/// loaded model; any other name, or no loaded model, is a 409
-/// like the completion endpoints.
+/// text, OpenAI shape. The call goes through scheduler
+/// admission like a generation: embedding creates a second
+/// context on the loaded model (dropped after the call), so the
+/// lease reserves that context for the call's duration and is
+/// returned on every path out. A busy model answers 409 instead
+/// of queueing behind a generation. Input work is bounded by
+/// the engine (input count, per-text and total token limits);
+/// over-limit input is a 400. Uses the loaded model; any other
+/// name, or no loaded model, is a 409 like the completion
+/// endpoints.
 pub async fn embeddings(
     State(rt): State<SharedRuntime>,
     ApiJson(body): ApiJson<crate::types::EmbeddingRequestBody>,
 ) -> Result<Json<Value>, ApiError> {
     rt.record_request();
+    if let Some(format) = &body.encoding_format {
+        if format != "float" {
+            return Err(ApiError::bad_request(format!(
+                "unsupported encoding_format '{format}': only 'float' is supported"
+            )));
+        }
+    }
     let loaded = rt.loaded_model().ok_or_else(|| {
         ApiError::conflict("no model is loaded; load one first with POST /models/load")
     })?;
@@ -873,28 +980,58 @@ pub async fn embeddings(
     }
     let texts = body.input.into_vec();
     if texts.is_empty() {
-        rt.record_error();
         return Err(ApiError::bad_request("input must not be empty"));
     }
+    if texts.len() > falcon_inference::MAX_EMBED_INPUTS {
+        return Err(ApiError::bad_request(format!(
+            "too many input texts: {} given, at most {} per request",
+            texts.len(),
+            falcon_inference::MAX_EMBED_INPUTS
+        )));
+    }
     if texts.iter().any(|t| t.trim().is_empty()) {
-        rt.record_error();
         return Err(ApiError::bad_request("input texts must not be empty"));
     }
+    let inputs = embed_estimate_inputs(
+        &loaded.path,
+        loaded.context_tokens,
+        loaded.gpu_layers,
+        &rt.hardware,
+    );
+    let (_workload_id, lease) = admit(&rt, &body.model, loaded.backend.clone(), inputs).await?;
     let model_name = body.model.clone();
     let rt2 = rt.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let mut engine = rt2.engine();
-        engine.embed(&texts)
+        let result = {
+            let mut engine = rt2.engine();
+            engine.embed(&texts)
+        };
+        // The lease (and its second-context reservation) is
+        // returned on every path out, success or failure.
+        let outcome = match &result {
+            Ok(_) => WorkloadOutcome::Completed,
+            Err(e) => WorkloadOutcome::Failed(e.to_string()),
+        };
+        rt2.complete_lease(lease, outcome);
+        result
     })
     .await
-    .map_err(|e| ApiError::internal(format!("embedding task failed: {e}")))?;
+    .map_err(|e| {
+        rt.record_error();
+        ApiError::internal(format!("embedding task failed: {e}"))
+    })?;
     let result = match result {
         Ok(result) => result,
-        Err(e) => {
-            rt.record_error();
-            return Err(falcon_err(&rt, e));
-        }
+        Err(e) => return Err(falcon_failure(&rt, e)),
     };
+    if let Some(dimensions) = body.dimensions {
+        let actual = result.vectors.first().map(|v| v.len() as u32).unwrap_or(0);
+        if dimensions != actual {
+            return Err(ApiError::bad_request(format!(
+                "dimensions {dimensions} does not match this model's embedding length ({actual})"
+            )));
+        }
+    }
     let data: Vec<Value> = result
         .vectors
         .into_iter()

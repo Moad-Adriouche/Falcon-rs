@@ -8,7 +8,7 @@ pub mod error;
 pub mod events;
 pub mod lifecycle;
 
-pub use config::{FalconConfig, MissionConfig, load as load_config};
+pub use config::{ApiConfig, ApiSamplingConfig, FalconConfig, MissionConfig, load as load_config};
 pub use error::{FalconError, Result};
 pub use events::FalconEvent;
 pub use lifecycle::{Runtime, RuntimeState};

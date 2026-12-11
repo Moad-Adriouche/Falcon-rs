@@ -26,6 +26,7 @@ fn drain_text(stream: &mut falcon_backends::GenerationStream) -> (String, Option
             }
             GenerationEvent::Finished { .. } => finished = true,
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
+            GenerationEvent::Error { message } => panic!("real-model generation failed: {message}"),
             GenerationEvent::BackendTimings {
                 prompt_eval_ms,
                 prompt_tokens,
@@ -330,6 +331,7 @@ fn load_generate_unload_real_model() {
             GenerationEvent::Finished { .. } => finished = true,
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
             GenerationEvent::BackendTimings { .. } => {}
+            GenerationEvent::Error { message } => panic!("real-model generation failed: {message}"),
         }
     }
     assert!(finished, "generation did not finish");
@@ -380,6 +382,7 @@ fn gpu_layers_request_falls_back_to_cpu_without_a_gpu() {
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
             GenerationEvent::PromptTokens { .. } => {}
             GenerationEvent::BackendTimings { .. } => {}
+            GenerationEvent::Error { message } => panic!("real-model generation failed: {message}"),
         }
     }
     assert!(finished, "generation did not finish");

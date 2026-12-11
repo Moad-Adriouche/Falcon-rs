@@ -16,6 +16,17 @@ use crate::generation::GeneratedText;
 use crate::request::{validate_chat_messages, validate_request};
 use crate::streaming::drain_controlled;
 
+/// Most input texts one embedding call accepts.
+pub const MAX_EMBED_INPUTS: usize = 64;
+/// Most tokens one embedding text may hold. Matches the
+/// llama.cpp batch limit the embedding context decodes in one
+/// batch; a smaller loaded context lowers it further.
+pub const MAX_EMBED_TOKENS_PER_TEXT: u32 = 2048;
+/// Most tokens one embedding call decodes in total, across all
+/// its texts, so one request cannot hold the engine lock for an
+/// unbounded run of long texts.
+pub const MAX_EMBED_TOKENS_TOTAL: u32 = 16384;
+
 struct Loaded {
     backend_id: BackendId,
     handle: ModelHandle,
@@ -83,18 +94,30 @@ impl InferenceEngine {
     pub fn load(&mut self, spec: &ModelSpec, hardware: &HardwareProfile) -> Result<BackendId> {
         let mut reservation = None;
         if let Some(memory) = &self.memory {
+            // KV bytes per token from the GGUF header when it
+            // carries the fields, so the reservation matches the
+            // model instead of the flat 128 KiB/token default.
+            // A header without them keeps the default.
+            let (architecture, quantization, kv_bytes_per_token) =
+                match falcon_models::read_metadata(&spec.path) {
+                    Ok(meta) => {
+                        let kv = meta.kv_bytes_per_token();
+                        (meta.architecture, meta.quantization, kv)
+                    }
+                    Err(_) => (None, None, None),
+                };
             let inputs = EstimateInputs {
                 file_size_bytes: std::fs::metadata(&spec.path)
                     .ok()
                     .map(|m| m.len())
                     .unwrap_or(0),
-                architecture: None,
-                quantization: None,
+                architecture,
+                quantization,
                 context_tokens: spec.context_tokens,
                 batch_tokens: 512,
                 gpu_layers: spec.gpu_layers,
                 gpu_offload_fraction: None,
-                kv_bytes_per_token: None,
+                kv_bytes_per_token,
             };
             let snapshot = MemoryManager::snapshot(hardware);
             reservation = Some(memory.reserve("model", &inputs, &snapshot)?);
@@ -280,18 +303,60 @@ impl InferenceEngine {
     /// vector per text. Errors when no model is loaded. This is a
     /// blocking call: the API runs it on a blocking thread holding
     /// the engine lock, so it serialises with generations.
+    ///
+    /// The work is bounded before the backend sees it: at most
+    /// [`MAX_EMBED_INPUTS`] texts, each at most
+    /// [`MAX_EMBED_TOKENS_PER_TEXT`] tokens (and never more than
+    /// the loaded context), at most [`MAX_EMBED_TOKENS_TOTAL`]
+    /// tokens across the call. Over-limit input is an
+    /// `InvalidRequest`, so the API answers 400, not 500. The
+    /// per-text check tokenizes with the loaded model's own
+    /// tokenizer; the backend checks again on its side.
     pub fn embed(&mut self, texts: &[String]) -> Result<EmbeddingResult> {
+        if texts.is_empty() {
+            return Err(FalconError::invalid_request(
+                "at least one text is required",
+            ));
+        }
+        if texts.len() > MAX_EMBED_INPUTS {
+            return Err(FalconError::invalid_request(format!(
+                "too many input texts: {} given, at most {} per request",
+                texts.len(),
+                MAX_EMBED_INPUTS
+            )));
+        }
         let loaded = self
             .loaded
             .as_ref()
             .ok_or_else(|| FalconError::Internal("no model is loaded".to_string()))?;
+        let handle = loaded.handle;
+        let context_tokens = loaded.context_tokens;
         let backend = self.registry.get_mut(&loaded.backend_id).ok_or_else(|| {
             FalconError::Internal(format!(
                 "loaded backend '{}' is not registered",
                 loaded.backend_id
             ))
         })?;
-        backend.embed(loaded.handle, texts)
+        let per_text_limit = MAX_EMBED_TOKENS_PER_TEXT.min(context_tokens);
+        let mut total_tokens: u32 = 0;
+        for text in texts {
+            if text.trim().is_empty() {
+                return Err(FalconError::invalid_request("text must not be empty"));
+            }
+            let count = backend.tokenize(handle, text)?.len() as u32;
+            if count > per_text_limit {
+                return Err(FalconError::invalid_request(format!(
+                    "text ({count} tokens) exceeds the embedding limit ({per_text_limit} tokens per text)"
+                )));
+            }
+            total_tokens = total_tokens.saturating_add(count);
+            if total_tokens > MAX_EMBED_TOKENS_TOTAL {
+                return Err(FalconError::invalid_request(format!(
+                    "input texts exceed the embedding limit ({MAX_EMBED_TOKENS_TOTAL} tokens per request)"
+                )));
+            }
+        }
+        backend.embed(handle, texts)
     }
 
     /// Record tokens a streamed generation actually produced.
@@ -402,6 +467,64 @@ mod tests {
         );
         engine.unload().unwrap();
         assert!(engine.tokenize("hi").is_err());
+    }
+
+    fn engine_with_loaded_mock(context_tokens: u32) -> (InferenceEngine, tempfile::NamedTempFile) {
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        (engine, file)
+    }
+
+    #[test]
+    fn embed_limits_are_invalid_requests_not_internal_errors() {
+        let (mut engine, _file) = engine_with_loaded_mock(4096);
+        // Mock tokenization is one token per word.
+        let too_many: Vec<String> = (0..=MAX_EMBED_INPUTS)
+            .map(|i| format!("text {i}"))
+            .collect();
+        let err = engine.embed(&too_many).unwrap_err();
+        assert!(matches!(err, FalconError::InvalidRequest(_)), "{err}");
+        assert!(err.to_string().contains("too many input texts"), "{err}");
+
+        let long_text = vec!["word ".repeat(MAX_EMBED_TOKENS_PER_TEXT as usize + 1)];
+        let err = engine.embed(&long_text).unwrap_err();
+        assert!(matches!(err, FalconError::InvalidRequest(_)), "{err}");
+        assert!(err.to_string().contains("per text"), "{err}");
+
+        // Each text fits, the total does not.
+        let many_long: Vec<String> = (0..9).map(|_| "word ".repeat(2000)).collect();
+        let err = engine.embed(&many_long).unwrap_err();
+        assert!(matches!(err, FalconError::InvalidRequest(_)), "{err}");
+        assert!(err.to_string().contains("per request"), "{err}");
+
+        let err = engine.embed(&[]).unwrap_err();
+        assert!(matches!(err, FalconError::InvalidRequest(_)), "{err}");
+        // Within the limits, embedding still works.
+        let out = engine.embed(&["hello world".to_string()]).unwrap();
+        assert_eq!(out.vectors.len(), 1);
+        engine.unload().unwrap();
+    }
+
+    #[test]
+    fn embed_per_text_limit_follows_a_small_context() {
+        let (mut engine, _file) = engine_with_loaded_mock(8);
+        let err = engine
+            .embed(&["one two three four five six seven eight nine".to_string()])
+            .unwrap_err();
+        assert!(err.to_string().contains("(8 tokens per text)"), "{err}");
+        engine.unload().unwrap();
     }
 
     #[test]

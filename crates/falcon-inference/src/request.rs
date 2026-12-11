@@ -71,6 +71,18 @@ pub fn validate_request(req: &GenerationRequest, _context_tokens: u32) -> Result
             req.repeat_penalty
         )));
     }
+    if !(-2.0..=2.0).contains(&req.presence_penalty) {
+        return Err(FalconError::Internal(format!(
+            "presence_penalty {} is out of range (-2.0-2.0)",
+            req.presence_penalty
+        )));
+    }
+    if !(-2.0..=2.0).contains(&req.frequency_penalty) {
+        return Err(FalconError::Internal(format!(
+            "frequency_penalty {} is out of range (-2.0-2.0)",
+            req.frequency_penalty
+        )));
+    }
     if !(0.0..=1.0).contains(&req.min_p) {
         return Err(FalconError::Internal(format!(
             "min_p {} is out of range (0.0-1.0)",

@@ -11,8 +11,8 @@ use falcon_core::{FalconError, Result};
 use crate::traits::InferenceBackend;
 use crate::types::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
-    EmbeddingResult, GenerationEvent, GenerationRequest, GenerationStream, ModelFormat,
-    ModelHandle, ModelSpec, Token,
+    EmbeddingResult, FinishReason, GenerationEvent, GenerationRequest, GenerationStream,
+    ModelFormat, ModelHandle, ModelSpec, Token,
 };
 
 /// A backend that pretends to run a model. Loading only checks the
@@ -195,6 +195,13 @@ impl InferenceBackend for MockBackend {
             .take(req.max_tokens as usize)
             .collect();
         let count = tokens.len() as u32;
+        // The cap cut the fixed text short: that is a length
+        // finish, like a real backend hitting max_tokens.
+        let reason = if (req.max_tokens as usize) < words.len() {
+            FinishReason::Length
+        } else {
+            FinishReason::Stop
+        };
         let deadline = req.timeout.map(|t| std::time::Instant::now() + t);
         let token = req.cancellation.clone();
         let (tx, rx) = mpsc::channel();
@@ -216,6 +223,7 @@ impl InferenceBackend for MockBackend {
             }
             let _ = tx.send(GenerationEvent::Finished {
                 tokens_generated: count,
+                reason,
             });
         });
         Ok(GenerationStream::new(rx))
@@ -234,15 +242,15 @@ impl InferenceBackend for MockBackend {
             )));
         }
         if texts.is_empty() {
-            return Err(FalconError::Internal(
-                "at least one text is required".to_string(),
+            return Err(FalconError::invalid_request(
+                "at least one text is required",
             ));
         }
         let mut vectors = Vec::with_capacity(texts.len());
         let mut prompt_tokens = 0u32;
         for text in texts {
             if text.trim().is_empty() {
-                return Err(FalconError::Internal("text must not be empty".to_string()));
+                return Err(FalconError::invalid_request("text must not be empty"));
             }
             prompt_tokens += text.split_whitespace().count() as u32;
             vectors.push(mock_embedding(text));
@@ -437,13 +445,19 @@ mod tests {
                 GenerationEvent::PromptTokens { .. } => {
                     panic!("mock backend sends no prompt count")
                 }
-                GenerationEvent::Finished { tokens_generated } => {
+                GenerationEvent::Finished {
+                    tokens_generated,
+                    reason,
+                } => {
                     assert_eq!(tokens_generated, 3);
+                    // max_tokens cut the fixed text short.
+                    assert_eq!(reason, FinishReason::Length);
                 }
                 GenerationEvent::Cancelled { .. } => panic!("mock generation was cancelled"),
                 GenerationEvent::BackendTimings { .. } => {
                     panic!("mock backend sends no timings")
                 }
+                GenerationEvent::Error { message } => panic!("mock generation failed: {message}"),
             }
         }
         assert_eq!(tokens, vec!["Hello", " from", " the"]);
@@ -481,6 +495,7 @@ mod tests {
                 GenerationEvent::BackendTimings { .. } => {
                     panic!("mock backend sends no timings")
                 }
+                GenerationEvent::Error { message } => panic!("mock generation failed: {message}"),
             }
         }
         assert!(cancelled, "expected a Cancelled event");
@@ -623,6 +638,7 @@ mod tests {
                 GenerationEvent::BackendTimings { .. } => {
                     panic!("mock backend sends no timings")
                 }
+                GenerationEvent::Error { message } => panic!("mock generation failed: {message}"),
             }
         }
         assert_eq!(tokens, vec!["Hello", " from"]);

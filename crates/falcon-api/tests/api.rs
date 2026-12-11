@@ -176,6 +176,7 @@ impl InferenceBackend for SplitStopBackend {
             }
             let _ = tx.send(GenerationEvent::Finished {
                 tokens_generated: count,
+                reason: falcon_backends::FinishReason::Stop,
             });
         });
         Ok(GenerationStream::new(rx))
@@ -500,7 +501,8 @@ async fn completions_return_mock_text() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["object"], "text_completion");
     assert_eq!(body["choices"][0]["text"], "Hello from the mock");
-    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    // max_tokens cut the mock's six tokens to four: length.
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
     assert_eq!(body["usage"]["completion_tokens"], 4);
     // prompt_tokens is unknown without a tokenizer: null, not a
     // made-up number.
@@ -997,6 +999,7 @@ impl InferenceBackend for SlowBackend {
             }
             let _ = tx.send(GenerationEvent::Finished {
                 tokens_generated: 100,
+                reason: falcon_backends::FinishReason::Stop,
             });
         });
         Ok(GenerationStream::new(rx))
@@ -1256,6 +1259,7 @@ impl InferenceBackend for ToolCallBackend {
             }
             let _ = tx.send(GenerationEvent::Finished {
                 tokens_generated: count,
+                reason: falcon_backends::FinishReason::Stop,
             });
         });
         Ok(GenerationStream::new(rx))
@@ -1386,7 +1390,7 @@ async fn chat_with_tools_but_no_call_returns_a_plain_message() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
     assert_eq!(body["choices"][0]["message"]["content"], "Hello from");
     assert!(body["choices"][0]["message"]["tool_calls"].is_null());
 }
@@ -1406,7 +1410,8 @@ async fn chat_with_tool_choice_none_skips_the_tools() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // No instruction was injected, so the backend answered plainly.
+    // No instruction was injected, so the backend answered plainly
+    // and ended on its own: stop, not length.
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
     assert_eq!(body["choices"][0]["message"]["content"], "Hello from");
 }
@@ -1454,4 +1459,417 @@ async fn chat_with_unknown_named_tool_choice_is_rejected() {
             .unwrap()
             .contains("unknown tool")
     );
+}
+
+/// A backend that emits one token, then fails mid-generation.
+struct MidStreamFailBackend {
+    loaded: std::collections::HashSet<ModelHandle>,
+    next_handle: u64,
+}
+
+impl MidStreamFailBackend {
+    fn new() -> Self {
+        Self {
+            loaded: std::collections::HashSet::new(),
+            next_handle: 1,
+        }
+    }
+}
+
+impl InferenceBackend for MidStreamFailBackend {
+    fn id(&self) -> BackendId {
+        BackendId::new("mid-stream-fail")
+    }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cpu
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            max_context_tokens: Some(8192),
+            streaming: true,
+            cancellation: true,
+            gpu_offload: false,
+            max_concurrent_generations: 1,
+        }
+    }
+
+    fn health(&self) -> BackendHealth {
+        BackendHealth::Healthy
+    }
+
+    fn load_model(&mut self, spec: &ModelSpec) -> Result<ModelHandle> {
+        if !spec.path.exists() {
+            return Err(FalconError::Io {
+                path: Some(spec.path.clone()),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "model file not found"),
+            });
+        }
+        let handle = ModelHandle(self.next_handle);
+        self.next_handle += 1;
+        self.loaded.insert(handle);
+        Ok(handle)
+    }
+
+    fn unload_model(&mut self, handle: ModelHandle) -> Result<()> {
+        if self.loaded.remove(&handle) {
+            Ok(())
+        } else {
+            Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )))
+        }
+    }
+
+    fn generate(
+        &mut self,
+        handle: ModelHandle,
+        _req: &GenerationRequest,
+    ) -> Result<GenerationStream> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(GenerationEvent::Token("half".to_string()));
+            let _ = tx.send(GenerationEvent::Error {
+                message: "llama.cpp failed to decode a token: boom".to_string(),
+            });
+        });
+        Ok(GenerationStream::new(rx))
+    }
+
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "mid-stream-fail backend cannot embed".to_string(),
+        ))
+    }
+
+    fn apply_chat_template(
+        &mut self,
+        _handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        Ok(messages
+            .iter()
+            .map(|m| format!("{}: {}", m.role, m.content))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn memory_usage(&self) -> BackendMemoryReport {
+        BackendMemoryReport {
+            used_bytes: 0,
+            available_bytes: None,
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        self.loaded.clear();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn finish_reason_length_at_the_cap_and_stop_at_a_natural_end() {
+    let (router, _dir) = loaded_router().await;
+    // The mock has six tokens; a cap below that is "length".
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "hi"}],
+               "max_tokens": 2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+    // A cap the mock finishes inside is "stop".
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "hi"}],
+               "max_tokens": 16}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    // Streaming: the final chunk carries "length" too.
+    let (status, body) = call_stream(
+        router,
+        r#"{"model": "alpha", "prompt": "hi", "max_tokens": 2, "stream": true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(r#""finish_reason":"length""#),
+        "no length finish in SSE body: {body}"
+    );
+    assert!(body.contains("data: [DONE]"));
+}
+
+#[tokio::test]
+async fn common_openai_fields_and_seed_min_p_are_accepted() {
+    let (router, _dir) = loaded_router().await;
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "hi", "name": "bob"}],
+               "max_tokens": 2, "seed": 42, "min_p": 0.05,
+               "presence_penalty": 0.5, "frequency_penalty": -0.5,
+               "logprobs": true, "top_logprobs": 3, "n": 1,
+               "user": "u-1", "parallel_tool_calls": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // n above 1 is refused, not silently served as one choice.
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi", "n": 2}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("only one choice")
+    );
+    // Penalties outside the OpenAI range are a 400.
+    let (status, _) = call(
+        router,
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi", "presence_penalty": 3.0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mid_generation_failure_is_a_500_not_a_200() {
+    let (router, _dir) = loaded_router_with(Box::new(MidStreamFailBackend::new())).await;
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi", "max_tokens": 4}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed to decode a token")
+    );
+    // Counted once in /metrics, not twice.
+    let (status, metrics) = call(router.clone(), Method::GET, "/metrics", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metrics["errors"], 1);
+    assert_eq!(metrics["scheduler"]["running"], 0);
+    // Streaming: partial token, then an error event and [DONE],
+    // never a final chunk claiming a normal finish.
+    let (status, body) = call_stream(
+        router.clone(),
+        r#"{"model": "alpha", "prompt": "hi", "max_tokens": 4, "stream": true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("half"), "SSE body: {body}");
+    assert!(body.contains("event: error"), "SSE body: {body}");
+    assert!(
+        body.contains("failed to decode a token"),
+        "SSE body: {body}"
+    );
+    assert!(
+        !body.contains(r#""finish_reason":"stop""#),
+        "SSE body: {body}"
+    );
+    assert!(body.contains("data: [DONE]"));
+    let (status, metrics) = call(router, Method::GET, "/metrics", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metrics["errors"], 2);
+}
+
+#[tokio::test]
+async fn metrics_errors_ignore_4xx_refusals() {
+    let (router, _dir) = loaded_router().await;
+    // A 400 (bad sampling), a 401 (no admin token) and a 409
+    // (wrong model): none of them is a server error.
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi", "temperature": 5.0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call_raw(
+        router.clone(),
+        Method::POST,
+        "/models/load",
+        &[("content-type", "application/json")],
+        r#"{"model":"alpha"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "beta", "prompt": "hi"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, metrics) = call(router, Method::GET, "/metrics", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metrics["errors"], 0);
+}
+
+#[tokio::test]
+async fn embeddings_are_bounded_and_release_their_reservation() {
+    let (router, _dir) = loaded_router().await;
+    let (status, before) = call(router.clone(), Method::GET, "/runtime", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let reserved_before = before["memory"]["reserved_bytes"].as_u64().unwrap();
+    let count_before = before["memory"]["reservation_count"].as_u64().unwrap();
+
+    // Too many inputs: 400, not an unbounded run.
+    let many: Vec<String> = (0..65).map(|i| format!("text {i}")).collect();
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": many}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("too many input texts")
+    );
+    // One text over the per-text token limit: 400, not 500.
+    // The mock tokenizes one token per word.
+    let long = "word ".repeat(2049);
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": long}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("per text")
+    );
+    // encoding_format other than float, and a dimensions
+    // mismatch, are 400s too.
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": "hi", "encoding_format": "base64"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": "hi", "dimensions": 4}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/embeddings",
+        json!({"model": "alpha", "input": "hi", "dimensions": 8, "user": "u-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The embed lease and its reservation are gone afterwards:
+    // the budget is back to exactly the loaded model's.
+    let (status, after) = call(router.clone(), Method::GET, "/runtime", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after["memory"]["reserved_bytes"].as_u64().unwrap(),
+        reserved_before
+    );
+    assert_eq!(
+        after["memory"]["reservation_count"].as_u64().unwrap(),
+        count_before
+    );
+    assert_eq!(after["scheduler"]["running"], 0);
+    // None of the 400s above counted as a server error.
+    let (status, metrics) = call(router, Method::GET, "/metrics", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metrics["errors"], 0);
+}
+
+#[tokio::test]
+async fn server_sampling_defaults_apply_and_requests_override_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = FalconConfig::default();
+    config.model_dir = dir.path().to_path_buf();
+    config.data_dir = dir.path().to_path_buf();
+    config.api.admin_token = Some(TOKEN.to_string());
+    config.api.sampling.max_tokens = Some(2);
+    config.api.sampling.temperature = Some(0.0);
+    let mut registry = BackendRegistry::new();
+    registry.register(Box::new(MockBackend::cpu())).unwrap();
+    let rt = Arc::new(Runtime::with_backends(config, registry).unwrap());
+    model_file(dir.path(), "alpha");
+    let (status, _) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let router = router(rt);
+    // No max_tokens in the request: the server default (2)
+    // applies, so the mock is cut at two tokens.
+    let (status, body) = call(
+        router.clone(),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["text"], "Hello from");
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+    // A request value wins over the server default.
+    let (status, body) = call(
+        router,
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi", "max_tokens": 16}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
 }

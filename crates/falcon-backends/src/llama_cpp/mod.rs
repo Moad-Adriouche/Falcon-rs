@@ -559,6 +559,18 @@ impl InferenceBackend for LlamaCppBackend {
         std::thread::spawn(move || {
             let mut loaded = loaded;
             let result = generate_with_context(&mut loaded, &req, &tx);
+            if let Err(e) = &result {
+                // The stream already started, so this failure has
+                // to travel on it: without an error event the
+                // caller sees a stream that just closed and can
+                // mistake partial text for a finished reply.
+                let message = match e {
+                    FalconError::Internal(text) | FalconError::InvalidRequest(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                let _ = tx.send(GenerationEvent::Error { message });
+                tracing::warn!("llama.cpp generation failed: {e}");
+            }
             if let Ok(mut map) = shared.lock() {
                 map.insert(handle, loaded);
             }
@@ -566,17 +578,14 @@ impl InferenceBackend for LlamaCppBackend {
                 set.remove(&handle);
             }
             busy.1.notify_all();
-            if let Err(e) = result {
-                tracing::warn!("llama.cpp generation failed: {e}");
-            }
         });
         Ok(GenerationStream::new(rx))
     }
 
     fn embed(&mut self, handle: ModelHandle, texts: &[String]) -> Result<EmbeddingResult> {
         if texts.is_empty() {
-            return Err(FalconError::Internal(
-                "at least one text is required".to_string(),
+            return Err(FalconError::invalid_request(
+                "at least one text is required",
             ));
         }
         // Same handoff as `generate`: take the model out of the

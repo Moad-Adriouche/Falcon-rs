@@ -25,8 +25,8 @@ pub fn run(
     texts: &[String],
 ) -> Result<EmbeddingResult> {
     if texts.is_empty() {
-        return Err(FalconError::Internal(
-            "at least one text is required".to_string(),
+        return Err(FalconError::invalid_request(
+            "at least one text is required",
         ));
     }
     let vocab = model.vocab();
@@ -36,23 +36,21 @@ pub fn run(
     let mut prompt_tokens = 0u32;
     for text in texts {
         if text.trim().is_empty() {
-            return Err(FalconError::Internal("text must not be empty".to_string()));
+            return Err(FalconError::invalid_request("text must not be empty"));
         }
         let tokens = vocab.tokenize(text.as_bytes(), true, true);
         if tokens.is_empty() {
-            return Err(FalconError::Internal(
-                "text tokenized to nothing".to_string(),
-            ));
+            return Err(FalconError::invalid_request("text tokenized to nothing"));
         }
         if tokens.len() > window {
-            return Err(FalconError::Internal(format!(
+            return Err(FalconError::invalid_request(format!(
                 "text ({} tokens) exceeds the context window ({} tokens)",
                 tokens.len(),
                 window
             )));
         }
         if tokens.len() > batch_limit {
-            return Err(FalconError::Internal(format!(
+            return Err(FalconError::invalid_request(format!(
                 "text ({} tokens) exceeds the embedding batch limit ({} tokens)",
                 tokens.len(),
                 batch_limit

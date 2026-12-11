@@ -473,10 +473,14 @@ pub fn estimate_inputs(
     gpu_layers: Option<u32>,
     hardware: &HardwareProfile,
 ) -> EstimateInputs {
-    let (architecture, quantization, layer_count) = match falcon_models::read_metadata(path) {
-        Ok(meta) => (meta.architecture, meta.quantization, meta.layer_count),
-        Err(_) => (None, None, None),
-    };
+    let (architecture, quantization, layer_count, kv_bytes_per_token) =
+        match falcon_models::read_metadata(path) {
+            Ok(meta) => {
+                let kv = meta.kv_bytes_per_token();
+                (meta.architecture, meta.quantization, meta.layer_count, kv)
+            }
+            Err(_) => (None, None, None, None),
+        };
     let dedicated_vram_known = hardware
         .gpus
         .iter()
@@ -495,8 +499,35 @@ pub fn estimate_inputs(
         batch_tokens: 512,
         gpu_layers,
         gpu_offload_fraction,
-        kv_bytes_per_token: None,
+        // From the GGUF header when it carries the fields; the
+        // estimator's flat default only when it does not.
+        kv_bytes_per_token,
     }
+}
+
+/// Estimate inputs for one embedding call on the loaded model.
+/// Embedding creates a second context (dropped again after the
+/// call), so the scheduler must reserve that context for the
+/// call's duration, on top of the loaded model's reservation.
+/// The scheduler credits what the loaded model already holds and
+/// reserves only the difference, so these inputs describe
+/// weights plus two contexts: doubled context and batch, plus
+/// one extra backend overhead in the file size. The net
+/// reservation is then exactly the second context (its KV cache,
+/// compute scratch and overhead), with the weights counted once.
+pub fn embed_estimate_inputs(
+    path: &std::path::Path,
+    context_tokens: u32,
+    gpu_layers: Option<u32>,
+    hardware: &HardwareProfile,
+) -> EstimateInputs {
+    let mut inputs = estimate_inputs(path, context_tokens, gpu_layers, hardware);
+    inputs.context_tokens = context_tokens.saturating_mul(2);
+    inputs.batch_tokens = inputs.batch_tokens.saturating_mul(2);
+    inputs.file_size_bytes = inputs
+        .file_size_bytes
+        .saturating_add(falcon_memory::DEFAULT_BACKEND_OVERHEAD_BYTES);
+    inputs
 }
 
 /// A random admin token: 24 bytes from the OS, hex-encoded.
@@ -544,6 +575,28 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(b"GGUF").unwrap();
         path
+    }
+
+    #[test]
+    fn embed_estimate_nets_to_the_second_context_only() {
+        let runtime = test_runtime();
+        let dir = runtime.config.model_dir.clone();
+        let path = model_file(&dir, "alpha");
+        let loaded =
+            falcon_memory::estimate(&estimate_inputs(&path, 4096, None, &runtime.hardware));
+        let embed =
+            falcon_memory::estimate(&embed_estimate_inputs(&path, 4096, None, &runtime.hardware));
+        // The scheduler credits the loaded reservation and
+        // reserves the difference: one more KV cache, one more
+        // compute scratch, one more backend overhead. The
+        // weights are not counted twice.
+        let net = embed.ram_bytes - loaded.ram_bytes;
+        let kv = 4096 * falcon_memory::DEFAULT_KV_BYTES_PER_TOKEN;
+        let compute = 512 * falcon_memory::DEFAULT_COMPUTE_BYTES_PER_TOKEN;
+        assert_eq!(
+            net,
+            kv + compute + falcon_memory::DEFAULT_BACKEND_OVERHEAD_BYTES
+        );
     }
 
     #[test]

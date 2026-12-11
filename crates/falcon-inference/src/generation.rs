@@ -57,6 +57,7 @@ mod tests {
             GenerationEvent::Token(" world".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 2,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let out = drain(&mut stream, &[]).unwrap();
@@ -74,6 +75,7 @@ mod tests {
             GenerationEvent::Token("\n".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 3,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let out = drain(&mut stream, &["\n".to_string()]).unwrap();

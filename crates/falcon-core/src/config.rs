@@ -94,8 +94,38 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
+/// Server-wide sampling defaults for the API (`[api.sampling]`).
+/// Every field is optional: an unset field keeps the engine
+/// default, a set field replaces it for every generation request
+/// that does not name its own value. Request fields always win.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ApiSamplingConfig {
+    /// Sampling temperature, 0.0-2.0 (0 = greedy).
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Top-k filtering, 0-100 (0 disables it).
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    /// Top-p (nucleus) filtering, (0.0, 1.0].
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    /// Min-p filtering, [0.0, 1.0] (0 disables it).
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    /// Repeat penalty, greater than 0 (1.0 disables it).
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    /// Sampler seed. A set seed makes runs repeatable for the
+    /// same model and prompt; greedy decoding ignores it.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Max tokens to generate when a request does not say.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
 /// API configuration (the server itself lands in Phase 9).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiConfig {
     /// Bind address. Default `127.0.0.1` - never `0.0.0.0` by default.
     #[serde(default = "default_api_host")]
@@ -108,6 +138,9 @@ pub struct ApiConfig {
     /// one at startup and prints it once to stderr. Never logged.
     #[serde(default)]
     pub admin_token: Option<String>,
+    /// Server-wide sampling defaults (`[api.sampling]`).
+    #[serde(default)]
+    pub sampling: ApiSamplingConfig,
 }
 
 fn default_api_host() -> String {
@@ -124,6 +157,7 @@ impl Default for ApiConfig {
             host: default_api_host(),
             port: default_api_port(),
             admin_token: None,
+            sampling: ApiSamplingConfig::default(),
         }
     }
 }
@@ -318,6 +352,62 @@ impl FalconConfig {
                     "api.admin_token",
                     "must not be empty when set",
                     source.map(Path::to_path_buf),
+                ));
+            }
+        }
+        // Server sampling defaults use the same ranges the API
+        // checks per request, so a bad default fails at startup
+        // with the config key named, not on the first request.
+        let sampling = &self.api.sampling;
+        let bad_sampling = |key: &str, message: String| {
+            FalconError::invalid_config(
+                format!("api.sampling.{key}"),
+                message,
+                source.map(Path::to_path_buf),
+            )
+        };
+        if let Some(t) = sampling.temperature {
+            if !(0.0..=2.0).contains(&t) {
+                return Err(bad_sampling(
+                    "temperature",
+                    "must be between 0.0 and 2.0".to_string(),
+                ));
+            }
+        }
+        if let Some(k) = sampling.top_k {
+            if !(0..=100).contains(&k) {
+                return Err(bad_sampling(
+                    "top_k",
+                    "must be between 0 and 100".to_string(),
+                ));
+            }
+        }
+        if let Some(p) = sampling.top_p {
+            if !(p > 0.0 && p <= 1.0) {
+                return Err(bad_sampling("top_p", "must be in (0.0, 1.0]".to_string()));
+            }
+        }
+        if let Some(p) = sampling.min_p {
+            if !(0.0..=1.0).contains(&p) {
+                return Err(bad_sampling(
+                    "min_p",
+                    "must be between 0.0 and 1.0".to_string(),
+                ));
+            }
+        }
+        if let Some(r) = sampling.repeat_penalty {
+            if !(r > 0.0) {
+                return Err(bad_sampling(
+                    "repeat_penalty",
+                    "must be greater than 0.0".to_string(),
+                ));
+            }
+        }
+        if let Some(n) = sampling.max_tokens {
+            if n == 0 {
+                return Err(bad_sampling(
+                    "max_tokens",
+                    "must be greater than 0".to_string(),
                 ));
             }
         }
@@ -687,5 +777,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("missions.code.temperature"));
+    }
+
+    #[test]
+    fn api_sampling_defaults_parse_and_default_to_unset() {
+        let config = FalconConfig::from_toml(
+            "[api.sampling]\ntemperature = 0.2\ntop_k = 20\ntop_p = 0.95\nmin_p = 0.05\nrepeat_penalty = 1.05\nseed = 42\nmax_tokens = 64\n",
+            None,
+        )
+        .unwrap();
+        let s = &config.api.sampling;
+        assert_eq!(s.temperature, Some(0.2));
+        assert_eq!(s.top_k, Some(20));
+        assert_eq!(s.top_p, Some(0.95));
+        assert_eq!(s.min_p, Some(0.05));
+        assert_eq!(s.repeat_penalty, Some(1.05));
+        assert_eq!(s.seed, Some(42));
+        assert_eq!(s.max_tokens, Some(64));
+        // No section at all: every field stays unset.
+        assert_eq!(
+            FalconConfig::default().api.sampling,
+            ApiSamplingConfig::default()
+        );
+        assert_eq!(FalconConfig::default().api.sampling.temperature, None);
+    }
+
+    #[test]
+    fn api_sampling_out_of_range_is_rejected_with_the_key() {
+        for (toml, key) in [
+            ("temperature = 2.5", "api.sampling.temperature"),
+            ("top_k = 101", "api.sampling.top_k"),
+            ("top_p = 0.0", "api.sampling.top_p"),
+            ("min_p = 1.5", "api.sampling.min_p"),
+            ("repeat_penalty = 0.0", "api.sampling.repeat_penalty"),
+            ("max_tokens = 0", "api.sampling.max_tokens"),
+        ] {
+            let err =
+                FalconConfig::from_toml(&format!("[api.sampling]\n{toml}\n"), None).unwrap_err();
+            assert!(err.to_string().contains(key), "{toml}: {err}");
+        }
     }
 }

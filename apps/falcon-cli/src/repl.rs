@@ -485,6 +485,9 @@ fn drain_printing(
                 cancelled = true;
                 break;
             }
+            GenerationEvent::Error { message } => {
+                return Err(FalconError::Internal(message));
+            }
         }
     }
     // Same post-truncation as the non-streaming drain, so the
@@ -992,6 +995,7 @@ mod tests {
             .unwrap();
         tx.send(GenerationEvent::Finished {
             tokens_generated: 2,
+            reason: falcon_backends::FinishReason::Stop,
         })
         .unwrap();
         drop(tx);

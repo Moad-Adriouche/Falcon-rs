@@ -114,6 +114,12 @@ pub fn drain_controlled(
                 cancelled = true;
                 break;
             }
+            // A backend failure mid-generation is an error, not
+            // a short reply: the partial text is dropped here so
+            // no caller presents it as a finished generation.
+            GenerationEvent::Error { message } => {
+                return Err(falcon_core::FalconError::Internal(message));
+            }
         }
     }
     let mut cut = text.len();
@@ -170,6 +176,7 @@ mod tests {
             GenerationEvent::Token("Hello".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 1,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let out = drain_controlled(&mut stream, &[], None, None).unwrap();
@@ -193,6 +200,7 @@ mod tests {
             },
             GenerationEvent::Finished {
                 tokens_generated: 2,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let out = drain_controlled(&mut stream, &[], None, None).unwrap();
@@ -218,6 +226,7 @@ mod tests {
             GenerationEvent::Token(" world".to_string()),
             GenerationEvent::Finished {
                 tokens_generated: 2,
+                reason: falcon_backends::FinishReason::Stop,
             },
         ]);
         let out = drain_controlled(&mut stream, &[], None, None).unwrap();
@@ -280,5 +289,17 @@ mod tests {
         assert!(!out.finished);
         assert!(out.cancelled);
         drop(tx);
+    }
+
+    #[test]
+    fn backend_error_mid_stream_is_an_error_not_a_short_reply() {
+        let mut stream = stream_with(vec![
+            GenerationEvent::Token("half".to_string()),
+            GenerationEvent::Error {
+                message: "llama.cpp failed to decode a token: boom".to_string(),
+            },
+        ]);
+        let err = drain_controlled(&mut stream, &[], None, None).unwrap_err();
+        assert!(err.to_string().contains("failed to decode a token"));
     }
 }

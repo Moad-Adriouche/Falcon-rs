@@ -91,7 +91,8 @@ fn print_startup(rt: &Runtime, bound: std::net::SocketAddr) {
     eprintln!("FALCON.rs API listening on http://{bound}");
     eprintln!("  models: {}", rt.config.model_dir.display());
     eprintln!("  read:   GET /health /v1/models /hardware /runtime /metrics");
-    eprintln!("  generate: POST /v1/completions /v1/chat/completions");
+    eprintln!("  generate: POST /v1/completions /v1/chat/completions /v1/embeddings");
+    eprintln!("  admin:  POST /models/load /models/unload, GET/POST/DELETE /v1/keys");
     if rt.admin_token_generated() {
         eprintln!(
             "  admin token (generated for this run, printed once): {}",

@@ -55,6 +55,42 @@ port = 8080
 CLI overrides: `falcon serve --host 127.0.0.1 --port 9090`
 overrides the file for that run.
 
+### `[api.sampling]`
+
+Server-wide sampling defaults for `POST /v1/completions` and
+`POST /v1/chat/completions`. Every key is optional; a field a
+request names always wins, and an unset key keeps the engine
+default.
+
+```toml
+[api.sampling]
+temperature = 0.7
+top_k = 40
+top_p = 0.9
+min_p = 0.0
+repeat_penalty = 1.1
+# seed = 42
+max_tokens = 128
+```
+
+- `temperature`: 0.0-2.0 (0 = greedy). Engine default 0.7.
+- `top_k`: 0-100 (0 disables it). Engine default 40.
+- `top_p`: (0.0, 1.0]. Engine default 0.9.
+- `min_p`: 0.0-1.0 (0 disables it). Engine default 0.
+- `repeat_penalty`: greater than 0 (1.0 disables it). Engine
+  default 1.1.
+- `seed`: sampler seed. A set seed makes runs repeatable for
+  the same model and prompt; greedy decoding ignores it.
+- `max_tokens`: greater than 0. Engine default 128.
+
+An out-of-range value is a startup error naming the key, for
+example `api.sampling.temperature`.
+
+The same values can be set for one run with flags:
+`falcon serve --temperature 0.2 --top-k 20 --top-p 0.95
+--min-p 0.05 --repeat-penalty 1.05 --seed 7 --max-tokens 256`.
+A flag overrides the matching config key for that run.
+
 ### `[memory]`
 
 ```toml

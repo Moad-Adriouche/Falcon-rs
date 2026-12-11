@@ -11,7 +11,7 @@ use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
-use crate::types::{ChatMessage, GenerationEvent, GenerationRequest};
+use crate::types::{ChatMessage, FinishReason, GenerationEvent, GenerationRequest};
 
 /// JSON grammar for JSON mode, copied from llama.cpp's
 /// `json.gbnf` (llama-cpp-2 0.1.161 ships the same file under
@@ -235,6 +235,10 @@ pub fn run(
 
     let mut sampler = sampler_chain(model, model.n_vocab(), req)?;
     let mut generated: u32 = 0;
+    // Length until proven otherwise: only EOS or a stop sequence
+    // makes this a natural stop. Leaving the loop because
+    // generated reached max_tokens is the cap.
+    let mut reason = FinishReason::Length;
     let mut text = String::new();
     let mut sample_total = Duration::ZERO;
     while generated < req.max_tokens {
@@ -252,6 +256,7 @@ pub fn run(
         let token = sampler.sample(&ctx, -1);
         sample_total += sample_started.elapsed();
         if vocab.is_eog(token) {
+            reason = FinishReason::Stop;
             break;
         }
         let piece = vocab.token_to_piece(token, true, None);
@@ -263,6 +268,7 @@ pub fn run(
         }
         generated += 1;
         if stop_hit(&text, &req.stop_sequences) {
+            reason = FinishReason::Stop;
             break;
         }
         // Feed the sampled token back in for the next step.
@@ -309,6 +315,7 @@ pub fn run(
     );
     let _ = tx.send(GenerationEvent::Finished {
         tokens_generated: generated,
+        reason,
     });
     Ok(generated)
 }
@@ -355,13 +362,13 @@ fn sampler_chain(
             chain.push(LlamaSampler::min_p(req.min_p, 1));
         }
     }
-    if req.repeat_penalty != 1.0 {
+    if req.repeat_penalty != 1.0 || req.frequency_penalty != 0.0 || req.presence_penalty != 0.0 {
         chain.push(LlamaSampler::penalties(
             n_vocab,
             64,
             req.repeat_penalty,
-            0.0,
-            0.0,
+            req.frequency_penalty,
+            req.presence_penalty,
         ));
     }
     if req.temperature <= 0.0 {

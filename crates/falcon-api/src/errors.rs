@@ -96,12 +96,24 @@ impl ApiError {
         &self.message
     }
 
+    pub fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
     /// Map a [`FalconError`] to an API error. Messages that name a
     /// client-side problem (bad request, unknown model, busy model)
     /// get 4xx; memory pressure gets 503; the rest is a 500.
     /// Paths in `redact` are replaced before the message is sent.
     pub fn from_falcon(err: FalconError, redact: &[PathBuf]) -> Self {
         match &err {
+            // The caller asked for something invalid (over-limit
+            // embedding, too many inputs): a plain 400, decided
+            // by the error type, not by reading the message.
+            FalconError::InvalidRequest(text) => Self::bad_request(redact_paths(text, redact)),
             FalconError::Memory(_) => Self::unavailable(redact_paths(&err.to_string(), redact)),
             FalconError::Lifecycle(_) => Self::conflict(redact_paths(&err.to_string(), redact)),
             FalconError::NotImplemented(_) => Self::new(
@@ -123,6 +135,25 @@ impl ApiError {
             }
             FalconError::Io { .. } => Self::internal(redact_paths(&err.to_string(), redact)),
         }
+    }
+}
+
+/// True when this failure is the server's fault (the status
+/// `from_falcon` would give it is 5xx). `/metrics` counts only
+/// these as errors: a 4xx refusal is the client being told no,
+/// not a server failure, and counting it makes the error count
+/// useless for alerting.
+pub fn is_server_error(err: &FalconError) -> bool {
+    match err {
+        FalconError::InvalidRequest(_) | FalconError::Lifecycle(_) => false,
+        FalconError::Internal(text) => classify_internal(text, String::new())
+            .status()
+            .is_server_error(),
+        FalconError::Memory(_)
+        | FalconError::NotImplemented(_)
+        | FalconError::Config(_)
+        | FalconError::InvalidConfig { .. }
+        | FalconError::Io { .. } => true,
     }
 }
 
@@ -149,6 +180,9 @@ fn classify_internal(text: &str, message: String) -> ApiError {
         || text.starts_with("top_k")
         || text.starts_with("top_p")
         || text.starts_with("repeat_penalty")
+        || text.starts_with("presence_penalty")
+        || text.starts_with("frequency_penalty")
+        || text.starts_with("min_p")
         || text.starts_with("timeout must be greater than zero")
         || text.starts_with("context overflow")
     {
@@ -235,6 +269,34 @@ mod tests {
         let err =
             ApiError::from_falcon(FalconError::Internal("no model is loaded".to_string()), &[]);
         assert_eq!(err.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn invalid_request_is_400() {
+        let err = ApiError::from_falcon(
+            FalconError::invalid_request(
+                "text (4000 tokens) exceeds the embedding batch limit (2048 tokens)",
+            ),
+            &[],
+        );
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert!(!is_server_error(&FalconError::invalid_request("nope")));
+    }
+
+    #[test]
+    fn server_error_classification_matches_the_status() {
+        assert!(is_server_error(&FalconError::Internal(
+            "llama.cpp failed to decode a token: boom".to_string()
+        )));
+        assert!(is_server_error(&FalconError::memory("does not fit")));
+        // Client errors and refusals are not server errors.
+        assert!(!is_server_error(&FalconError::Internal(
+            "prompt must not be empty".to_string()
+        )));
+        assert!(!is_server_error(&FalconError::Internal(
+            "unknown model 'foo'".to_string()
+        )));
+        assert!(!is_server_error(&FalconError::lifecycle("busy")));
     }
 
     #[test]

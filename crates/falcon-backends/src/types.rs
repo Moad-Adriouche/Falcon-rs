@@ -262,6 +262,14 @@ pub struct GenerationRequest {
     pub top_k: i32,
     pub top_p: f32,
     pub repeat_penalty: f32,
+    /// Presence penalty, -2.0 to 2.0 (the OpenAI range). A
+    /// positive value penalises tokens that already appeared,
+    /// once, however often they appeared. 0.0 disables it.
+    pub presence_penalty: f32,
+    /// Frequency penalty, -2.0 to 2.0. A positive value
+    /// penalises tokens in proportion to how often they already
+    /// appeared. 0.0 disables it.
+    pub frequency_penalty: f32,
     /// Minimum-p filtering, [0.0, 1.0]. 0.0 disables it.
     pub min_p: f32,
     /// Sampler seed. `None` means the backend picks one (currently
@@ -309,6 +317,8 @@ impl Default for GenerationRequest {
             top_k: 40,
             top_p: 0.9,
             repeat_penalty: 1.1,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             min_p: 0.0,
             seed: None,
             threads: None,
@@ -318,6 +328,26 @@ impl Default for GenerationRequest {
             timeout: None,
             cancellation: None,
             json_mode: false,
+        }
+    }
+}
+
+/// Why a generation finished. `Stop` is a natural end: EOS or a
+/// stop sequence. `Length` means the `max_tokens` cap cut it off;
+/// the model may have had more to say. The API reports these as
+/// the OpenAI `finish_reason` values "stop" and "length".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+}
+
+impl FinishReason {
+    /// The OpenAI `finish_reason` string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
         }
     }
 }
@@ -337,6 +367,15 @@ pub enum GenerationEvent {
     },
     Finished {
         tokens_generated: u32,
+        reason: FinishReason,
+    },
+    /// The backend failed mid-generation, after the stream had
+    /// already started. Text sent before this event is partial:
+    /// callers must surface the failure, not present the partial
+    /// text as a finished reply. The message is the backend's
+    /// error text, without any wrapper prefix.
+    Error {
+        message: String,
     },
     /// The generation stopped early because the cancellation token
     /// was cancelled or the timeout ran out. Text sent before this
