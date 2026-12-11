@@ -2,8 +2,7 @@
 //! Every run gets a temp HOME, so the data dir (and therefore the
 //! registry and the model dir) is a scratch dir: the real registry
 //! is never touched. The full flow needs a GGUF file; set
-//! FALCON_TEST_MODEL, or let it fall back to the mmproj test file
-//! under the real HOME. Help and unknown-name checks need no model
+//! FALCON_TEST_MODEL. Help and unknown-name checks need no model
 //! file and run by default.
 
 mod common;
@@ -52,11 +51,7 @@ fn test_model_path() -> Option<PathBuf> {
         }
         return None;
     }
-    let home = std::env::var_os("HOME")?;
-    let path = PathBuf::from(home)
-        .join(".local/share/falcon/models")
-        .join("mmproj-tinyopenjev-for-testing-Q8_0.gguf");
-    path.exists().then_some(path)
+    None
 }
 
 #[test]
