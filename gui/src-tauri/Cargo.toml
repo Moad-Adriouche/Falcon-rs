@@ -1,10 +1,16 @@
 [package]
 name = "falcon-gui"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 rust-version = "1.85"
-description = "FALCON desktop GUI v0.0.2: Tauri app shell around the liquid-glass prototype"
+description = "FALCON desktop GUI v0.0.3: Tauri app shell around the liquid-glass prototype"
 authors = ["Moad Adriouche"]
+
+# Empty workspace table: the GUI is its own crate, not a member
+# of the falcon CLI workspace. Without this, cargo refuses to
+# build gui/src-tauri from inside the falcon repo tree, and the
+# release profile below would not be the one that applies.
+[workspace]
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -19,3 +25,11 @@ ureq = { version = "3", features = ["json"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+# Strip the symbol table from shipped binaries (about 5 MB on
+# falcon-gui). Debug builds keep symbols. To keep a symbols copy
+# of a release build, build once with strip disabled, for example
+# CARGO_PROFILE_RELEASE_STRIP=false cargo build --release, and
+# copy target/release/falcon-gui aside before the stripped build.
+[profile.release]
+strip = "symbols"

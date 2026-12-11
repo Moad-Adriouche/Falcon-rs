@@ -1,9 +1,11 @@
-# FALCON Desktop GUI v0.0.2
+# FALCON Desktop GUI v0.0.3
 
 Tauri 2 app shell for the FALCON desktop GUI, with accounts,
 auto backend lifecycle, Phase 2 backend wiring, and an
-integrated terminal. v0.0.1 was never committed; v0.0.2 is the
-first committed version and includes all v0.0.1 fixes.
+integrated terminal. v0.0.1 was never committed; v0.0.2 was the
+first committed version and includes all v0.0.1 fixes. v0.0.3 is
+the current version: bug fixes, performance, and packaging work
+on top of v0.0.2, with no new pages.
 
 ## Run it
 
@@ -34,8 +36,52 @@ with `cargo tauri icon` and the 10 runtime window-icon renders from
 the SVGs with rsvg-convert.
 
 Bundles land in `src-tauri/target/release/bundle/`: `deb/` and
-`appimage/`. Only these two formats are built for v0.0.2; .exe, .app,
+`appimage/`. Only these two formats are built for v0.0.3; .exe, .app,
 .rpm, .arch, and .hap are later rounds.
+
+### Packaging notes (v0.0.3)
+
+Release binaries are stripped of their symbol table
+(`strip = "symbols"` in `src-tauri/Cargo.toml`, and in the falcon
+workspace root `Cargo.toml` for the CLI). That is about 5 MB off
+`falcon-gui` and about 2.3 MB off `falcon`. Debug builds keep
+symbols. To keep a symbols copy of a release build for debugging,
+build once with stripping off and copy the binary aside before the
+normal build overwrites it:
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=false cargo build --release
+cp target/release/falcon-gui /tmp/falcon-gui.with-symbols
+```
+
+The AppImage carries a full WebKitGTK, so it is far bigger than the
+.deb. `scripts/slim-appimage.sh` trims the AppDir linuxdeploy
+produces: duplicated soname copies in `usr/lib` become symlinks
+(about 19 MiB uncompressed), and the per-library copyright files
+under `usr/share/doc` plus the `girepository-1.0` typelibs go away
+(about 4.6 MB more). Measured on the v0.0.2 AppDir: 274,015,159
+bytes down to 249,434,572 uncompressed. The packed AppImage only
+shrank by about 0.9 MB (84,232,696 to 83,319,288 bytes in the same
+test), because squashfs already deduplicates identical files; the
+win is mostly in extracted size. Stripping the GUI binary is the
+bigger packed-size saving. Tauri has no hook between AppDir creation and
+packing, so the order is build first, then slim and repack:
+
+```sh
+cd src-tauri
+umask 0022 && APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build --bundles appimage
+cd ..
+scripts/slim-appimage.sh --check src-tauri/target/release/bundle/appimage/FALCON.AppDir
+scripts/slim-appimage.sh src-tauri/target/release/bundle/appimage/FALCON.AppDir \
+  --repack src-tauri/target/release/bundle/appimage/FALCON_0.0.3_amd64.AppImage
+```
+
+GStreamer stays. The GUI plays no audio or video and
+`bundle.linux.appimage.bundleMediaFramework` is false, so no media
+framework or asset plugin is bundled, but `libwebkit2gtk` links ten
+`libgst*` libraries directly and the loader needs them present
+before any page loads. The script checks this itself and refuses to
+drop them while a shipped binary needs them.
 
 ## Layout
 

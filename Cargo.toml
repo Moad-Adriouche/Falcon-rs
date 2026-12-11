@@ -40,5 +40,9 @@ debug = true
 
 [profile.release]
 debug = false
+# Strip the symbol table from shipped binaries (about 2.3 MB on
+# the falcon CLI). To keep a symbols copy, build once with
+# CARGO_PROFILE_RELEASE_STRIP=false and copy the binary aside.
+strip = "symbols"
 lto = "thin"
 codegen-units = 1
