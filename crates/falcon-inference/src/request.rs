@@ -26,9 +26,10 @@ pub fn validate_chat_messages(messages: &[ChatMessage]) -> Result<()> {
     Ok(())
 }
 
-/// Validate a generation request against a context window of
-/// `context_tokens` tokens.
-pub fn validate_request(req: &GenerationRequest, context_tokens: u32) -> Result<()> {
+/// Validate a generation request. `context_tokens` is the loaded
+/// window; the backend enforces prompt fit against it, since it
+/// owns the tokenizer, so validation here does not use it.
+pub fn validate_request(req: &GenerationRequest, _context_tokens: u32) -> Result<()> {
     if !req.chat_messages.is_empty() {
         if !req.prompt.trim().is_empty() {
             return Err(FalconError::Internal(
@@ -81,18 +82,16 @@ pub fn validate_request(req: &GenerationRequest, context_tokens: u32) -> Result<
             "threads must be at least 1".to_string(),
         ));
     }
+    if req.threads_batch == Some(0) {
+        return Err(FalconError::Internal(
+            "threads_batch must be at least 1".to_string(),
+        ));
+    }
     if let Some(timeout) = req.timeout {
         if timeout == Duration::ZERO {
             return Err(FalconError::Internal(
                 "timeout must be greater than zero".to_string(),
             ));
-        }
-    }
-    if let Some(limit) = req.context_limit {
-        if limit == 0 || limit > context_tokens {
-            return Err(FalconError::Internal(format!(
-                "context_limit {limit} is out of range (1-{context_tokens})"
-            )));
         }
     }
     Ok(())
@@ -161,17 +160,10 @@ mod tests {
         req.threads = Some(0);
         assert!(validate_request(&req, 4096).is_err());
         let mut req = request();
-        req.threads = Some(2);
-        assert!(validate_request(&req, 4096).is_ok());
-    }
-
-    #[test]
-    fn context_limit_beyond_the_window_is_rejected() {
-        let mut req = request();
-        req.context_limit = Some(8192);
+        req.threads_batch = Some(0);
         assert!(validate_request(&req, 4096).is_err());
         let mut req = request();
-        req.context_limit = Some(2048);
+        req.threads_batch = Some(2);
         assert!(validate_request(&req, 4096).is_ok());
     }
 

@@ -12,9 +12,13 @@
 /// KV cache bytes per context token, used when the caller does not
 /// supply one. 128 KiB covers roughly a 24-32 layer model with a
 /// 1024-2048 hidden size in fp16 KV (2 * layers * hidden * 2
-/// bytes). The real Qwen2.5-0.5B needs about 84 KiB per token, so
-/// the default overestimates it by about half; overestimating is
-/// the safe direction for a budget check.
+/// bytes). It is a conservative fallback, not a measured figure:
+/// callers that read the GGUF header pass the computed value
+/// instead (layers x KV heads x head dim x 2 bytes x 2 for K and
+/// V). The real Qwen2.5-0.5B needs 12,288 bytes per token from its
+/// header (24 layers x 2 KV heads x 64 dim), about a tenth of this
+/// default, so the default overestimates it by about 10x;
+/// overestimating is the safe direction for a budget check.
 pub const DEFAULT_KV_BYTES_PER_TOKEN: u64 = 128 * 1024;
 /// Fixed backend overhead per loaded model: context structures,
 /// sampler state, and bookkeeping. A round number, labelled as an
@@ -227,10 +231,13 @@ mod tests {
 
     #[test]
     fn kv_override_is_recorded_and_used() {
+        // 12,288 B/token is the Qwen2.5-0.5B figure computed from
+        // its GGUF header (24 layers x 2 KV heads x 64 head dim
+        // x 2 bytes x 2 for K and V).
         let mut in_ = inputs(100, 4096);
-        in_.kv_bytes_per_token = Some(84 * 1024);
+        in_.kv_bytes_per_token = Some(12_288);
         let est = estimate(&in_);
-        assert_eq!(est.components[1].bytes, 4096 * 84 * 1024);
-        assert_eq!(est.inputs.kv_bytes_per_token, Some(84 * 1024));
+        assert_eq!(est.components[1].bytes, 4096 * 12_288);
+        assert_eq!(est.inputs.kv_bytes_per_token, Some(12_288));
     }
 }

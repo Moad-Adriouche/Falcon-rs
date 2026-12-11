@@ -164,6 +164,14 @@ impl InferenceEngine {
             .as_ref()
             .ok_or_else(|| FalconError::Internal("no model is loaded".to_string()))?;
         validate_request(req, loaded.context_tokens)?;
+        // The backend clears (or reuses only the shared prefix
+        // of) the KV cache every generation, so tokens generated
+        // by earlier generations are no longer in the window.
+        // Resetting here keeps the window honest: it budgets this
+        // generation only, instead of counting generated tokens
+        // forever until the server wedges after about 31 full
+        // generations at the default settings.
+        self.window.reset();
         self.window.try_reserve(0, req.max_tokens)?;
         let backend = self.registry.get_mut(&loaded.backend_id).ok_or_else(|| {
             FalconError::Internal(format!(
@@ -219,6 +227,10 @@ impl InferenceEngine {
             .as_ref()
             .ok_or_else(|| FalconError::Internal("no model is loaded".to_string()))?;
         validate_request(req, loaded.context_tokens)?;
+        // Same reset as `generate`: the window budgets this
+        // generation only, and the caller records the tokens the
+        // stream actually produced via `record_generated`.
+        self.window.reset();
         self.window.try_reserve(0, req.max_tokens)?;
         let backend = self.registry.get_mut(&loaded.backend_id).ok_or_else(|| {
             FalconError::Internal(format!(
@@ -498,7 +510,44 @@ mod tests {
         assert_eq!(second.tokens_generated, 4);
         assert!(second.finished);
         assert!(engine.is_loaded());
-        assert_eq!(engine.context_window().used_tokens(), 6);
+        // The window resets per generation (B2 fix), so it holds
+        // the second generation's 4 tokens, not the running total.
+        assert_eq!(engine.context_window().used_tokens(), 4);
+        engine.unload().unwrap();
+    }
+
+    #[test]
+    fn many_small_generations_do_not_wedge_the_window() {
+        // B2 repro, mock scale: a 10-token window with 2-token
+        // generations would wedge after 5 generations if the
+        // window kept counting forever (2 x 5 = 10, the 6th
+        // reservation fails). Resetting per generation keeps
+        // every generation answering.
+        let mut engine = engine_with_mock();
+        let hardware = detect().unwrap();
+        let file = model_file();
+        engine
+            .load(
+                &ModelSpec {
+                    path: file.path().to_path_buf(),
+                    format: falcon_backends::ModelFormat::Gguf,
+                    context_tokens: 10,
+                    gpu_layers: None,
+                },
+                &hardware,
+            )
+            .unwrap();
+        for turn in 0..12 {
+            let out = engine
+                .generate(&GenerationRequest {
+                    prompt: "hi".to_string(),
+                    max_tokens: 2,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("turn {turn}: generation failed: {e}"));
+            assert!(out.finished, "turn {turn}: generation did not finish");
+            assert_eq!(engine.context_window().used_tokens(), 2);
+        }
         engine.unload().unwrap();
     }
 

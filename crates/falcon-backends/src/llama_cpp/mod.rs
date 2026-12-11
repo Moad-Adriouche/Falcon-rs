@@ -43,6 +43,24 @@ fn llama_backend() -> Result<&'static LlamaBackend> {
     }
 }
 
+/// The ggml CPU info as llama.cpp reports it at runtime, for
+/// example which SIMD sets the running kernels use. Read off the
+/// static string `llama_print_system_info` returns, copied at
+/// once. `llama-cpp-2` 0.1.161 exposes no wrapper for it, so this
+/// calls the sys crate directly, like the flash-attention enum
+/// constant below.
+pub fn system_info() -> String {
+    let ptr = unsafe { llama_cpp_sys_2::llama_print_system_info() };
+    if ptr.is_null() {
+        return "unknown".to_string();
+    }
+    // SAFETY: the pointer names a static C string, valid for the
+    // process lifetime, and it is copied before this returns.
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Create the loaded model's context on first use, and report how
 /// long creation took. Later generations reuse it (`None`): the
 /// KV cache is cleared and the perf counters reset at the start
@@ -63,6 +81,13 @@ fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<O
                 loaded.context_threads
             );
         }
+        if loaded.context_threads_batch != req.threads_batch {
+            tracing::warn!(
+                "batch threads {:?} requested but the context was created with {:?}; ignoring",
+                req.threads_batch,
+                loaded.context_threads_batch
+            );
+        }
         if loaded.context_flash_attn != req.flash_attn {
             tracing::warn!(
                 "flash attention {} requested but the context was created with {}; ignoring",
@@ -78,13 +103,27 @@ fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<O
     // See the `no_perf` note in D-13: llama.cpp's own default
     // disables perf timings, which would leave the backend timing
     // counters at zero.
+    // n_ubatch is set explicitly to match n_batch (2048), capped
+    // at n_ctx so a small context never asks for a ubatch above
+    // its batch: the upstream default is 512, so a long prompt
+    // paid one graph launch per 512 tokens. A bigger ubatch grows
+    // the compute buffer (309.52 MiB at ubatch 512 for this
+    // model), so watch peak RSS when this changes.
+    let n_ubatch = loaded.spec.context_tokens.min(2048);
     let mut params = LlamaContextParams::default()
         .with_n_ctx(Some(n_ctx))
+        .with_n_ubatch(n_ubatch)
         .with_no_perf(false);
+    // Generation threads and batch threads are separate settings:
+    // prompt processing is parallel-friendly, single-token
+    // generation is not. A batch request without its own value
+    // falls back to the generation count, which is the old
+    // behaviour; with neither set, llama.cpp defaults apply.
     if let Some(threads) = req.threads {
-        params = params
-            .with_n_threads(threads as i32)
-            .with_n_threads_batch(threads as i32);
+        params = params.with_n_threads(threads as i32);
+    }
+    if let Some(batch_threads) = req.threads_batch.or(req.threads) {
+        params = params.with_n_threads_batch(batch_threads as i32);
     }
     if req.flash_attn {
         // Forced on, not auto: llama.cpp skips its support probe
@@ -113,6 +152,7 @@ fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<O
     let ctx: LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
     loaded.context = Some(ctx);
     loaded.context_threads = req.threads;
+    loaded.context_threads_batch = req.threads_batch;
     loaded.context_flash_attn = req.flash_attn;
     Ok(Some(elapsed))
 }
@@ -123,8 +163,10 @@ fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<O
 /// embeddings, and a generative model reports pooling none, so
 /// `embeddings_seq_ith` would fail on it. Mean pooling is the
 /// standard choice for sentence vectors from a generative model.
-/// Same lifetime rule as `ensure_context`: the context and the
-/// model live in one `LoadedModel`, dropped as a whole.
+/// The context is dropped after each `embed` call (see `embed`),
+/// so this creates a fresh one per call. Same lifetime rule as
+/// `ensure_context`: the context and the model live in one
+/// `LoadedModel`, dropped as a whole.
 fn ensure_embed_context(loaded: &mut LoadedModel) -> Result<()> {
     if loaded.embed_context.is_some() {
         return Ok(());
@@ -163,6 +205,41 @@ fn tokenize_with(model: &LlamaModel, text: &str) -> Vec<Token> {
         .collect()
 }
 
+/// Prompt fit against the context window and the batch limit,
+/// checked synchronously before a generation worker starts.
+/// Same limits `generate::run` enforces inside the worker: the
+/// prompt plus `max_tokens` must fit the window, and the prompt
+/// alone must fit one batch, because llama.cpp decodes it in a
+/// single batch and aborts the process past `n_batch`. The batch
+/// limit is `min(context_tokens, 2048)`: FALCON never sets
+/// `n_batch`, so llama.cpp's default 2048 applies, clamped to
+/// the context at creation.
+fn check_prompt_fit(
+    model: &LlamaModel,
+    req: &GenerationRequest,
+    context_tokens: u32,
+) -> Result<()> {
+    let prompt_tokens = model.vocab().tokenize(req.prompt.as_bytes(), true, true);
+    let window = context_tokens as usize;
+    if prompt_tokens.len() + req.max_tokens as usize > window {
+        return Err(FalconError::Internal(format!(
+            "prompt ({} tokens) + max_tokens ({}) exceeds the context window ({} tokens)",
+            prompt_tokens.len(),
+            req.max_tokens,
+            window
+        )));
+    }
+    let batch_limit = window.min(2048);
+    if prompt_tokens.len() > batch_limit {
+        return Err(FalconError::Internal(format!(
+            "prompt ({} tokens) exceeds the batch limit ({} tokens); shorten the prompt or load the model with a larger batch limit",
+            prompt_tokens.len(),
+            batch_limit
+        )));
+    }
+    Ok(())
+}
+
 /// Run one generation on a loaded model, creating its context on
 /// first use and reusing it after that. Returns the tokens
 /// generated.
@@ -173,7 +250,14 @@ fn generate_with_context(
 ) -> Result<u32> {
     let context_init = ensure_context(loaded, req)?;
     let ctx = loaded.context.as_mut().unwrap();
-    generate::run(&mut loaded.model, ctx, req, tx, context_init)
+    generate::run(
+        &mut loaded.model,
+        ctx,
+        req,
+        tx,
+        context_init,
+        &mut loaded.kv_prefix,
+    )
 }
 
 /// A loaded model, kept in the shared map so a generation worker can
@@ -191,7 +275,11 @@ struct LoadedModel {
     /// Threads and flash attention the generation context was
     /// created with, for the reuse warning in `ensure_context`.
     context_threads: Option<u32>,
+    context_threads_batch: Option<u32>,
     context_flash_attn: bool,
+    /// Tokens the generation context's KV cache holds, for
+    /// prefix reuse across generations (see `generate::KvPrefix`).
+    kv_prefix: generate::KvPrefix,
     model: LlamaModel,
     spec: ModelSpec,
     file_size_bytes: u64,
@@ -219,6 +307,14 @@ impl LlamaCppBackend {
     /// backend on first call; later calls reuse it.
     pub fn new() -> Result<Self> {
         llama_backend()?;
+        // Log which ggml CPU kernels actually run, so a run can
+        // prove AVX2 is in use instead of resting on the CMake
+        // cache. Logged once, at backend init, at debug level:
+        // the log writer is stdout, so an info line here would
+        // land in `falcon run` output and break seed-repeat
+        // comparisons. `falcon doctor` prints the same line on
+        // stdout without a timestamp.
+        tracing::debug!("ggml CPU: {}", system_info());
         Ok(Self {
             loaded: Arc::new(Mutex::new(HashMap::new())),
             next_handle: AtomicU64::new(1),
@@ -355,7 +451,9 @@ impl InferenceBackend for LlamaCppBackend {
                 context: None,
                 embed_context: None,
                 context_threads: None,
+                context_threads_batch: None,
                 context_flash_attn: false,
+                kv_prefix: generate::KvPrefix::default(),
                 model,
                 spec: spec.clone(),
                 file_size_bytes,
@@ -437,6 +535,17 @@ impl InferenceBackend for LlamaCppBackend {
                 }
             }
         }
+        // Prompt fit is checked here, before the worker starts,
+        // not only inside it: an error raised on the worker
+        // thread is only logged, and the stream then just closes,
+        // so the API would answer 200 with an empty completion
+        // instead of the 400 the client needs. The worker keeps
+        // its own check as well (see `generate::run`), for
+        // callers that reach it directly.
+        if let Err(e) = check_prompt_fit(&loaded.model, &req, loaded.spec.context_tokens) {
+            self.lock_models().insert(handle, loaded);
+            return Err(e);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let shared = Arc::clone(&self.loaded);
         let busy = Arc::clone(&self.busy);
@@ -496,6 +605,13 @@ impl InferenceBackend for LlamaCppBackend {
             let ctx = loaded.embed_context.as_mut().unwrap();
             embed::run(&loaded.model, ctx, texts)
         })();
+        // The embedding context is dropped between calls, not held
+        // for the loaded model's lifetime: a second full-n_ctx
+        // context costs about 310 MiB of compute buffer at 4096,
+        // and holding it after one embedding leaves that memory
+        // committed until unload. Creating it again costs one
+        // context allocation on the next embedding call.
+        loaded.embed_context = None;
         self.lock_models().insert(handle, loaded);
         result
     }

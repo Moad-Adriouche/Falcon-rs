@@ -58,7 +58,10 @@ fn generate(
 /// produces for the same prompt: the KV cache from the first
 /// generation must not leak into the second. The backend
 /// timings are also reported per generation (counters reset),
-/// not accumulated across them.
+/// not accumulated across them. With KV prefix reuse, the
+/// reused prompt eval counts only the suffix past the shared
+/// prefix, so its prompt token count is at most the fresh
+/// load's, never more.
 #[test]
 #[ignore]
 fn second_generation_reuses_context_and_matches_fresh_load() {
@@ -88,8 +91,11 @@ fn second_generation_reuses_context_and_matches_fresh_load() {
     assert!(prompt_tokens > 0, "prompt token count was zero");
     backend.unload_model(handle).unwrap();
 
-    // Same prompt on a fresh load must give the same text, and
-    // the same prompt token count.
+    // Same prompt on a fresh load must give the same text. The
+    // prompt token count on the reused context is the suffix
+    // past the shared prefix ("The capital of" is shared with
+    // the first prompt), so it is smaller than the fresh count,
+    // not equal to it.
     let handle = backend
         .load_model(&ModelSpec {
             path,
@@ -102,7 +108,190 @@ fn second_generation_reuses_context_and_matches_fresh_load() {
     assert_eq!(reused_text, fresh_text);
     let (_, fresh_prompt_tokens) =
         fresh_timings.expect("backend timings reported on the fresh load");
-    assert_eq!(prompt_tokens, fresh_prompt_tokens);
+    assert!(
+        prompt_tokens < fresh_prompt_tokens,
+        "reused prompt eval counted {prompt_tokens} tokens, fresh counted {fresh_prompt_tokens}: prefix reuse did not shrink the decode"
+    );
+    backend.unload_model(handle).unwrap();
+    assert!(backend.shutdown().is_ok());
+}
+
+/// Greedy output with the repeat penalty on must match greedy
+/// output with it off, for a short prompt where the penalty does
+/// not move the argmax: the sampler reorder (penalty after top-k /
+/// top-p) must not change output in that case. It legitimately
+/// differs when the penalty would demote the argmax or move a
+/// token across the top-k boundary, since top-k is now chosen
+/// on unpenalised logits. This prompt proves the point both
+/// ways: with 16 tokens the two runs diverge at token 11
+/// ("one of the most important" with the penalty on, "the
+/// second largest" with it off, because "the" was already
+/// generated), so the comparison is capped at 8 tokens, where
+/// the penalty has not moved anything yet.
+#[test]
+#[ignore]
+fn sampler_reorder_greedy_penalty_matches_no_penalty() {
+    let Some(path) = test_model() else {
+        eprintln!("FALCON_TEST_MODEL is not set, skipping");
+        return;
+    };
+    let mut backend = LlamaCppBackend::new().unwrap();
+    let handle = backend
+        .load_model(&ModelSpec {
+            path,
+            format: ModelFormat::Gguf,
+            context_tokens: 4096,
+            gpu_layers: None,
+        })
+        .unwrap();
+    let with_penalty = {
+        let req = GenerationRequest {
+            prompt: "The capital of France is".to_string(),
+            max_tokens: 8,
+            temperature: 0.0,
+            repeat_penalty: 1.1,
+            ..Default::default()
+        };
+        let mut stream = backend.generate(handle, &req).unwrap();
+        drain_text(&mut stream).0
+    };
+    let without_penalty = {
+        let req = GenerationRequest {
+            prompt: "The capital of France is".to_string(),
+            max_tokens: 8,
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        };
+        let mut stream = backend.generate(handle, &req).unwrap();
+        drain_text(&mut stream).0
+    };
+    assert_eq!(with_penalty, without_penalty);
+    assert!(
+        with_penalty.contains("Paris"),
+        "greedy text was {with_penalty}"
+    );
+    backend.unload_model(handle).unwrap();
+    assert!(backend.shutdown().is_ok());
+}
+
+/// Multi-turn chat on one loaded model must give the same second
+/// reply as the same full conversation on a fresh load: keeping
+/// the KV cache across turns (decoding only the new suffix) must
+/// not change the output versus decoding the whole history.
+#[test]
+#[ignore]
+fn multi_turn_chat_matches_fresh_load_with_full_history() {
+    use falcon_backends::ChatMessage;
+    let Some(path) = test_model() else {
+        eprintln!("FALCON_TEST_MODEL is not set, skipping");
+        return;
+    };
+    fn chat(
+        backend: &mut LlamaCppBackend,
+        handle: falcon_backends::ModelHandle,
+        messages: &[ChatMessage],
+    ) -> String {
+        let req = GenerationRequest {
+            chat_messages: messages.to_vec(),
+            max_tokens: 16,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let mut stream = backend.generate(handle, &req).unwrap();
+        drain_text(&mut stream).0
+    }
+    let mut backend = LlamaCppBackend::new().unwrap();
+    let handle = backend
+        .load_model(&ModelSpec {
+            path: path.clone(),
+            format: ModelFormat::Gguf,
+            context_tokens: 4096,
+            gpu_layers: None,
+        })
+        .unwrap();
+    let first = chat(
+        &mut backend,
+        handle,
+        &[ChatMessage::user("What is the capital of France?")],
+    );
+    assert!(!first.trim().is_empty(), "first turn produced no text");
+    let second = chat(
+        &mut backend,
+        handle,
+        &[
+            ChatMessage::user("What is the capital of France?"),
+            ChatMessage::assistant(first.clone()),
+            ChatMessage::user("And what is the capital of Italy?"),
+        ],
+    );
+    backend.unload_model(handle).unwrap();
+
+    let handle = backend
+        .load_model(&ModelSpec {
+            path,
+            format: ModelFormat::Gguf,
+            context_tokens: 4096,
+            gpu_layers: None,
+        })
+        .unwrap();
+    let fresh_second = chat(
+        &mut backend,
+        handle,
+        &[
+            ChatMessage::user("What is the capital of France?"),
+            ChatMessage::assistant(first),
+            ChatMessage::user("And what is the capital of Italy?"),
+        ],
+    );
+    assert_eq!(second, fresh_second);
+    assert!(
+        fresh_second.contains("Rome"),
+        "second turn did not answer Rome: {fresh_second}"
+    );
+    backend.unload_model(handle).unwrap();
+    assert!(backend.shutdown().is_ok());
+}
+
+/// A prompt over the batch limit fails synchronously, before
+/// the worker starts, with a clear error: the API maps this to
+/// a 400, and the server stays alive. Before the pre-check, the
+/// error only surfaced on the worker thread and the API answered
+/// 200 with an empty completion.
+#[test]
+#[ignore]
+fn over_batch_prompt_fails_synchronously_with_a_clear_error() {
+    let Some(path) = test_model() else {
+        eprintln!("FALCON_TEST_MODEL is not set, skipping");
+        return;
+    };
+    let mut backend = LlamaCppBackend::new().unwrap();
+    let handle = backend
+        .load_model(&ModelSpec {
+            path,
+            format: ModelFormat::Gguf,
+            context_tokens: 4096,
+            gpu_layers: None,
+        })
+        .unwrap();
+    let prompt = "The capital of France is Paris. ".repeat(300);
+    let req = GenerationRequest {
+        prompt,
+        max_tokens: 16,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let err = match backend.generate(handle, &req) {
+        Ok(_) => panic!("over-batch prompt should fail before the worker starts"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("batch limit"),
+        "error did not name the batch limit: {err}"
+    );
+    // The model is still usable after the refused prompt.
+    let (text, _) = generate(&mut backend, handle, "The capital of France is");
+    assert!(text.contains("Paris"), "model did not recover: {text}");
     backend.unload_model(handle).unwrap();
     assert!(backend.shutdown().is_ok());
 }
@@ -293,6 +482,13 @@ fn embed_real_model_vectors_are_unit_length_and_similar_texts_are_closer() {
         similar > unrelated,
         "similar texts were not closer: similar={similar:.4} unrelated={unrelated:.4}"
     );
+    // A second embedding recreates the context the first call
+    // dropped (P8), and must give the same vectors.
+    let again = backend
+        .embed(handle, &["The cat sat on the mat".to_string()])
+        .unwrap();
+    assert_eq!(again.vectors.len(), 1);
+    assert_eq!(again.vectors[0], out.vectors[0]);
     backend.unload_model(handle).unwrap();
     assert!(backend.shutdown().is_ok());
 }

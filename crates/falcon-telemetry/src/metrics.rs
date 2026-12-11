@@ -194,6 +194,7 @@ mod tests {
                 prompt_tokens: 5,
                 eval_ms: 900.0,
                 eval_tokens: 10,
+                sample_ms: 0.0,
             }),
             ..Default::default()
         });

@@ -30,23 +30,80 @@ extern "C" fn on_sigint(_signum: i32) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// Install the SIGINT handler for the session. No new dependency:
-/// `signal(2)` is declared here and resolves against the libc
-/// that std already links. A small `ctrlc`-style crate would be
-/// the cleaner long-term form; see the integration note.
+/// Install the SIGINT handler for the session, with `sigaction`
+/// and no SA_RESTART. Without SA_RESTART a SIGINT at the idle
+/// prompt interrupts the `read` with EINTR instead of
+/// restarting it, so the prompt loop notices at once and prints a
+/// fresh prompt. The old install used raw `signal(2)`, which
+/// glibc gives SA_RESTART semantics, so Ctrl-C did nothing until
+/// Enter. Only the flag write happens in the handler, which is
+/// async-signal-safe. `signal-hook` is not used here: it installs
+/// SA_RESTART too.
 #[cfg(unix)]
 fn install_sigint_handler() {
-    unsafe extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-    }
-    // 2 is SIGINT on Linux.
     unsafe {
-        signal(2, on_sigint as *const () as usize);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_sigint as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        // No flags: in particular no SA_RESTART and no
+        // SA_SIGINFO. The handler runs as a plain `sa_handler`.
+        action.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
     }
 }
 
 #[cfg(not(unix))]
 fn install_sigint_handler() {}
+
+/// Read one line from stdin, returning on EINTR. std's
+/// `read_line` retries an interrupted read (`read_until` loops
+/// on `ErrorKind::Interrupted`), so even a handler installed
+/// without SA_RESTART would keep blocking until Enter. A raw
+/// `read` returns EINTR at once, and the prompt loop treats it
+/// as a fresh prompt. Reads one byte at a time: the prompt is
+/// interactive input, and a byte loop needs no leftover state
+/// for a partial line. Invalid UTF-8 is replaced instead of
+/// ending the session the way std `read_line` would.
+#[cfg(unix)]
+fn read_prompt_line(line: &mut String) -> std::io::Result<usize> {
+    line.clear();
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = unsafe {
+            libc::read(
+                libc::STDIN_FILENO,
+                byte.as_mut_ptr() as *mut libc::c_void,
+                1,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                // Ctrl-C mid-line: drop the partial line.
+                line.clear();
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            // EOF: what was read stays (0 when nothing).
+            break;
+        }
+        bytes.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    if !bytes.is_empty() {
+        *line = String::from_utf8_lossy(&bytes).into_owned();
+    }
+    Ok(line.len())
+}
+
+#[cfg(not(unix))]
+fn read_prompt_line(line: &mut String) -> std::io::Result<usize> {
+    std::io::stdin().read_line(line)
+}
 
 /// One in-session command, parsed from a line starting with `/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +203,53 @@ impl ReplSession {
         self.saved_messages = 0;
     }
 
+    /// Drop the oldest turns until the estimated history fits
+    /// `budget` tokens, or until only the system prompt and the
+    /// newest user message are left. Turns drop as user/assistant
+    /// pairs, so the transcript stays valid pairs; the system
+    /// prompt is never dropped, and the newest user message (the
+    /// turn about to run) is never dropped either. Returns the
+    /// number of messages dropped. `estimate` re-counts the
+    /// remaining history each round. Saved-message bookkeeping
+    /// moves with the drop: the dropped messages are the oldest,
+    /// so they are the first ones saved, and the count shrinks
+    /// by the same number (floored at zero).
+    pub fn trim_to_budget(
+        &mut self,
+        budget: usize,
+        estimate: &mut dyn FnMut(&[ChatMessage]) -> Option<usize>,
+    ) -> usize {
+        let mut dropped = 0;
+        while let Some(tokens) = estimate(&self.messages) {
+            if tokens <= budget {
+                break;
+            }
+            let Some(first) = self
+                .messages
+                .iter()
+                .position(|m| m.role != ChatRole::System)
+            else {
+                break;
+            };
+            // Stop when the newest user message is the only
+            // non-system message left: there is nothing older
+            // to drop.
+            if first == self.messages.len() - 1 {
+                break;
+            }
+            self.messages.remove(first);
+            dropped += 1;
+            // Drop its assistant reply too, when the next
+            // message is one, so turns drop as pairs.
+            if first < self.messages.len() && self.messages[first].role == ChatRole::Assistant {
+                self.messages.remove(first);
+                dropped += 1;
+            }
+        }
+        self.saved_messages = self.saved_messages.saturating_sub(dropped);
+        dropped
+    }
+
     /// Save the transcript so far. The first save creates the
     /// conversation (with the project when one was given); later
     /// saves append only the turns that are not stored yet.
@@ -190,6 +294,67 @@ impl ReplSession {
         }
         self.saved_messages = self.messages.len();
         Ok(conv)
+    }
+}
+
+/// Tokens of chat-template framing per message, a rough
+/// allowance for `<|im_start|>role`, `<|im_end|>` and the
+/// generation-prompt suffix. The history count is an
+/// approximation for trimming and warnings only, never for
+/// admission; overestimating trims early, the safe direction.
+const TEMPLATE_OVERHEAD_TOKENS_PER_MESSAGE: usize = 8;
+
+/// Estimate the tokens the rendered history costs: each
+/// message's content through the given counter, plus the
+/// template framing per message. `None` when any content fails
+/// to tokenize, so the caller skips the trim instead of acting
+/// on a partial count.
+fn estimate_history_tokens(
+    messages: &[ChatMessage],
+    count: &mut dyn FnMut(&str) -> Option<usize>,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for message in messages {
+        total += count(&message.content)?;
+        total += TEMPLATE_OVERHEAD_TOKENS_PER_MESSAGE;
+    }
+    Some(total)
+}
+
+/// Warn and trim before a turn, from the real tokenizer. The
+/// history must leave room for the reply (`max_tokens`) inside
+/// the window (`context`); at 80% of the window a warning
+/// prints. Tokenizing is best effort: a tokenizer failure skips
+/// the trim and lets the backend refuse an over-long prompt
+/// with a clean error instead of crashing.
+fn trim_history_for_turn(
+    session: &mut ReplSession,
+    engine: &mut InferenceEngine,
+    context: u32,
+    max_tokens: u32,
+) {
+    let mut count = |text: &str| engine.tokenize(text).ok().map(|tokens| tokens.len());
+    let mut estimate = |messages: &[ChatMessage]| estimate_history_tokens(messages, &mut count);
+    let Some(tokens) = estimate(&session.messages) else {
+        return;
+    };
+    let window = context as usize;
+    let budget = window.saturating_sub(max_tokens as usize);
+    if tokens > budget {
+        let dropped = session.trim_to_budget(budget, &mut estimate);
+        if dropped > 0 {
+            println!(
+                "history trimmed: dropped {dropped} older message(s) to fit the {window}-token window (about {tokens} tokens before the trim)."
+            );
+        } else {
+            eprintln!(
+                "warning: history is about {tokens} tokens in a {window}-token window and nothing older can be dropped; this turn may fail. /clear shrinks the history."
+            );
+        }
+    } else if tokens > window * 4 / 5 {
+        eprintln!(
+            "warning: history is about {tokens} tokens of a {window}-token window; /clear drops the older turns."
+        );
     }
 }
 
@@ -302,12 +467,14 @@ fn drain_printing(
                 prompt_tokens: backend_prompt_tokens,
                 eval_ms,
                 eval_tokens,
+                sample_ms,
             } => {
                 backend = Some(BackendTimings {
                     prompt_eval_ms,
                     prompt_tokens: backend_prompt_tokens,
                     eval_ms,
                     eval_tokens,
+                    sample_ms,
                 });
             }
             GenerationEvent::Finished { .. } => {
@@ -373,9 +540,9 @@ fn generate_turn(
         min_p: sampling.min_p,
         seed: sampling.seed,
         threads: sampling.threads,
+        threads_batch: sampling.resolved_batch_threads(),
         flash_attn: sampling.flash_attn,
         stop_sequences: sampling.stop.clone(),
-        context_limit: None,
         timeout: sampling.timeout_secs.map(Duration::from_secs),
         cancellation: Some(token.clone()),
         ..Default::default()
@@ -412,8 +579,9 @@ fn check_project_exists(name: &str) -> Result<()> {
 
 /// Run the REPL: load the model once, then loop on stdin until
 /// /quit or EOF. A failed generation prints an error and returns
-/// to the prompt; the failed turn is dropped so the transcript
-/// stays valid user/assistant pairs.
+/// to the prompt; the failed turn's user message is kept, so the
+/// user does not retype it. Before each turn the history is
+/// trimmed to fit the window, oldest turns first.
 #[allow(clippy::too_many_arguments)]
 pub fn run_repl(
     config_path: Option<&std::path::Path>,
@@ -430,6 +598,10 @@ pub fn run_repl(
         check_project_exists(name)?;
     }
     init_logging(&config.logging.level)?;
+    // Install before the load, so Ctrl-C during the load sets
+    // the flag instead of killing the process with the default
+    // disposition; the prompt loop clears the stale flag.
+    install_sigint_handler();
     let hardware = falcon_hardware::detect()?;
     let mut engine = InferenceEngine::with_default_backends();
     engine.set_memory_manager(falcon_memory::MemoryManager::new(config.memory.clone()));
@@ -442,13 +614,11 @@ pub fn run_repl(
     let backend_id = engine.load(&spec, &hardware)?;
     let model_name = model_label(&spec.path);
     eprintln!("loaded model on backend '{backend_id}'");
-    install_sigint_handler();
     println!("FALCON.rs repl - model '{model_name}' (backend '{backend_id}')");
     println!("Type /help for commands, /quit to leave.");
     println!();
 
     let mut session = ReplSession::new(model_name.clone(), system, project, save);
-    let stdin = std::io::stdin();
     loop {
         // A Ctrl-C at the prompt just gives a fresh prompt.
         if INTERRUPTED.swap(false, Ordering::SeqCst) {
@@ -457,9 +627,15 @@ pub fn run_repl(
         print!("> ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
-        match stdin.read_line(&mut line) {
+        match read_prompt_line(&mut line) {
             Ok(0) => break, // EOF / Ctrl-D ends the session.
             Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                // Ctrl-C at the prompt: the handler set the flag
+                // and the read failed with EINTR (no SA_RESTART).
+                // Loop back for a fresh prompt.
+                continue;
+            }
             Err(e) => {
                 eprintln!("error: failed to read input: {e}");
                 break;
@@ -493,19 +669,26 @@ pub fn run_repl(
                 // "abandon this line", not "cancel the turn that
                 // follows it". Clear it before generating.
                 INTERRUPTED.store(false, Ordering::SeqCst);
+                // Trim the oldest turns before the history no
+                // longer fits the window, and warn while it
+                // approaches the limit.
+                trim_history_for_turn(&mut session, &mut engine, context, sampling.max_tokens);
                 match generate_turn(&mut engine, &session.messages, &sampling) {
                     Ok(reply) if reply.cancelled => {
-                        session.messages.pop();
-                        println!("(generation cancelled)");
+                        // The user message stays: the user can
+                        // retry the turn without retyping it.
+                        println!("(generation cancelled; your message was kept)");
                     }
                     Ok(reply) => {
                         record_run_quiet(&generation_record("repl", &model_name, &reply));
                         session.messages.push(ChatMessage::assistant(&reply.text));
                     }
                     Err(e) => {
-                        session.messages.pop();
+                        // Same rule as a cancel: keep the message.
                         eprintln!("error: generation failed: {e}");
-                        eprintln!("the message was dropped; /clear shrinks the history.");
+                        eprintln!(
+                            "your message was kept; /clear shrinks the history if it no longer fits."
+                        );
                     }
                 }
             }
@@ -642,6 +825,124 @@ mod tests {
         assert_eq!(session.messages.len(), 1);
         assert_eq!(session.messages[0].role, ChatRole::System);
         assert!(!session.has_turns());
+    }
+
+    /// Fake estimator for trim tests: each message costs its
+    /// word count plus the template framing, like the real one
+    /// but without a tokenizer.
+    fn word_estimate(messages: &[ChatMessage]) -> Option<usize> {
+        Some(
+            messages
+                .iter()
+                .map(|m| {
+                    m.content.split_whitespace().count() + TEMPLATE_OVERHEAD_TOKENS_PER_MESSAGE
+                })
+                .sum(),
+        )
+    }
+
+    fn session_with_turns(turns: usize) -> ReplSession {
+        let mut session =
+            ReplSession::new("qwen".to_string(), Some("be brief".to_string()), None, None);
+        for n in 0..turns {
+            session
+                .messages
+                .push(ChatMessage::user(format!("question {n}")));
+            session
+                .messages
+                .push(ChatMessage::assistant(format!("answer {n}")));
+        }
+        session
+    }
+
+    #[test]
+    fn estimate_counts_content_plus_framing() {
+        let messages = vec![
+            ChatMessage::system("be brief"),
+            ChatMessage::user("hello world"),
+        ];
+        let mut count = |text: &str| Some(text.split_whitespace().count());
+        assert_eq!(
+            estimate_history_tokens(&messages, &mut count),
+            Some(
+                2 + TEMPLATE_OVERHEAD_TOKENS_PER_MESSAGE + 2 + TEMPLATE_OVERHEAD_TOKENS_PER_MESSAGE
+            )
+        );
+    }
+
+    #[test]
+    fn estimate_is_none_when_a_message_fails_to_count() {
+        let messages = vec![ChatMessage::user("hello")];
+        let mut count = |_: &str| None;
+        assert_eq!(estimate_history_tokens(&messages, &mut count), None);
+    }
+
+    #[test]
+    fn trim_drops_oldest_pairs_and_keeps_system_and_newest() {
+        // System (2 words) + 3 turns of 2-word messages: each
+        // message costs 2 + 8 framing = 10, total 80.
+        let mut session = session_with_turns(3);
+        session.messages.push(ChatMessage::user("new question"));
+        let dropped = session.trim_to_budget(40, &mut word_estimate);
+        // 80 down to 40: drop turn 0 and turn 1 (4 messages),
+        // leaving system + turn 2 + the new user message.
+        assert_eq!(dropped, 4);
+        assert_eq!(session.messages.len(), 4);
+        assert_eq!(session.messages[0].role, ChatRole::System);
+        assert_eq!(session.messages[1].content, "question 2");
+        assert_eq!(session.messages[2].content, "answer 2");
+        assert_eq!(session.messages[3].content, "new question");
+    }
+
+    #[test]
+    fn trim_never_drops_the_system_prompt_or_newest_message() {
+        let mut session =
+            ReplSession::new("qwen".to_string(), Some("be brief".to_string()), None, None);
+        session.messages.push(ChatMessage::user("only question"));
+        // Budget zero: nothing older exists to drop.
+        let dropped = session.trim_to_budget(0, &mut word_estimate);
+        assert_eq!(dropped, 0);
+        assert_eq!(session.messages.len(), 2);
+    }
+
+    #[test]
+    fn trim_that_fits_drops_nothing() {
+        let mut session = session_with_turns(1);
+        let dropped = session.trim_to_budget(10_000, &mut word_estimate);
+        assert_eq!(dropped, 0);
+        assert_eq!(session.messages.len(), 3);
+    }
+
+    #[test]
+    fn trim_keeps_saved_bookkeeping_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session_with_turns(2);
+        session.messages.push(ChatMessage::user("third question"));
+        let first = session.save_to(dir.path(), None).unwrap();
+        assert_eq!(first.messages.len(), 6);
+        // Drop the first turn (2 messages) from the session.
+        // The saved conversation keeps it; the next save must
+        // append only the turns after the trim, not re-append
+        // the first turn.
+        let dropped = session.trim_to_budget(40, &mut word_estimate);
+        assert_eq!(dropped, 2);
+        session
+            .messages
+            .push(ChatMessage::assistant("third answer"));
+        let second = session.save_to(dir.path(), None).unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.messages.len(), 7);
+        assert_eq!(second.messages[5].content, "third question");
+        assert_eq!(second.messages[6].content, "third answer");
+        // No duplicate of the first turn.
+        assert_eq!(
+            second
+                .messages
+                .iter()
+                .filter(|m| m.content == "question 0")
+                .count(),
+            1
+        );
     }
 
     #[test]

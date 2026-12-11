@@ -186,6 +186,32 @@ pub fn loaded_model_name(runtime: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// True when the error means nothing listens at the configured
+/// address: the message `map_error` builds for transport
+/// failures (connection refused, timeout, unknown host).
+fn is_no_server(err: &FalconError) -> bool {
+    match err {
+        FalconError::Internal(message) => message.starts_with("no server running at "),
+        _ => false,
+    }
+}
+
+/// True when the local server currently holds the named model
+/// loaded. A server that is not running means `false`, so `falcon
+/// rm` proceeds as it does today when nothing serves. Any other
+/// failure (the server answers but `/runtime` fails) is an error,
+/// so `rm` never deletes blind while a server might hold the
+/// model. The refusal wording matches the GUI model delete
+/// ("{name} is currently loaded. Unload it first, then delete
+/// it."); the caller adds the `cannot remove` lead.
+pub fn server_holds_model(client: &ServerClient, name: &str) -> Result<bool> {
+    match client.runtime_json() {
+        Ok(runtime) => Ok(loaded_model_name(&runtime).as_deref() == Some(name)),
+        Err(e) if is_no_server(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Queue counts from a `/runtime` response: (queued, running).
 pub fn queue_counts(runtime: &Value) -> (u64, u64) {
     let queued = runtime
@@ -313,5 +339,49 @@ mod tests {
         let client = ServerClient::new(base, Some("secret".to_string()));
         let out = client.load_model("qwen").unwrap();
         assert_eq!(out["state"], "loaded");
+    }
+
+    #[test]
+    fn server_holds_model_matches_the_loaded_name() {
+        let base = stub_server(
+            200,
+            r#"{"loaded_model":{"name":"qwen","backend":"llama-cpp","context_tokens":4096}}"#,
+        );
+        let client = ServerClient::new(base, None);
+        assert!(server_holds_model(&client, "qwen").unwrap());
+    }
+
+    #[test]
+    fn server_holds_model_is_false_for_another_model() {
+        let base = stub_server(
+            200,
+            r#"{"loaded_model":{"name":"qwen","backend":"llama-cpp","context_tokens":4096}}"#,
+        );
+        let client = ServerClient::new(base, None);
+        assert!(!server_holds_model(&client, "other").unwrap());
+    }
+
+    #[test]
+    fn server_holds_model_is_false_when_nothing_is_loaded() {
+        let base = stub_server(200, r#"{"loaded_model":null}"#);
+        let client = ServerClient::new(base, None);
+        assert!(!server_holds_model(&client, "qwen").unwrap());
+    }
+
+    #[test]
+    fn server_holds_model_is_false_when_no_server_runs() {
+        // Port 1 never listens: the check reports "no server",
+        // so `rm` proceeds as it does today.
+        let client = ServerClient::new("http://127.0.0.1:1".to_string(), None);
+        assert!(!server_holds_model(&client, "qwen").unwrap());
+    }
+
+    #[test]
+    fn server_holds_model_errors_when_runtime_fails() {
+        // The server answers but /runtime fails: `rm` must not
+        // delete blind while a server might hold the model.
+        let base = stub_server(500, r#"{"error":{"message":"boom"}}"#);
+        let client = ServerClient::new(base, None);
+        assert!(server_holds_model(&client, "qwen").is_err());
     }
 }

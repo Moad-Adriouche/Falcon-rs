@@ -140,6 +140,7 @@ fn classify_internal(text: &str, message: String) -> ApiError {
         return ApiError::conflict(message);
     }
     if text.starts_with("prompt must not be empty")
+        || text.starts_with("prompt (")
         || text.starts_with("chat messages must not be empty")
         || text.starts_with("chat message with role")
         || text.starts_with("prompt and chat messages cannot both be set")
@@ -149,7 +150,6 @@ fn classify_internal(text: &str, message: String) -> ApiError {
         || text.starts_with("top_p")
         || text.starts_with("repeat_penalty")
         || text.starts_with("timeout must be greater than zero")
-        || text.starts_with("context_limit")
         || text.starts_with("context overflow")
     {
         return ApiError::bad_request(message);
@@ -218,6 +218,13 @@ mod tests {
     fn validation_messages_are_400() {
         let err = ApiError::from_falcon(
             FalconError::Internal("prompt must not be empty".to_string()),
+            &[],
+        );
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let err = ApiError::from_falcon(
+            FalconError::Internal(
+                "prompt (2100 tokens) exceeds the batch limit (2048 tokens)".to_string(),
+            ),
             &[],
         );
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);

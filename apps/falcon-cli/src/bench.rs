@@ -299,7 +299,6 @@ pub fn run_bench(
         top_p: 1.0,
         repeat_penalty: 1.0,
         stop_sequences: Vec::new(),
-        context_limit: None,
         timeout: None,
         cancellation: None,
         ..Default::default()

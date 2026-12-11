@@ -25,6 +25,11 @@ pub struct BackendTimings {
     pub eval_ms: f64,
     /// Generated tokens the backend evaluated.
     pub eval_tokens: u32,
+    /// Total sampler time for this generation, milliseconds,
+    /// measured in FALCON around each sample call. See the
+    /// `BackendTimings` event in `falcon-backends` for why this
+    /// is a wall-clock sum, not llama.cpp's own counter.
+    pub sample_ms: f64,
 }
 
 impl BackendTimings {
@@ -149,6 +154,7 @@ mod tests {
             prompt_tokens: 50,
             eval_ms: 1000.0,
             eval_tokens: 20,
+            sample_ms: 5.0,
         };
         assert_eq!(timings.prompt_tokens_per_second(), Some(500.0));
         assert_eq!(timings.eval_tokens_per_second(), Some(20.0));

@@ -636,6 +636,7 @@ dependencies = [
  "falcon-models",
  "falcon-scheduler",
  "falcon-telemetry",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

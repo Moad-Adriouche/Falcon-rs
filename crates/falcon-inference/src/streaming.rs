@@ -96,12 +96,14 @@ pub fn drain_controlled(
                 prompt_tokens: backend_prompt_tokens,
                 eval_ms,
                 eval_tokens,
+                sample_ms,
             } => {
                 backend = Some(BackendTimings {
                     prompt_eval_ms,
                     prompt_tokens: backend_prompt_tokens,
                     eval_ms,
                     eval_tokens,
+                    sample_ms,
                 });
             }
             GenerationEvent::Finished { .. } => {
@@ -187,6 +189,7 @@ mod tests {
                 prompt_tokens: 5,
                 eval_ms: 90.0,
                 eval_tokens: 2,
+                sample_ms: 1.0,
             },
             GenerationEvent::Finished {
                 tokens_generated: 2,

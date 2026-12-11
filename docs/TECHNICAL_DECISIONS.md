@@ -110,8 +110,15 @@ context, batch, offload). File size is exact; KV cache (default
 128 KiB per token), backend overhead (64 MiB) and the compute
 scratch buffer (4 KiB per batch token) are documented
 assumptions, deliberately conservative for small CPU models. The
-real Qwen2.5-0.5B needs about 84 KiB of KV per token, so the
-default overestimates it.
+default is a fallback only: since v0.0.3 the KV bytes per token
+come from the GGUF header when it carries the fields (layers x
+KV heads x head dim x 2 bytes x 2 for K and V). The real
+Qwen2.5-0.5B needs 12,288 bytes per token from its header
+(24 layers x 2 KV heads x 64 dim), 48 MiB at 4096 context, so
+the flat default overestimates it by about 10x. (An earlier
+version of this decision quoted about 84 KiB per token for this
+model; that figure was wrong and is replaced by the header
+computation.)
 
 **Budgets:** usable RAM is total RAM minus OS headroom, where the
 headroom is the larger of the configured value and 10% of total

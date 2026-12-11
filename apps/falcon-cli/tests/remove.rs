@@ -85,6 +85,106 @@ fn rm_unknown_name_is_an_error() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A stub server that answers every `GET /runtime` with the same
+/// canned body, on a loopback port picked by the OS. The thread
+/// runs until the test process exits; one request is all `rm`
+/// makes. Returns the port to point the CLI config at.
+fn stub_runtime_server(loaded_name: Option<&str>) -> u16 {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = match loaded_name {
+        Some(name) => format!(
+            r#"{{"loaded_model":{{"name":"{name}","backend":"llama-cpp","context_tokens":4096}}}}"#
+        ),
+        None => r#"{"loaded_model":null}"#.to_string(),
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+/// Point the CLI at a server address by writing a config file
+/// under the temp HOME. Only `[api]` is set; the rest defaults.
+fn write_api_config(home: &Path, port: u16) {
+    let dir = home.join(".config/falcon");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("[api]\nhost = \"127.0.0.1\"\nport = {port}\n"),
+    )
+    .unwrap();
+}
+
+/// A port nothing listens on: bind, read the port, drop the
+/// listener, so the next connect is refused.
+fn closed_port() -> u16 {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+/// A dummy model file in the temp model dir. Never the real
+/// model: `rm` must refuse while the server holds it, and the
+/// file must still be there afterwards.
+fn dummy_model(home: &Path) -> PathBuf {
+    let path = model_dir(home).join("dummy.gguf");
+    std::fs::write(&path, b"GGUF").unwrap();
+    path
+}
+
+#[test]
+fn rm_refuses_a_model_the_server_holds() {
+    let home = temp_home("held");
+    let path = dummy_model(&home);
+    let port = stub_runtime_server(Some("dummy"));
+    write_api_config(&home, port);
+    let out = run(&home, &["rm", "dummy"]);
+    assert!(!out.status.success(), "rm should refuse a held model");
+    let text = stderr(&out);
+    assert!(text.contains("currently loaded"), "rm stderr: {text}");
+    assert!(text.contains("Unload it first"), "rm stderr: {text}");
+    assert!(path.exists(), "held model file was deleted");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn rm_proceeds_when_the_server_holds_another_model() {
+    let home = temp_home("other");
+    let path = dummy_model(&home);
+    let port = stub_runtime_server(Some("other-model"));
+    write_api_config(&home, port);
+    let out = run(&home, &["rm", "dummy"]);
+    assert!(out.status.success(), "rm failed: {}", stderr(&out));
+    assert!(!path.exists(), "model file still on disk after rm");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn rm_proceeds_when_no_server_runs() {
+    let home = temp_home("noserver");
+    let path = dummy_model(&home);
+    write_api_config(&home, closed_port());
+    let out = run(&home, &["rm", "dummy"]);
+    assert!(out.status.success(), "rm failed: {}", stderr(&out));
+    assert!(!path.exists(), "model file still on disk after rm");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 #[ignore]
 fn rm_real_model_removes_file_entry_and_listing() {

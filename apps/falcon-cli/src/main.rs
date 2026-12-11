@@ -526,12 +526,35 @@ struct SamplingArgs {
     /// backend default applies (llama.cpp: 4).
     #[arg(long, value_parser = parse_threads)]
     threads: Option<u32>,
+    /// Threads for prompt processing (batch decode). Without it
+    /// the hardware thread count applies (8 on the 4-core /
+    /// 8-thread ThinkPad). Generation keeps `--threads`.
+    #[arg(long, value_parser = parse_threads)]
+    batch_threads: Option<u32>,
     /// Ask the backend for flash attention. On this CPU build it
     /// is honoured when the model architecture has CPU flash
     /// attention kernels; the context log reports whether it took
     /// effect, and generation continues without it otherwise.
     #[arg(long)]
     flash_attn: bool,
+}
+
+impl SamplingArgs {
+    /// Batch threads for the request: the flag when given, else
+    /// the hardware thread count, else 8 when that cannot be read.
+    /// Always `Some`, so prompt processing never silently falls
+    /// back to the generation thread count.
+    fn resolved_batch_threads(&self) -> Option<u32> {
+        Some(
+            self.batch_threads
+                .or_else(|| {
+                    std::thread::available_parallelism()
+                        .ok()
+                        .map(|n| n.get() as u32)
+                })
+                .unwrap_or(8),
+        )
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1119,6 +1142,11 @@ fn doctor(config_path: Option<&std::path::Path>) -> Result<()> {
             "absent"
         }
     );
+    // Which ggml CPU kernels actually run (AVX2 and friends),
+    // as llama.cpp reports them at runtime, so a ThinkPad run
+    // can prove AVX2 is in use instead of resting on the CMake
+    // cache.
+    println!("  ggml:      {}", falcon_backends::llama_cpp::system_info());
     println!();
 
     // 2. Logging.
@@ -1458,9 +1486,9 @@ fn run_model(
         min_p: sampling.min_p,
         seed: sampling.seed,
         threads: sampling.threads,
+        threads_batch: sampling.resolved_batch_threads(),
         flash_attn: sampling.flash_attn,
         stop_sequences: sampling.stop,
-        context_limit: None,
         timeout: sampling.timeout_secs.map(std::time::Duration::from_secs),
         cancellation: None,
         ..Default::default()
@@ -1614,6 +1642,10 @@ fn print_timing(timing: &falcon_telemetry::GenerationTiming, load_time: std::tim
                 backend.eval_ms,
                 backend.eval_tokens,
                 backend.eval_tokens_per_second().unwrap_or(0.0)
+            );
+            eprintln!(
+                "  backend sampling:    {:.2} ms total in the sampler",
+                backend.sample_ms
             );
         }
         None => eprintln!("  backend timings:    not reported"),
@@ -1878,9 +1910,9 @@ fn chat_model_loaded(
         min_p: sampling.min_p,
         seed: sampling.seed,
         threads: sampling.threads,
+        threads_batch: sampling.resolved_batch_threads(),
         flash_attn: sampling.flash_attn,
         stop_sequences: sampling.stop,
-        context_limit: None,
         timeout: sampling.timeout_secs.map(std::time::Duration::from_secs),
         cancellation: None,
         ..Default::default()
@@ -2168,6 +2200,7 @@ fn missions(config_path: Option<&std::path::Path>, action: MissionCommands) -> R
                 seed: None,
                 min_p: 0.0,
                 threads: None,
+                batch_threads: None,
                 flash_attn: false,
             };
             let context = context.unwrap_or_else(|| mission.effective_context());
@@ -2352,6 +2385,19 @@ fn models(config_path: Option<&std::path::Path>, action: ModelCommands) -> Resul
         }
         ModelCommands::Remove { model } => {
             let name = resolve_model_name(&manager, &config.model_dir, &model)?;
+            // The registry stores no loaded state, so a model a
+            // running server holds looks registered here. Ask the
+            // server first: deleting the file out from under it
+            // would leave it serving from a deleted file. No
+            // server running means the check passes and `rm`
+            // proceeds as before. The wording matches the GUI
+            // model delete refusal.
+            let client = server::ServerClient::from_config(&config);
+            if server::server_holds_model(&client, &name)? {
+                return Err(FalconError::Lifecycle(format!(
+                    "cannot remove model '{name}': it is currently loaded by a running server. Unload it first, then delete it."
+                )));
+            }
             let removed = manager.remove(&name)?;
             manager.registry().save(&registry_path)?;
             if removed.file_was_missing {
@@ -2711,15 +2757,22 @@ fn memory(config_path: Option<&std::path::Path>, action: MemoryCommands) -> Resu
         } => {
             // Metadata is best effort: a header that cannot be read
             // still gets an estimate from file size and context.
-            let (architecture, quantization, layer_count, size) =
+            // The KV figure comes from the header when it carries
+            // the fields; otherwise the estimator default applies.
+            let (architecture, quantization, layer_count, kv_bytes_per_token, size) =
                 match falcon_models::read_metadata(&model) {
-                    Ok(meta) => (
-                        meta.architecture,
-                        meta.quantization,
-                        meta.layer_count,
-                        meta.size_bytes,
-                    ),
+                    Ok(meta) => {
+                        let kv = meta.kv_bytes_per_token();
+                        (
+                            meta.architecture,
+                            meta.quantization,
+                            meta.layer_count,
+                            kv,
+                            meta.size_bytes,
+                        )
+                    }
                     Err(_) => (
+                        None,
                         None,
                         None,
                         None,
@@ -2753,7 +2806,7 @@ fn memory(config_path: Option<&std::path::Path>, action: MemoryCommands) -> Resu
                 batch_tokens: batch,
                 gpu_layers,
                 gpu_offload_fraction,
-                kv_bytes_per_token: None,
+                kv_bytes_per_token,
             };
             let estimate = MemoryManager::estimate(&inputs);
             println!("estimate for {}", model.display());
@@ -3847,6 +3900,8 @@ mod sampling_tests {
             "0.05",
             "--threads",
             "2",
+            "--batch-threads",
+            "8",
             "--flash-attn",
         ])
         .unwrap();
@@ -3857,8 +3912,27 @@ mod sampling_tests {
                 assert_eq!(sampling.seed, Some(42));
                 assert_eq!(sampling.min_p, 0.05);
                 assert_eq!(sampling.threads, Some(2));
+                assert_eq!(sampling.batch_threads, Some(8));
+                assert_eq!(sampling.resolved_batch_threads(), Some(8));
                 assert!(sampling.flash_attn);
                 assert_eq!(prompt.as_deref(), Some("hi"));
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn batch_threads_default_is_the_hardware_thread_count() {
+        let cli = Cli::try_parse_from(["falcon", "run", "--model", "qwen.gguf", "--prompt", "hi"])
+            .unwrap();
+        match cli.command {
+            Some(Commands::Run { sampling, .. }) => {
+                assert_eq!(sampling.batch_threads, None);
+                let expected = std::thread::available_parallelism()
+                    .ok()
+                    .map(|n| n.get() as u32)
+                    .unwrap_or(8);
+                assert_eq!(sampling.resolved_batch_threads(), Some(expected));
             }
             _ => panic!("expected Run"),
         }

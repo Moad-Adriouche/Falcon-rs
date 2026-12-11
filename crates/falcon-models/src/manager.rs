@@ -461,9 +461,12 @@ fn invalid_transition(record: &ModelRecord, to: &str) -> FalconError {
 /// Build estimate inputs for a load. Metadata is best effort: a
 /// file whose header cannot be read still gets an estimate from its
 /// size and the requested context, so a budget check never depends
-/// on header parsing succeeding. The offload fraction comes from
-/// the layer count only when the machine has a GPU with known
-/// dedicated VRAM; a shared-memory GPU keeps the weights in RAM.
+/// on header parsing succeeding. The KV bytes per token come from
+/// the header (layers, KV heads, head dim) when the header carries
+/// them; otherwise the estimator's flat default applies. The
+/// offload fraction comes from the layer count only when the
+/// machine has a GPU with known dedicated VRAM; a shared-memory
+/// GPU keeps the weights in RAM.
 fn estimate_inputs(
     path: &Path,
     context_tokens: u32,
@@ -471,9 +474,12 @@ fn estimate_inputs(
     hardware: &HardwareProfile,
 ) -> EstimateInputs {
     let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let (architecture, quantization, layer_count) = match read_metadata(path) {
-        Ok(meta) => (meta.architecture, meta.quantization, meta.layer_count),
-        Err(_) => (None, None, None),
+    let (architecture, quantization, layer_count, kv_bytes_per_token) = match read_metadata(path) {
+        Ok(meta) => {
+            let kv = meta.kv_bytes_per_token();
+            (meta.architecture, meta.quantization, meta.layer_count, kv)
+        }
+        Err(_) => (None, None, None, None),
     };
     let dedicated_vram_known = hardware
         .gpus
@@ -493,7 +499,7 @@ fn estimate_inputs(
         batch_tokens: 512,
         gpu_layers,
         gpu_offload_fraction,
-        kv_bytes_per_token: None,
+        kv_bytes_per_token,
     }
 }
 

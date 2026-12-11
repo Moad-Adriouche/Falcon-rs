@@ -21,6 +21,24 @@ pub struct GgufInfo {
     /// Needed for GPU offload math (layers offloaded / layers
     /// total); `None` when the header does not carry it.
     pub layer_count: Option<u32>,
+    /// e.g. `{arch}.attention.head_count_kv`: KV heads per layer.
+    /// Needed for the KV cache size per token; `None` when the
+    /// header does not carry it.
+    pub kv_head_count: Option<u32>,
+    /// e.g. `{arch}.attention.head_count`: query heads per layer.
+    /// Only used to derive the head dimension when the header
+    /// omits `key_length`; `None` when the header lacks it.
+    pub head_count: Option<u32>,
+    /// e.g. `{arch}.embedding_length`: hidden size. Only used to
+    /// derive the head dimension when the header omits
+    /// `key_length`; `None` when the header lacks it.
+    pub embedding_length: Option<u32>,
+    /// e.g. `{arch}.attention.key_length`: head dimension. Most
+    /// GGUF files omit it; the reader then derives it as
+    /// `embedding_length / head_count` instead. `None` when the
+    /// header carries neither it nor the two fields the
+    /// derivation needs.
+    pub key_length: Option<u32>,
     /// Raw `general.file_type` value, when present.
     pub file_type: Option<u32>,
     /// Human label for `file_type`, when the value is a known one.
@@ -57,6 +75,26 @@ pub fn read_gguf_header(path: &Path) -> Result<GgufInfo> {
             .get(&format!("{arch}.block_count"))
             .and_then(as_u32)
     });
+    let kv_head_count = architecture.as_ref().and_then(|arch| {
+        metadata
+            .get(&format!("{arch}.attention.head_count_kv"))
+            .and_then(as_u32)
+    });
+    let head_count = architecture.as_ref().and_then(|arch| {
+        metadata
+            .get(&format!("{arch}.attention.head_count"))
+            .and_then(as_u32)
+    });
+    let embedding_length = architecture.as_ref().and_then(|arch| {
+        metadata
+            .get(&format!("{arch}.embedding_length"))
+            .and_then(as_u32)
+    });
+    let key_length = architecture.as_ref().and_then(|arch| {
+        metadata
+            .get(&format!("{arch}.attention.key_length"))
+            .and_then(as_u32)
+    });
     let file_type = metadata.get("general.file_type").and_then(as_u32);
     Ok(GgufInfo {
         version: header.version,
@@ -64,6 +102,10 @@ pub fn read_gguf_header(path: &Path) -> Result<GgufInfo> {
         architecture,
         context_length,
         layer_count,
+        kv_head_count,
+        head_count,
+        embedding_length,
+        key_length,
         file_type,
         quantization: file_type.and_then(file_type_label),
         name: metadata.get_string("general.name").map(str::to_string),
@@ -184,6 +226,9 @@ mod tests {
             ),
             ("llama.context_length", MetadataValue::U32(4096)),
             ("llama.block_count", MetadataValue::U32(32)),
+            ("llama.attention.head_count_kv", MetadataValue::U32(4)),
+            ("llama.attention.head_count", MetadataValue::U32(32)),
+            ("llama.embedding_length", MetadataValue::U32(4096)),
             ("general.file_type", MetadataValue::U32(15)),
             ("general.name", MetadataValue::String("test-1b".into())),
         ]);
@@ -194,6 +239,12 @@ mod tests {
         assert_eq!(info.architecture.as_deref(), Some("llama"));
         assert_eq!(info.context_length, Some(4096));
         assert_eq!(info.layer_count, Some(32));
+        assert_eq!(info.kv_head_count, Some(4));
+        assert_eq!(info.head_count, Some(32));
+        assert_eq!(info.embedding_length, Some(4096));
+        // Most files omit key_length; the reader leaves it None
+        // and callers derive the head dimension instead.
+        assert_eq!(info.key_length, None);
         assert_eq!(info.file_type, Some(15));
         assert_eq!(info.quantization.as_deref(), Some("Q4_K_M"));
         assert_eq!(info.name.as_deref(), Some("test-1b"));
@@ -227,6 +278,10 @@ mod tests {
         assert_eq!(info.architecture, None);
         assert_eq!(info.context_length, None);
         assert_eq!(info.layer_count, None);
+        assert_eq!(info.kv_head_count, None);
+        assert_eq!(info.head_count, None);
+        assert_eq!(info.embedding_length, None);
+        assert_eq!(info.key_length, None);
         assert_eq!(info.quantization, None);
     }
 

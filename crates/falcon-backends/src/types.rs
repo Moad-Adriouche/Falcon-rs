@@ -273,13 +273,17 @@ pub struct GenerationRequest {
     /// backend default. Applies when the context is created, on the
     /// first generation after a load; a later request reuses it.
     pub threads: Option<u32>,
+    /// Threads for prompt processing (batch decode) in the backend
+    /// context. `None` means the same as `threads` when that is
+    /// set, else the backend default. Split from `threads` because
+    /// prompt processing is parallel-friendly while single-token
+    /// generation is not. Also a context-creation setting.
+    pub threads_batch: Option<u32>,
     /// Ask the backend for flash attention. `false` leaves the
     /// backend default. The backend warns and continues without it
     /// when it cannot honour the request.
     pub flash_attn: bool,
     pub stop_sequences: Vec<String>,
-    /// Overrides the model's context window for this request.
-    pub context_limit: Option<u32>,
     /// Wall-clock limit for the generation. The backend stops and
     /// reports cancellation when it runs out; `None` means no limit.
     pub timeout: Option<Duration>,
@@ -308,9 +312,9 @@ impl Default for GenerationRequest {
             min_p: 0.0,
             seed: None,
             threads: None,
+            threads_batch: None,
             flash_attn: false,
             stop_sequences: Vec::new(),
-            context_limit: None,
             timeout: None,
             cancellation: None,
             json_mode: false,
@@ -351,6 +355,14 @@ pub enum GenerationEvent {
         prompt_tokens: u32,
         eval_ms: f64,
         eval_tokens: u32,
+        /// Total time spent in the sampler across this generation,
+        /// milliseconds, measured in FALCON around each sample call.
+        /// The binding exposes no sampler counter (llama.cpp keeps
+        /// `t_sample_ms` in its perf struct, but `llama-cpp-2`
+        /// 0.1.161 does not surface it), so this wall-clock sum
+        /// around `sampler.sample` is the closest available number.
+        /// 0.0 when the backend did not measure it.
+        sample_ms: f64,
     },
 }
 
@@ -468,6 +480,7 @@ mod tests {
         assert_eq!(req.min_p, 0.0);
         assert_eq!(req.seed, None);
         assert_eq!(req.threads, None);
+        assert_eq!(req.threads_batch, None);
         assert!(!req.flash_attn);
     }
 }
