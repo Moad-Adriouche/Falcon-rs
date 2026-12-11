@@ -26,6 +26,10 @@ fn test_runtime() -> (Arc<Runtime>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = FalconConfig::default();
     config.model_dir = dir.path().to_path_buf();
+    // Run history goes to the same temp dir, never to the
+    // real data dir: mock generations must not append fake
+    // runs to the user's runs.jsonl (BUG-04).
+    config.data_dir = dir.path().to_path_buf();
     config.api.admin_token = Some(TOKEN.to_string());
     let mut registry = BackendRegistry::new();
     registry.register(Box::new(MockBackend::cpu())).unwrap();
@@ -319,6 +323,9 @@ fn runtime_with_backend(backend: Box<dyn InferenceBackend>) -> (Arc<Runtime>, te
     let dir = tempfile::tempdir().unwrap();
     let mut config = FalconConfig::default();
     config.model_dir = dir.path().to_path_buf();
+    // Same temp dir for run history, so mock generations
+    // never touch the real runs.jsonl (BUG-04).
+    config.data_dir = dir.path().to_path_buf();
     config.api.admin_token = Some(TOKEN.to_string());
     let mut registry = BackendRegistry::new();
     registry.register(backend).unwrap();

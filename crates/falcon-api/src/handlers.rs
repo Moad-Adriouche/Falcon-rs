@@ -710,7 +710,7 @@ fn run_stream_blocking(
 ) -> Result<StreamOutcome, FalconError> {
     let started_at = std::time::Instant::now();
     let started_unix = falcon_history::now_unix();
-    let data_dir = falcon_core::config::default_data_dir();
+    let data_dir = rt.config.data_dir.clone();
     let outcome = {
         let mut engine = rt.engine();
         match engine.generate_stream(req) {

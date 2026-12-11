@@ -240,6 +240,10 @@ pub struct FalconConfig {
     /// Directory where local GGUF models are discovered (Phase 5).
     #[serde(default = "default_model_dir")]
     pub model_dir: PathBuf,
+    /// Directory for runtime data: run history (`runs.jsonl`)
+    /// and API keys. Default `~/.local/share/falcon`.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
     /// API configuration.
     #[serde(default)]
     pub api: ApiConfig,
@@ -265,6 +269,7 @@ impl Default for FalconConfig {
     fn default() -> Self {
         Self {
             model_dir: default_model_dir(),
+            data_dir: default_data_dir(),
             api: ApiConfig::default(),
             memory: MemoryConfig::default(),
             gpu: GpuConfig::default(),
@@ -282,6 +287,13 @@ impl FalconConfig {
         if self.model_dir.as_os_str().is_empty() {
             return Err(FalconError::invalid_config(
                 "model_dir",
+                "must not be empty",
+                source.map(Path::to_path_buf),
+            ));
+        }
+        if self.data_dir.as_os_str().is_empty() {
+            return Err(FalconError::invalid_config(
+                "data_dir",
                 "must not be empty",
                 source.map(Path::to_path_buf),
             ));

@@ -3,9 +3,22 @@
 //! is bounded to 2000 lines: on append past the cap, the oldest
 //! lines are dropped. A malformed line is skipped on read, never
 //! fatal.
+//!
+//! Writers serialize on a lock file (`runs.lock`) next to the
+//! history file, so parallel writers (two generations finishing
+//! at once, server plus CLI, test threads) cannot lose records
+//! to a read-modify-write race. The common path is a single
+//! append; only the trim past the cap rewrites the file, and it
+//! does so through a temp file plus rename while holding the
+//! lock. A lock left behind by a crashed process is treated as
+//! stale once its owner pid is gone (or after two minutes when
+//! the pid cannot be checked), so a dead writer never blocks
+//! later ones.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use falcon_core::{FalconError, Result};
 use serde::{Deserialize, Serialize};
@@ -59,6 +72,84 @@ fn runs_path(data_dir: &Path) -> PathBuf {
     data_dir.join("runs.jsonl")
 }
 
+fn lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("runs.lock")
+}
+
+/// How long to wait for another writer before falling back
+/// to an unlocked append.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// A lock older than this is stale when its owner pid cannot
+/// be checked (non-Linux, or an unreadable lock file).
+const LOCK_STALE_AFTER: Duration = Duration::from_secs(120);
+
+/// The exclusive writer lock, released by removing the lock
+/// file when dropped.
+struct RunLock {
+    path: PathBuf,
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// True when the lock file belongs to a writer that is no
+/// longer running. On Linux the owner pid is checked against
+/// /proc; anywhere else, or when the pid is unreadable, the
+/// lock's age decides.
+fn lock_is_stale(path: &Path) -> bool {
+    if let Ok(text) = fs::read_to_string(path) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            #[cfg(target_os = "linux")]
+            {
+                return !Path::new(&format!("/proc/{pid}")).exists();
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = pid;
+            }
+        }
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|e| e > LOCK_STALE_AFTER).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// Take the writer lock, waiting briefly for another writer.
+/// Returns `None` when the lock could not be taken in time;
+/// the caller then appends without it rather than dropping
+/// the record.
+fn acquire_lock(path: &Path) -> Option<RunLock> {
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(mut file) => {
+                // Best effort: a lock file without a pid is
+                // still a lock, it just cannot be stale-checked
+                // by pid.
+                let _ = writeln!(file, "{}", std::process::id());
+                return Some(RunLock {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if lock_is_stale(path) {
+                    let _ = fs::remove_file(path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Append a record, dropping the oldest lines past the cap.
 /// Creates the data dir and the file when needed.
 pub fn record_run(data_dir: &Path, record: &RunRecord) -> Result<()> {
@@ -71,6 +162,10 @@ pub fn record_run(data_dir: &Path, record: &RunRecord) -> Result<()> {
     }
     let line = serde_json::to_string(record)
         .map_err(|e| FalconError::Internal(format!("failed to render run record JSON: {e}")))?;
+    // Serialize writers. The lock is held for the whole
+    // read-or-append, so a trim cannot drop a record another
+    // writer appended a moment earlier.
+    let lock = acquire_lock(&lock_path(data_dir));
     let existing = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -81,24 +176,52 @@ pub fn record_run(data_dir: &Path, record: &RunRecord) -> Result<()> {
             });
         }
     };
-    let mut lines: Vec<&str> = existing.lines().collect();
-    if lines.len() >= MAX_RUN_LINES {
-        // Keep the newest lines, then the new one: total stays
-        // at the cap.
+    let lines: Vec<&str> = existing.lines().collect();
+    // Trim only while holding the lock: without it, a rewrite
+    // could drop a line another writer appended meanwhile.
+    // A missed trim just leaves the file one line over the cap
+    // until the next locked write trims it.
+    if lock.is_some() && lines.len() >= MAX_RUN_LINES {
+        // Past the cap: keep the newest lines, then the new
+        // one, so the total stays at the cap. Write through a
+        // temp file plus rename, so a reader never sees a
+        // half-written file.
         let drop = lines.len() - (MAX_RUN_LINES - 1);
-        lines.drain(..drop);
-    }
-    let mut text = String::new();
-    for kept in lines {
-        text.push_str(kept);
+        let mut text = String::new();
+        for kept in &lines[drop..] {
+            text.push_str(kept);
+            text.push('\n');
+        }
+        text.push_str(&line);
         text.push('\n');
+        let tmp = data_dir.join(format!("runs.jsonl.tmp-{}", std::process::id()));
+        fs::write(&tmp, text).map_err(|e| FalconError::Io {
+            path: Some(tmp.clone()),
+            source: e,
+        })?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(FalconError::Io {
+                path: Some(path),
+                source: e,
+            });
+        }
+        return Ok(());
     }
-    text.push_str(&line);
-    text.push('\n');
-    fs::write(&path, text).map_err(|e| FalconError::Io {
-        path: Some(path),
-        source: e,
-    })?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| FalconError::Io {
+            path: Some(path.clone()),
+            source: e,
+        })?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .map_err(|e| FalconError::Io {
+            path: Some(path),
+            source: e,
+        })?;
     Ok(())
 }
 
@@ -183,6 +306,34 @@ mod tests {
         let runs = list_runs(dir.path(), 10).unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].generated_tokens, 4);
+    }
+
+    #[test]
+    fn parallel_writers_lose_no_records() {
+        // BUG-03 repro: concurrent record_run calls used to
+        // lose records to the read-modify-write race. Eight
+        // threads recording 25 runs each must leave all 200
+        // lines in the file, each id exactly once.
+        let dir = dir();
+        let path = dir.path().to_path_buf();
+        let threads = 8;
+        let per_thread = 25;
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..per_thread {
+                        record_run(path, &record("run", "m", 1)).unwrap();
+                    }
+                });
+            }
+        });
+        let runs = list_runs(&path, threads * per_thread).unwrap();
+        assert_eq!(runs.len(), threads * per_thread);
+        let mut ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), threads * per_thread);
     }
 
     #[test]

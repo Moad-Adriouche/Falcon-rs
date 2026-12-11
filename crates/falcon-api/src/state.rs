@@ -527,6 +527,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = FalconConfig::default();
         config.model_dir = dir.path().to_path_buf();
+        // Keep run history in the temp dir too, so a test
+        // that records a run never touches the real data dir.
+        config.data_dir = dir.path().to_path_buf();
         // Keep the temp dir alive for the test by leaking it: the
         // runtime only reads the path, and the dir is removed when
         // the test process exits.
