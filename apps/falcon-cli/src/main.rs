@@ -42,6 +42,16 @@ enum Commands {
         json: bool,
     },
 
+    /// Suggest a model for this PC from its detected specs (RAM,
+    /// cores, architecture, GPU). Prints the tier, a primary
+    /// recommendation, alternatives and the pull command for each.
+    /// Nothing is downloaded; run `falcon pull` yourself when ready.
+    Suggest {
+        /// Print the suggestion as JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List registered inference backends, or pick one for a model.
     /// No model is loaded here; `select` only runs the selector.
     Backends {
@@ -545,21 +555,26 @@ struct SamplingArgs {
     flash_attn: bool,
 }
 
+/// Default batch threads (prompt processing): the hardware
+/// thread count, else 8 when that cannot be read. Prompt
+/// processing is parallel-friendly, single-token generation is
+/// not, so batch gets every thread while generation keeps the
+/// backend default. Shared by `run`/`chat`/`repl` and `serve`,
+/// so every path defaults the same way.
+fn default_batch_threads() -> u32 {
+    std::thread::available_parallelism()
+        .ok()
+        .map(|n| n.get() as u32)
+        .unwrap_or(8)
+}
+
 impl SamplingArgs {
     /// Batch threads for the request: the flag when given, else
-    /// the hardware thread count, else 8 when that cannot be read.
-    /// Always `Some`, so prompt processing never silently falls
-    /// back to the generation thread count.
+    /// `default_batch_threads`. Always `Some`, so prompt
+    /// processing never silently falls back to the generation
+    /// thread count.
     fn resolved_batch_threads(&self) -> Option<u32> {
-        Some(
-            self.batch_threads
-                .or_else(|| {
-                    std::thread::available_parallelism()
-                        .ok()
-                        .map(|n| n.get() as u32)
-                })
-                .unwrap_or(8),
-        )
+        Some(self.batch_threads.unwrap_or_else(default_batch_threads))
     }
 }
 
@@ -590,6 +605,12 @@ struct ServeSamplingArgs {
     /// Default min-p filtering, 0.0-1.0. 0.0 disables it.
     #[arg(long, value_parser = parse_min_p)]
     min_p: Option<f32>,
+    /// Threads for prompt processing (batch decode). Without it
+    /// the `[api.sampling] batch_threads` config value applies,
+    /// else the hardware thread count, the same default as
+    /// `run`/`chat`. Generation keeps the backend default.
+    #[arg(long, value_parser = parse_threads)]
+    batch_threads: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -920,6 +941,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Commands::Doctor) => doctor(cli.config.as_deref()),
         Some(Commands::Hardware { json }) => hardware(json),
+        Some(Commands::Suggest { json }) => suggest(json),
         Some(Commands::Backends { action }) => backends(action),
         Some(Commands::Run {
             model,
@@ -1333,6 +1355,76 @@ fn hardware(json: bool) -> Result<()> {
     Ok(())
 }
 
+fn suggest(json: bool) -> Result<()> {
+    let profile = falcon_hardware::detect()?;
+    let input = falcon_hardware::SuggestionInput::from_profile(&profile);
+    let suggestion = falcon_hardware::suggest(input);
+    if json {
+        let text = serde_json::to_string_pretty(&suggestion)
+            .map_err(|e| FalconError::Internal(format!("failed to render suggestion JSON: {e}")))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    println!("FALCON.rs model suggestion");
+    println!();
+    println!("Detected specs");
+    println!("  CPU:      {}", profile.cpu.brand);
+    match profile.cpu.physical_cores {
+        Some(n) => println!(
+            "  cores:    {n} physical / {} logical",
+            profile.cpu.logical_cores
+        ),
+        None => println!(
+            "  cores:    physical unknown / {} logical",
+            profile.cpu.logical_cores
+        ),
+    }
+    println!("  arch:     {}", suggestion.input.arch);
+    println!(
+        "  RAM:      {} total, {} available",
+        falcon_hardware::format_bytes(profile.memory.total_bytes),
+        falcon_hardware::format_bytes(profile.memory.available_bytes)
+    );
+    if profile.gpus.is_empty() {
+        println!("  GPU:      none detected (CPU-only is fine)");
+    } else {
+        for gpu in &profile.gpus {
+            println!("  GPU:      {}", gpu.name);
+        }
+    }
+    println!();
+    println!("Tier: {}", suggestion.tier_label);
+    println!();
+
+    let print_model = |title: &str, m: &falcon_hardware::ModelRecommendation| {
+        println!("{title}: {} {}", m.name, m.quant);
+        println!("  repo/file: {}/{}", m.repo, m.file);
+        println!(
+            "  size: {:.2} GB, estimated RAM at 8K context: about {:.1} GB (estimate)",
+            m.size_gb, m.estimated_ram_gb_at_8k
+        );
+        println!("  why: {}", m.reason);
+        println!("  get it with: {}", m.pull_command);
+    };
+
+    print_model("Recommendation", &suggestion.recommendation);
+    if !suggestion.alternatives.is_empty() {
+        println!();
+        println!("Alternatives");
+        for (i, alt) in suggestion.alternatives.iter().enumerate() {
+            print_model(&format!("  [{}]", i + 1), alt);
+        }
+    }
+    println!();
+    println!("{}", suggestion.floor_behavior);
+    println!();
+    for note in &suggestion.notes {
+        println!("Note: {note}");
+    }
+    Ok(())
+}
+
 fn backends(action: Option<BackendCommands>) -> Result<()> {
     use falcon_backends::{
         ModelFormat, ModelRequirements, SelectionRequest, WorkloadKind, default_registry, select,
@@ -1599,7 +1691,7 @@ fn generation_record(
 /// Record a run. Never fails the request: a recording error is
 /// logged and the generation result stands.
 fn record_run_quiet(record: &falcon_history::RunRecord) {
-    let data_dir = falcon_core::config::default_data_dir();
+    let data_dir = falcon_core::config::resolved_data_dir();
     if let Err(e) = falcon_history::record_run(&data_dir, record) {
         tracing::warn!("failed to record run: {e}");
     }
@@ -1632,7 +1724,7 @@ fn save_chat(
     reply: &str,
     project: Option<&str>,
 ) -> Result<()> {
-    let data_dir = falcon_core::config::default_data_dir();
+    let data_dir = falcon_core::config::resolved_data_dir();
     let store = falcon_history::ConversationStore::open(&data_dir)?;
     let title = match title {
         Some(t) if !t.is_empty() => t.to_string(),
@@ -1777,7 +1869,7 @@ fn chat_model(
     // model loads, so a typo fails fast instead of after a
     // generation.
     if let Some(name) = &project {
-        let data_dir = falcon_core::config::default_data_dir();
+        let data_dir = falcon_core::config::resolved_data_dir();
         let store = falcon_history::ProjectStore::open(&data_dir)?;
         if store.get(name)?.is_none() {
             let known = store.names()?;
@@ -2594,7 +2686,7 @@ fn pull(
 /// Reads and writes `<data dir>/conversations/` only; no model
 /// is loaded and the registry is untouched.
 fn conversations(action: ConversationCommands) -> Result<()> {
-    let data_dir = falcon_core::config::default_data_dir();
+    let data_dir = falcon_core::config::resolved_data_dir();
     let store = falcon_history::ConversationStore::open(&data_dir)?;
     match action {
         ConversationCommands::List {
@@ -2681,7 +2773,7 @@ fn conversations(action: ConversationCommands) -> Result<()> {
 /// under `<data dir>/projects/<name>/project.json`; deleting a
 /// project deletes its conversations too.
 fn projects(action: ProjectCommands) -> Result<()> {
-    let data_dir = falcon_core::config::default_data_dir();
+    let data_dir = falcon_core::config::resolved_data_dir();
     let store = falcon_history::ProjectStore::open(&data_dir)?;
     match action {
         ProjectCommands::Create { name, model } => {
@@ -2764,7 +2856,7 @@ fn projects(action: ProjectCommands) -> Result<()> {
 /// Recent generation runs, newest first. Reads
 /// `<data dir>/runs.jsonl` only.
 fn activity(limit: usize) -> Result<()> {
-    let data_dir = falcon_core::config::default_data_dir();
+    let data_dir = falcon_core::config::resolved_data_dir();
     let runs = falcon_history::list_runs(&data_dir, limit)?;
     println!("FALCON.rs activity");
     println!();
@@ -2880,6 +2972,9 @@ fn memory(config_path: Option<&std::path::Path>, action: MemoryCommands) -> Resu
                 gpu_layers,
                 gpu_offload_fraction,
                 kv_bytes_per_token,
+                cache_type_k: None,
+                cache_type_v: None,
+                compute_budget_bytes: None,
             };
             let estimate = MemoryManager::estimate(&inputs);
             println!("estimate for {}", model.display());
@@ -3219,6 +3314,13 @@ fn apikeys(action: ApiKeyCommands) -> Result<()> {
     }
 }
 
+/// Batch threads for `serve`: the `--batch-threads` flag wins,
+/// then the `[api.sampling] batch_threads` config value, then
+/// the hardware thread count, the same default `run`/`chat` use.
+fn resolve_serve_batch_threads(flag: Option<u32>, config_value: Option<u32>) -> u32 {
+    flag.or(config_value).unwrap_or_else(default_batch_threads)
+}
+
 fn serve(
     config_path: Option<&std::path::Path>,
     host: Option<String>,
@@ -3255,8 +3357,19 @@ fn serve(
     if sampling.max_tokens.is_some() {
         config.api.sampling.max_tokens = sampling.max_tokens;
     }
+    // Resolved here so the GUI-spawned server (plain `serve`, no
+    // flag) gets the improved default too, and so the value is
+    // never left to the backend's generation-thread default.
+    config.api.sampling.batch_threads = Some(resolve_serve_batch_threads(
+        sampling.batch_threads,
+        config.api.sampling.batch_threads,
+    ));
     config.validate(None)?;
     init_logging(&config.logging.level)?;
+    tracing::info!(
+        "batch threads (prompt processing): {}",
+        config.api.sampling.batch_threads.unwrap_or_default()
+    );
     falcon_api::run_server(config)
 }
 
@@ -4114,6 +4227,8 @@ mod sampling_tests {
             "7",
             "--max-tokens",
             "256",
+            "--batch-threads",
+            "6",
         ])
         .unwrap();
         match cli.command {
@@ -4126,6 +4241,7 @@ mod sampling_tests {
                 assert_eq!(sampling.repeat_penalty, Some(1.05));
                 assert_eq!(sampling.seed, Some(7));
                 assert_eq!(sampling.max_tokens, Some(256));
+                assert_eq!(sampling.batch_threads, Some(6));
             }
             _ => panic!("expected Serve"),
         }
@@ -4135,11 +4251,27 @@ mod sampling_tests {
             Some(Commands::Serve { sampling, .. }) => {
                 assert_eq!(sampling.temperature, None);
                 assert_eq!(sampling.max_tokens, None);
+                assert_eq!(sampling.batch_threads, None);
             }
             _ => panic!("expected Serve"),
         }
         // Out-of-range min-p is rejected at parse time.
         assert!(Cli::try_parse_from(["falcon", "serve", "--min-p", "1.5"]).is_err());
+        // Zero batch threads is rejected at parse time.
+        assert!(Cli::try_parse_from(["falcon", "serve", "--batch-threads", "0"]).is_err());
+    }
+
+    #[test]
+    fn serve_batch_threads_flag_then_config_then_hardware() {
+        // Flag wins over the config value.
+        assert_eq!(resolve_serve_batch_threads(Some(6), Some(2)), 6);
+        // Config value wins over the hardware default.
+        assert_eq!(resolve_serve_batch_threads(None, Some(2)), 2);
+        // Neither set: same hardware default as `run`/`chat`.
+        assert_eq!(
+            resolve_serve_batch_threads(None, None),
+            default_batch_threads()
+        );
     }
 
     #[test]

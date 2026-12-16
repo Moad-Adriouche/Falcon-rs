@@ -1,11 +1,21 @@
 # FALCON.rs example configuration.
 # Copy to ~/.config/falcon/config.toml to use it.
 # Every key is optional; omitted keys use the built-in defaults.
+# Unknown keys are rejected and named, so a typo fails loudly
+# instead of silently keeping a default.
+# Path values may start with ~ or ~/ for your home directory
+# (the ~user form is not expanded).
 # Run `falcon doctor` to validate a config file.
 
+# Directory for runtime data: run history and API keys.
+# Default: ~/.local/share/falcon
+# data_dir = "~/falcon-data"
+
 # Directory where local GGUF models are discovered (Phase 5).
-# Default: ~/.local/share/falcon/models
-# model_dir = "/home/moad/models"
+# When unset, derived as <data_dir>/models; with neither key
+# set that is the default ~/.local/share/falcon/models.
+# Set it explicitly to keep models somewhere else.
+# model_dir = "~/models"
 
 [api]
 # Bind address - localhost only by default. Do not set 0.0.0.0
@@ -30,6 +40,7 @@ port = 8080
 # repeat_penalty = 1.1
 # seed = 42
 # max_tokens = 128
+# batch_threads = 8
 
 [memory]
 # Optional hard cap on RAM FALCON may reserve, in bytes.
@@ -61,3 +72,17 @@ level = "info"
 # buffers for recent errors and backend selections. No
 # persistence, no external service. Set false to record nothing.
 enabled = true
+
+# Named missions: a model plus optional defaults. The model is
+# a registered model name or a path to a .gguf file (a leading
+# ~/ expands to your home directory).
+# [missions.code]
+# model = "qwen2.5-0.5b-instruct-q4_k_m"
+# system = "You write Rust."
+# context = 4096
+# temperature = 0.7
+# top_p = 0.9
+# max_tokens = 128
+# role = "coder"
+# can_delegate_to = []
+# priority = "normal"
