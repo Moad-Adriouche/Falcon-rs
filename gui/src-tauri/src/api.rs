@@ -10,10 +10,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MODEL_DIR: &str = "~/.local/share/falcon/models";
+
+// Per-account subdir, or None signed out. Account data must never
+// fall back to the shared dir: signed-out callers get empty results.
+fn account_subdir(name: &str) -> Option<PathBuf> {
+    session::require_account_data_dir()
+        .ok()
+        .map(|dir| dir.join(name))
+}
 
 #[derive(Serialize)]
 pub struct ApiStatus {
@@ -52,6 +61,49 @@ pub struct HardwareInfo {
     pub cpu: Option<String>,
     pub gpu: Option<String>,
     pub ram_bytes: Option<u64>,
+}
+
+// Richer hardware view for the engines page and the model
+// suggestion. `vulkan_proven` is true only when the server
+// reports a GPU whose proven acceleration APIs include Vulkan;
+// a Vulkan loader or a GPU name alone is not proof of offload.
+#[derive(Debug, Clone, Default)]
+pub struct HardwareProfileInfo {
+    pub connected: bool,
+    pub cpu_brand: Option<String>,
+    pub logical_cores: Option<u64>,
+    pub physical_cores: Option<u64>,
+    pub ram_bytes: Option<u64>,
+    pub gpu_names: Vec<String>,
+    pub vulkan_proven: bool,
+    pub vulkan_loader_present: bool,
+}
+
+// One suggested model. Sizes are the published GGUF file sizes,
+// rounded to two decimals; nothing here downloads anything.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedModel {
+    pub name: String,
+    pub repo: String,
+    pub file: String,
+    pub size_gb: f64,
+    pub quant: String,
+    pub reason: String,
+    pub pull_command: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSuggestion {
+    pub tier: String,
+    pub ram_gb: f64,
+    pub cpu: Option<String>,
+    pub logical_cores: Option<u64>,
+    pub hardware_source: String,
+    pub recommendation: SuggestedModel,
+    pub alternatives: Vec<SuggestedModel>,
+    pub floor_note: String,
 }
 
 #[derive(Serialize)]
@@ -176,6 +228,9 @@ pub struct ChatResult {
     pub connected: bool,
     pub reply: Option<String>,
     pub error: String,
+    // True when `reply` is present but cut off (token limit or a
+    // cancelled generation), so the UI never shows it as complete.
+    pub incomplete: bool,
 }
 
 // Fields arrive through serde at the IPC boundary, so the
@@ -197,6 +252,54 @@ fn now_unix() -> i64 {
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// In-flight streaming chat that the Stop button can cancel.
+/// One GUI window streams one reply at a time in practice; the
+/// registry still keys by conversation id so a cancel for a
+/// different conversation never stops the wrong reply. Setting
+/// the flag makes the stream reader stop at the next SSE line
+/// and drop the connection, which the server treats as a
+/// disconnect and cancels generation (v0.0.5 behaviour).
+static CHAT_CANCEL: Mutex<Option<(String, std::sync::Arc<AtomicBool>)>> = Mutex::new(None);
+
+fn register_chat_cancel(conversation_id: Option<&str>) -> std::sync::Arc<AtomicBool> {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    if let Ok(mut slot) = CHAT_CANCEL.lock() {
+        *slot = Some((
+            conversation_id.unwrap_or_default().to_string(),
+            flag.clone(),
+        ));
+    }
+    flag
+}
+
+fn clear_chat_cancel(flag: &std::sync::Arc<AtomicBool>) {
+    if let Ok(mut slot) = CHAT_CANCEL.lock() {
+        if slot
+            .as_ref()
+            .map(|(_, f)| std::sync::Arc::ptr_eq(f, flag))
+            .unwrap_or(false)
+        {
+            *slot = None;
+        }
+    }
+}
+
+/// Cancel the in-flight streamed reply for `conversation_id`
+/// (empty id cancels whatever is streaming, for a brand-new
+/// chat whose id is not assigned yet). Returns true only when
+/// a matching stream was actually signalled.
+pub fn cancel_chat(conversation_id: &str) -> bool {
+    if let Ok(slot) = CHAT_CANCEL.lock() {
+        if let Some((id, flag)) = slot.as_ref() {
+            if conversation_id.is_empty() || id.is_empty() || id == conversation_id {
+                flag.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn new_id() -> String {
     let nanos = SystemTime::now()
@@ -225,6 +328,53 @@ fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(timeout_secs)))
+            .http_status_as_error(false)
+            .build(),
+    )
+}
+
+// Chat timeouts. A generation on the target CPU can run for
+// minutes, so chat never gets a total-duration cap that could cut
+// a live reply. Streaming uses an idle limit instead: the per-read
+// timeout restarts on every chunk, so only a stream that sends
+// nothing for the whole window counts as dead. The window is wide
+// because prompt processing sends no bytes at all until the first
+// token, and a long history on a slow CPU takes minutes there.
+const CHAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CHAT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+const CHAT_STREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(60);
+const CHAT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+// Non-streaming chat sends no headers until the reply is done, so
+// there is no idle signal to watch. The wait gets a ceiling far
+// beyond any real generation instead of the old 120 s cap.
+const CHAT_NONSTREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
+const CHAT_NONSTREAM_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn chat_stream_agent() -> ureq::Agent {
+    chat_stream_agent_with_idle(CHAT_STREAM_IDLE_TIMEOUT)
+}
+
+fn chat_stream_agent_with_idle(idle: Duration) -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(CHAT_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(CHAT_CONNECT_TIMEOUT))
+            .timeout_send_body(Some(CHAT_SEND_TIMEOUT))
+            .timeout_recv_response(Some(CHAT_STREAM_HEADERS_TIMEOUT))
+            .timeout_per_read(Some(idle))
+            .http_status_as_error(false)
+            .build(),
+    )
+}
+
+fn chat_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(CHAT_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(CHAT_CONNECT_TIMEOUT))
+            .timeout_send_body(Some(CHAT_SEND_TIMEOUT))
+            .timeout_recv_response(Some(CHAT_NONSTREAM_WAIT_TIMEOUT))
+            .timeout_recv_body(Some(CHAT_NONSTREAM_BODY_TIMEOUT))
             .http_status_as_error(false)
             .build(),
     )
@@ -393,7 +543,11 @@ fn expand_home(path: &str) -> PathBuf {
 // Delete a model for real: refuse while the server holds it loaded,
 // then remove the weights file and its registry entry. A missing
 // file still clears the registry entry, so a stale entry is gone.
-pub fn delete_model(name: &str) -> Result<(), String> {
+// Account-captured: the async command passes the
+// account that was signed in when it started, so a sign-out or
+// account switch mid-delete cannot clear another account's
+// last/default model prefs.
+pub fn delete_model_for_account(name: &str, account: Option<&str>) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("No model name given.".to_string());
@@ -415,7 +569,7 @@ pub fn delete_model(name: &str) -> Result<(), String> {
             .map_err(|e| format!("cannot delete {}: {e}", file.display()))?;
     }
     write_registry(&entries)?;
-    crate::backend::forget_model(name);
+    crate::backend::forget_model_for_account(name, account);
     Ok(())
 }
 
@@ -423,7 +577,9 @@ pub fn delete_model(name: &str) -> Result<(), String> {
 // persist path does, so no id can escape the conversations dir.
 // Returns the ids actually deleted.
 pub fn delete_conversations(ids: &[String]) -> Vec<String> {
-    let dir = session::current_data_dir_or_shared().join("conversations");
+    let Some(dir) = account_subdir("conversations") else {
+        return Vec::new();
+    };
     let mut deleted = Vec::new();
     for id in ids {
         if !valid_conv_id(id) {
@@ -440,7 +596,9 @@ pub fn delete_conversations(ids: &[String]) -> Vec<String> {
 // Delete every conversation file in the current account dir.
 // Returns the ids actually deleted.
 pub fn clear_conversations() -> Vec<String> {
-    let dir = session::current_data_dir_or_shared().join("conversations");
+    let Some(dir) = account_subdir("conversations") else {
+        return Vec::new();
+    };
     let mut deleted = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
@@ -671,38 +829,289 @@ pub fn runtime_status() -> RuntimeStatus {
 }
 
 pub fn hardware_info() -> HardwareInfo {
-    // /hardware returns the HardwareProfile: cpu.brand, cpu
-    // logical cores, memory.total_bytes, gpus[].name.
+    let profile = hardware_profile();
+    HardwareInfo {
+        connected: profile.connected,
+        cpu: profile.cpu_brand,
+        gpu: profile.gpu_names.into_iter().next(),
+        ram_bytes: profile.ram_bytes,
+    }
+}
+
+// Parse a /hardware body (the HardwareProfile shape: cpu.brand,
+// cpu logical/physical cores, memory.total_bytes, gpus[].name,
+// gpus[].apis, vulkan_loader_present) into the flat view above.
+fn parse_hardware_profile(body: &serde_json::Value) -> HardwareProfileInfo {
+    let cpu = body.get("cpu");
+    let gpus = body
+        .get("gpus")
+        .and_then(|g| g.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let gpu_names = gpus
+        .iter()
+        .filter_map(|g| g.get("name").and_then(val_str))
+        .collect();
+    // Proven offload only: an "apis" entry naming Vulkan. The
+    // loader flag and a GPU name do not prove a usable device.
+    let vulkan_proven = gpus.iter().any(|g| {
+        g.get("apis")
+            .and_then(|a| a.as_array())
+            .map(|apis| {
+                apis.iter()
+                    .any(|api| api.as_str() == Some("Vulkan") || api.as_str() == Some("vulkan"))
+            })
+            .unwrap_or(false)
+    });
+    HardwareProfileInfo {
+        connected: true,
+        cpu_brand: cpu.and_then(|c| c.get("brand")).and_then(val_str),
+        logical_cores: cpu.and_then(|c| c.get("logical_cores")).and_then(val_u64),
+        physical_cores: cpu.and_then(|c| c.get("physical_cores")).and_then(val_u64),
+        ram_bytes: body
+            .get("memory")
+            .and_then(|m| m.get("total_bytes"))
+            .and_then(val_u64),
+        gpu_names,
+        vulkan_proven,
+        vulkan_loader_present: body
+            .get("vulkan_loader_present")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+// Hardware as the running server reports it. Disconnected (the
+// default profile) when no server answers; callers that need a
+// machine view before the backend starts use local_hardware().
+pub fn hardware_profile() -> HardwareProfileInfo {
     match get_json(&format!("{}/hardware", base()), 5) {
-        Ok((200, body)) => {
-            let cpu = body
-                .get("cpu")
-                .and_then(|c| c.get("brand"))
-                .and_then(val_str);
-            let gpu = body
-                .get("gpus")
-                .and_then(|g| g.as_array())
-                .and_then(|g| g.first())
-                .and_then(|g| g.get("name"))
-                .and_then(val_str);
-            let ram = body
-                .get("memory")
-                .and_then(|m| m.get("total_bytes"))
-                .and_then(val_u64);
-            HardwareInfo {
-                connected: true,
-                cpu,
-                gpu,
-                ram_bytes: ram,
+        Ok((200, body)) => parse_hardware_profile(&body),
+        _ => HardwareProfileInfo::default(),
+    }
+}
+
+// Local fallback from /proc, so the model suggestion works
+// before `falcon serve` is up. Linux only; elsewhere this
+// returns the empty profile and the suggestion stays at the
+// safe floor tier. It never claims a GPU or Vulkan support.
+pub fn local_hardware() -> HardwareProfileInfo {
+    parse_local_hardware(
+        std::fs::read_to_string("/proc/meminfo").ok().as_deref(),
+        std::fs::read_to_string("/proc/cpuinfo").ok().as_deref(),
+    )
+}
+
+fn parse_local_hardware(meminfo: Option<&str>, cpuinfo: Option<&str>) -> HardwareProfileInfo {
+    let mut profile = HardwareProfileInfo::default();
+    if let Some(text) = meminfo {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                // "MemTotal:       16384000 kB"
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    profile.ram_bytes = Some(kb * 1024);
+                }
             }
         }
-        _ => HardwareInfo {
-            connected: false,
-            cpu: None,
-            gpu: None,
-            ram_bytes: None,
-        },
     }
+    if let Some(text) = cpuinfo {
+        let mut processors = 0u64;
+        for line in text.lines() {
+            if line.starts_with("processor") {
+                processors += 1;
+            } else if profile.cpu_brand.is_none() && line.starts_with("model name") {
+                if let Some((_, value)) = line.split_once(':') {
+                    let brand = value.trim();
+                    if !brand.is_empty() {
+                        profile.cpu_brand = Some(brand.to_string());
+                    }
+                }
+            } else if profile.physical_cores.is_none() && line.starts_with("cpu cores") {
+                profile.physical_cores = line
+                    .split_once(':')
+                    .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+            }
+        }
+        if processors > 0 {
+            profile.logical_cores = Some(processors);
+        }
+    }
+    profile
+}
+
+// --- model suggestion ---
+//
+// Tier table by reported RAM (GiB), with thresholds below the
+// nominal size because a 16 GB machine reports about 15.4 GiB
+// of usable memory: floor under 6, small under 12 (8 GB class),
+// medium under 24 (16 GB class), large from 24 (32 GB class).
+// A dual-core machine is capped at the small tier however much
+// RAM it has, and unknown RAM gets the floor pick. Every pick
+// is Q4_K_M and runs CPU-only; the suggestion never downloads.
+
+fn suggested(name: &str, repo: &str, file: &str, size_gb: f64, reason: &str) -> SuggestedModel {
+    SuggestedModel {
+        name: name.to_string(),
+        repo: repo.to_string(),
+        file: file.to_string(),
+        size_gb,
+        quant: "Q4_K_M".to_string(),
+        reason: reason.to_string(),
+        pull_command: format!("falcon pull {repo}/{file}"),
+    }
+}
+
+fn model_05b(reason: &str) -> SuggestedModel {
+    suggested(
+        "Qwen2.5-0.5B-Instruct",
+        "bartowski/Qwen2.5-0.5B-Instruct-GGUF",
+        "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+        0.49,
+        reason,
+    )
+}
+
+fn model_15b(reason: &str) -> SuggestedModel {
+    suggested(
+        "Qwen2.5-1.5B-Instruct",
+        "bartowski/Qwen2.5-1.5B-Instruct-GGUF",
+        "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        0.99,
+        reason,
+    )
+}
+
+fn model_3b(reason: &str) -> SuggestedModel {
+    suggested(
+        "Qwen2.5-3B-Instruct",
+        "bartowski/Qwen2.5-3B-Instruct-GGUF",
+        "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+        1.93,
+        reason,
+    )
+}
+
+fn model_coder_3b(reason: &str) -> SuggestedModel {
+    suggested(
+        "Qwen2.5-Coder-3B-Instruct",
+        "bartowski/Qwen2.5-Coder-3B-Instruct-GGUF",
+        "Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf",
+        1.93,
+        reason,
+    )
+}
+
+fn model_7b(reason: &str) -> SuggestedModel {
+    suggested(
+        "Qwen2.5-7B-Instruct",
+        "bartowski/Qwen2.5-7B-Instruct-GGUF",
+        "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        4.68,
+        reason,
+    )
+}
+
+// Pure tier pick, kept separate from hardware reading so the
+// table is unit tested including the floor.
+pub fn suggest_model(
+    ram_gb: f64,
+    cpu: Option<String>,
+    logical_cores: Option<u64>,
+    hardware_source: &str,
+) -> ModelSuggestion {
+    let dual_core = logical_cores.map(|c| c <= 2).unwrap_or(false);
+    let (tier, recommendation, alternatives) = if ram_gb < 6.0 {
+        (
+            "floor",
+            model_05b(
+                "Smallest proven pick: fits a 4 GB dual-core machine with no GPU and leaves room for the OS and GUI.",
+            ),
+            vec![model_15b(
+                "Better answers if RAM stays free, still small enough for the floor tier.",
+            )],
+        )
+    } else if ram_gb < 12.0 || dual_core {
+        (
+            "small",
+            model_15b(if dual_core && ram_gb >= 12.0 {
+                "RAM is ample but the CPU has two cores or fewer, so a 1.5B model keeps replies responsive."
+            } else {
+                "Fits an 8 GB machine comfortably and stays responsive on a modest CPU."
+            }),
+            vec![
+                model_3b("Better quality on 8 GB if slower replies are acceptable."),
+                model_05b("Fastest option when memory or CPU is tight."),
+            ],
+        )
+    } else if ram_gb < 24.0 {
+        (
+            "medium",
+            model_3b(
+                "Best speed and quality balance for a 16 GB CPU-only machine; about 3.3 GB of RAM at 8K context.",
+            ),
+            vec![
+                model_coder_3b(
+                    "Same size as the recommendation, tuned for code instead of general chat.",
+                ),
+                model_15b("Faster replies with lower quality."),
+            ],
+        )
+    } else {
+        (
+            "large",
+            model_7b(
+                "A 32 GB machine holds the 7B weights and a long context with headroom to spare.",
+            ),
+            vec![
+                model_3b("Much faster on CPU, with a quality step down."),
+                model_coder_3b("Code-tuned option at the faster 3B size."),
+            ],
+        )
+    };
+    let floor_note = if ram_gb <= 0.0 {
+        "RAM could not be read, so this is the safe floor pick for a 4 GB dual-core machine with no GPU. Nothing is downloaded automatically: run the pull command yourself when ready."
+            .to_string()
+    } else {
+        "Every tier runs CPU-only, so no GPU is required; the floor pick targets 4 GB of RAM and a dual-core CPU. Nothing is downloaded automatically: run the pull command yourself when ready."
+            .to_string()
+    };
+    ModelSuggestion {
+        tier: tier.to_string(),
+        ram_gb: (ram_gb * 10.0).round() / 10.0,
+        cpu,
+        logical_cores,
+        hardware_source: hardware_source.to_string(),
+        recommendation,
+        alternatives,
+        floor_note,
+    }
+}
+
+// Suggestion from live hardware: the server profile when the
+// backend answers with a RAM figure, else the local /proc read.
+pub fn model_suggestion() -> ModelSuggestion {
+    let server = hardware_profile();
+    if server.connected && server.ram_bytes.is_some() {
+        let ram_gb = server.ram_bytes.unwrap_or(0) as f64 / 1_073_741_824.0;
+        return suggest_model(
+            ram_gb,
+            server.cpu_brand,
+            server.logical_cores,
+            "falcon serve /hardware",
+        );
+    }
+    let local = local_hardware();
+    let ram_gb = local.ram_bytes.unwrap_or(0) as f64 / 1_073_741_824.0;
+    suggest_model(
+        ram_gb,
+        local.cpu_brand,
+        local.logical_cores,
+        "local /proc (backend not running)",
+    )
 }
 
 pub fn metrics_snapshot() -> MetricsSnapshot {
@@ -746,9 +1155,9 @@ struct StoredConversation {
 
 pub fn list_conversations() -> ConversationList {
     let up = server_up();
-    let dir = session::current_data_dir_or_shared().join("conversations");
+    let dir = account_subdir("conversations");
     let mut convs: Vec<Conversation> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Some(entries) = dir.as_deref().and_then(|d| std::fs::read_dir(d).ok()) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -784,11 +1193,55 @@ struct StoredProject {
     name: String,
 }
 
+/// One conversation with its messages, for reopening in chat.
+/// Reads the signed-in account's file; an unknown or malformed
+/// id is an error, never another account's data.
+#[derive(Serialize)]
+pub struct ConversationDetail {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub messages: Vec<ConversationMessage>,
+}
+
+#[derive(Serialize)]
+pub struct ConversationMessage {
+    pub role: String,
+    pub content: String,
+    pub incomplete: bool,
+}
+
+pub fn get_conversation(id: &str) -> Result<ConversationDetail, String> {
+    if !valid_conv_id(id) {
+        return Err("invalid conversation id".to_string());
+    }
+    let dir = account_subdir("conversations").ok_or_else(|| "not signed in".to_string())?;
+    let path = dir.join(format!("{id}.json"));
+    let text =
+        std::fs::read_to_string(&path).map_err(|_| format!("conversation '{id}' not found"))?;
+    let file: StoredConversationFile =
+        serde_json::from_str(&text).map_err(|e| format!("conversation file is corrupt: {e}"))?;
+    Ok(ConversationDetail {
+        id: file.id,
+        title: file.title,
+        model: file.model,
+        messages: file
+            .messages
+            .into_iter()
+            .map(|m| ConversationMessage {
+                role: m.role,
+                content: m.content,
+                incomplete: m.incomplete,
+            })
+            .collect(),
+    })
+}
+
 pub fn list_projects() -> ProjectList {
     let up = server_up();
-    let dir = session::current_data_dir_or_shared().join("projects");
+    let dir = account_subdir("projects");
     let mut projects: Vec<Project> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Some(entries) = dir.as_deref().and_then(|d| std::fs::read_dir(d).ok()) {
         for entry in entries.flatten() {
             let file = entry.path().join("project.json");
             let Ok(text) = std::fs::read_to_string(&file) else {
@@ -815,6 +1268,13 @@ pub fn list_missions() -> MissionList {
         connected: server_up(),
         missions: read_missions(),
     }
+}
+
+// Mission names from the falcon config, without a server round
+// trip. Missions live in config.toml ([missions.<name>]); the
+// serve API has no mission endpoint.
+pub(crate) fn configured_mission_ids() -> Vec<String> {
+    read_missions().into_iter().map(|m| m.id).collect()
 }
 
 pub fn list_mcp_servers() -> McpServerList {
@@ -952,9 +1412,12 @@ struct StoredRun {
 
 pub fn list_runs() -> RunList {
     let up = server_up();
-    let path = session::current_data_dir_or_shared().join("runs.jsonl");
+    let path = account_subdir("runs.jsonl");
     let mut runs: Vec<Run> = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(&path) {
+    if let Some(text) = path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+    {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -1040,13 +1503,29 @@ fn df_stats(dir: &Path) -> (Option<u64>, Option<u64>) {
 
 // --- chat ---
 
-pub fn send_chat(
+// Why a reply that arrived is still not a finished reply, from the
+// server finish_reason. "stop" is a natural end; anything else the
+// server names means the text was cut short.
+fn incomplete_reason_for_finish(finish_reason: Option<&str>) -> Option<String> {
+    match finish_reason {
+        Some("length") => Some("Reply cut off at the token limit.".to_string()),
+        Some("cancelled") => Some("Reply cut off: generation was cancelled.".to_string()),
+        _ => None,
+    }
+}
+
+// Account-captured, same reason as delete_model: the
+// saved exchange belongs to the account that asked, even if
+// the session changes while the reply is generating. None
+// means whoever is signed in when the reply lands.
+pub fn send_chat_for_account(
     model: &str,
     messages: &[ChatMessage],
     conversation_id: Option<&str>,
+    account: Option<&str>,
 ) -> ChatResult {
     let url = format!("{}/v1/chat/completions", base());
-    let resp = http_agent(120).post(&url).send_json(serde_json::json!({
+    let resp = chat_agent().post(&url).send_json(serde_json::json!({
         "model": model,
         "messages": messages,
         "stream": false,
@@ -1058,6 +1537,7 @@ pub fn send_chat(
                 connected: false,
                 reply: None,
                 error: format!("Could not reach the server at {url}: {e}"),
+                incomplete: false,
             };
         }
     };
@@ -1069,6 +1549,7 @@ pub fn send_chat(
                 connected: status == 200,
                 reply: None,
                 error: e,
+                incomplete: false,
             };
         }
     };
@@ -1079,12 +1560,14 @@ pub fn send_chat(
             connected: true,
             reply: None,
             error: server_error_message(&body, status),
+            incomplete: false,
         };
     }
-    let reply = body
+    let choice = body
         .get("choices")
         .and_then(|c| c.as_array())
-        .and_then(|c| c.first())
+        .and_then(|c| c.first());
+    let reply = choice
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(val_str);
@@ -1093,28 +1576,192 @@ pub fn send_chat(
             connected: true,
             reply: None,
             error: "server reply had no message content".to_string(),
+            incomplete: false,
         };
     };
-    persist_chat_exchange(model, conversation_id, messages, &reply);
+    let finish = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|f| f.as_str());
+    let cut_off = incomplete_reason_for_finish(finish);
+    persist_chat_exchange_marked_for_account(
+        account,
+        model,
+        conversation_id,
+        messages,
+        &reply,
+        cut_off.as_deref(),
+    );
     ChatResult {
         connected: true,
         reply: Some(reply),
-        error: String::new(),
+        error: cut_off.clone().unwrap_or_default(),
+        incomplete: cut_off.is_some(),
     }
 }
 
-// Streaming chat: POST with stream:true, read the SSE lines and
-// hand each delta chunk to `on_delta`. Returns the full reply text
-// (for persistence) or an error string. A "[DONE]" marker is not
-// sent here; the caller sends it after this returns Ok.
-pub fn stream_chat(
+// Outcome of one streamed reply. `incomplete_reason` is set when
+// the stream ended without a finished reply: a server error event,
+// a dropped or idle-timed-out connection, EOF before "[DONE]", or
+// a finish_reason that says the text was cut short. The partial
+// text is kept in `reply` so it can be shown and saved as what it
+// is, never as a complete answer.
+pub struct ChatStreamOutcome {
+    pub reply: String,
+    pub incomplete_reason: Option<String>,
+}
+
+// Read SSE lines until "[DONE]", EOF or a read failure, handing
+// each delta chunk to `on_delta`. Pure over the reader so tests
+// can feed it canned streams.
+fn read_chat_stream<R: BufRead>(
+    reader: R,
+    idle: Duration,
+    on_delta: &mut dyn FnMut(&str),
+) -> ChatStreamOutcome {
+    read_chat_stream_cancellable(reader, idle, on_delta, None)
+}
+
+fn read_chat_stream_cancellable<R: BufRead>(
+    reader: R,
+    idle: Duration,
+    on_delta: &mut dyn FnMut(&str),
+    cancel: Option<&AtomicBool>,
+) -> ChatStreamOutcome {
+    let mut full = String::new();
+    let mut saw_done = false;
+    let mut server_error: Option<String> = None;
+    let mut finish_reason: Option<String> = None;
+    let mut read_error: Option<String> = None;
+    let mut event_name = String::new();
+    let mut stopped_by_user = false;
+    for line in reader.lines() {
+        if cancel.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            stopped_by_user = true;
+            break;
+        }
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                read_error = Some(e.to_string());
+                break;
+            }
+        };
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            event_name.clear();
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("event:") {
+            event_name = name.trim().to_string();
+            continue;
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            saw_done = true;
+            break;
+        }
+        if data.is_empty() {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            // An error event with a non-JSON body still counts.
+            if event_name == "error" && server_error.is_none() {
+                server_error = Some(data.to_string());
+            }
+            continue;
+        };
+        // The server reports a failed generation as an SSE error
+        // event, then still closes with "[DONE]". That close must
+        // not turn the partial text into a success.
+        if let Some(err) = chunk.get("error") {
+            if server_error.is_none() {
+                server_error = Some(
+                    err.get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| err.as_str())
+                        .unwrap_or("generation failed")
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+        if event_name == "error" && server_error.is_none() {
+            server_error = Some("generation failed".to_string());
+            continue;
+        }
+        let choice = chunk
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first());
+        if let Some(reason) = choice
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(|f| f.as_str())
+        {
+            finish_reason = Some(reason.to_string());
+        }
+        if let Some(delta) = choice
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(val_str)
+        {
+            full.push_str(&delta);
+            on_delta(&delta);
+        }
+    }
+    let incomplete_reason = if stopped_by_user {
+        Some("Stopped by user.".to_string())
+    } else if let Some(msg) = server_error {
+        Some(format!("Reply cut off: {msg}"))
+    } else if let Some(e) = read_error {
+        if e.to_lowercase().contains("timeout") || e.to_lowercase().contains("timed out") {
+            Some(format!(
+                "Reply cut off: no data from the server for {} seconds.",
+                idle.as_secs()
+            ))
+        } else {
+            Some(format!("Reply cut off: the stream stopped ({e})."))
+        }
+    } else if !saw_done {
+        Some("Reply cut off: the stream ended before it finished.".to_string())
+    } else {
+        incomplete_reason_for_finish(finish_reason.as_deref())
+    };
+    ChatStreamOutcome {
+        reply: full,
+        incomplete_reason,
+    }
+}
+
+// One streaming request against `url` with a ready agent. Err is
+// only for failures before a stream exists (unreachable server,
+// HTTP error status); a stream that starts and then fails comes
+// back as an outcome with `incomplete_reason` set.
+fn stream_chat_from(
+    url: &str,
+    agent: ureq::Agent,
+    idle: Duration,
     model: &str,
     messages: &[ChatMessage],
     on_delta: &mut dyn FnMut(&str),
-) -> Result<String, String> {
-    let url = format!("{}/v1/chat/completions", base());
-    let resp = http_agent(120)
-        .post(&url)
+) -> Result<ChatStreamOutcome, String> {
+    stream_chat_from_cancellable(url, agent, idle, model, messages, on_delta, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_chat_from_cancellable(
+    url: &str,
+    agent: ureq::Agent,
+    idle: Duration,
+    model: &str,
+    messages: &[ChatMessage],
+    on_delta: &mut dyn FnMut(&str),
+    cancel: Option<&AtomicBool>,
+) -> Result<ChatStreamOutcome, String> {
+    let resp = agent
+        .post(url)
         .send_json(serde_json::json!({
             "model": model,
             "messages": messages,
@@ -1126,48 +1773,102 @@ pub fn stream_chat(
         let body = body_json(resp).map(|(_, b)| b).unwrap_or_default();
         return Err(server_error_message(&body, status));
     }
-    let reader = resp.into_body().into_reader();
-    let mut full = String::new();
-    let buf = std::io::BufReader::new(reader);
-    for line in buf.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-        let data = match line.strip_prefix("data:") {
-            Some(d) => d.trim(),
-            None => continue,
-        };
-        if data == "[DONE]" {
-            break;
-        }
-        if data.is_empty() {
-            continue;
-        }
-        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue;
-        };
-        if let Some(delta) = chunk
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|c| c.first())
-            .and_then(|c| c.get("delta"))
-            .and_then(|d| d.get("content"))
-            .and_then(val_str)
-        {
-            full.push_str(&delta);
-            on_delta(&delta);
-        }
+    let reader = std::io::BufReader::new(resp.into_body().into_reader());
+    Ok(read_chat_stream_cancellable(reader, idle, on_delta, cancel))
+}
+
+// Streaming chat with persistence: the reply is saved complete
+// only when the stream finished cleanly, and saved marked
+// incomplete (with the reason) when it was cut off. An empty
+// reply saves nothing, as before. The caller reports
+// `incomplete_reason` to the UI; it must not send a plain success
+// marker for a cut-off reply.
+pub fn stream_chat_outcome_for_account(
+    model: &str,
+    messages: &[ChatMessage],
+    conversation_id: Option<&str>,
+    account: Option<&str>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<ChatStreamOutcome, String> {
+    let url = format!("{}/v1/chat/completions", base());
+    let cancel_flag = register_chat_cancel(conversation_id);
+    let outcome = stream_chat_from_cancellable(
+        &url,
+        chat_stream_agent(),
+        CHAT_STREAM_IDLE_TIMEOUT,
+        model,
+        messages,
+        on_delta,
+        Some(&cancel_flag),
+    );
+    clear_chat_cancel(&cancel_flag);
+    let outcome = outcome?;
+    if !outcome.reply.is_empty() {
+        persist_chat_exchange_marked_for_account(
+            account,
+            model,
+            conversation_id,
+            messages,
+            &outcome.reply,
+            outcome.incomplete_reason.as_deref(),
+        );
     }
-    Ok(full)
+    Ok(outcome)
+}
+
+// Streaming chat without persistence, kept for the current command
+// wrapper. A cut-off stream is an Err here, so the partial text
+// (already shown through `on_delta`) is never persisted or
+// reported as a finished reply.
+pub fn stream_chat(
+    model: &str,
+    messages: &[ChatMessage],
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    let url = format!("{}/v1/chat/completions", base());
+    let outcome = stream_chat_from(
+        &url,
+        chat_stream_agent(),
+        CHAT_STREAM_IDLE_TIMEOUT,
+        model,
+        messages,
+        on_delta,
+    )?;
+    match outcome.incomplete_reason {
+        Some(reason) => Err(reason),
+        None => Ok(outcome.reply),
+    }
 }
 
 // --- chat persistence (same format as falcon-history) ---
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 struct StoredMessage {
     role: String,
     content: String,
+    // Set only on an assistant reply that was cut off, with the
+    // reason next to it. Absent on complete messages, so old
+    // conversation files and the CLI history reader (which ignores
+    // unknown fields) keep working unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incomplete_reason: Option<String>,
+}
+
+impl StoredMessage {
+    fn plain(role: &str, content: &str) -> Self {
+        StoredMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            incomplete: false,
+            incomplete_reason: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1202,8 +1903,64 @@ pub fn persist_chat_exchange(
     messages: &[ChatMessage],
     reply: &str,
 ) -> Option<String> {
-    let dir = session::current_data_dir_or_shared().join("conversations");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    persist_chat_exchange_marked_for_account(None, model, conversation_id, messages, reply, None)
+}
+
+// Same save, but the assistant reply carries an incomplete mark
+// when `incomplete_reason` is set, so a cut-off reply is never
+// stored as a finished one.
+// Save into a named account's conversations dir. The name comes
+// from the session, never from IPC, and is still checked so it
+// cannot escape the accounts dir. None keeps the old behaviour:
+// the currently signed-in account, or no save signed out.
+pub fn persist_chat_exchange_marked_for_account(
+    account: Option<&str>,
+    model: &str,
+    conversation_id: Option<&str>,
+    messages: &[ChatMessage],
+    reply: &str,
+    incomplete_reason: Option<&str>,
+) -> Option<String> {
+    let dir = match account {
+        Some(name) => account_conversations_dir(name)?,
+        None => account_subdir("conversations")?,
+    };
+    persist_chat_exchange_in(
+        &dir,
+        model,
+        conversation_id,
+        messages,
+        reply,
+        incomplete_reason,
+    )
+}
+
+fn account_conversations_dir(username: &str) -> Option<PathBuf> {
+    if username.is_empty()
+        || username == "."
+        || username == ".."
+        || username.contains('/')
+        || username.contains('\\')
+    {
+        return None;
+    }
+    Some(
+        session::falcon_data_dir()
+            .join("accounts")
+            .join(username)
+            .join("conversations"),
+    )
+}
+
+fn persist_chat_exchange_in(
+    dir: &Path,
+    model: &str,
+    conversation_id: Option<&str>,
+    messages: &[ChatMessage],
+    reply: &str,
+    incomplete_reason: Option<&str>,
+) -> Option<String> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
         eprintln!("falcon: cannot create conversations dir: {e}");
         return None;
     }
@@ -1246,11 +2003,21 @@ pub fn persist_chat_exchange(
             .zip(messages.iter())
             .all(|(a, b)| a.role == b.role && a.content == b.content);
     let mut merged: Vec<StoredMessage> = if extends {
+        // The frontend resends plain role/content history, so carry
+        // any incomplete mark over from the stored copy of the
+        // same message instead of silently completing it.
         messages
             .iter()
-            .map(|m| StoredMessage {
-                role: m.role.clone(),
-                content: m.content.clone(),
+            .enumerate()
+            .map(|(i, m)| {
+                let mut stored = StoredMessage::plain(&m.role, &m.content);
+                if let Some(old) = file.messages.get(i) {
+                    if old.role == m.role && old.content == m.content {
+                        stored.incomplete = old.incomplete;
+                        stored.incomplete_reason = old.incomplete_reason.clone();
+                    }
+                }
+                stored
             })
             .collect()
     } else {
@@ -1261,10 +2028,7 @@ pub fn persist_chat_exchange(
                 .map(|l| l.role == m.role && l.content == m.content)
                 .unwrap_or(false);
             if !dup {
-                base.push(StoredMessage {
-                    role: m.role.clone(),
-                    content: m.content.clone(),
-                });
+                base.push(StoredMessage::plain(&m.role, &m.content));
             }
         }
         base
@@ -1272,6 +2036,8 @@ pub fn persist_chat_exchange(
     merged.push(StoredMessage {
         role: "assistant".to_string(),
         content: reply.to_string(),
+        incomplete: incomplete_reason.is_some(),
+        incomplete_reason: incomplete_reason.map(|r| r.to_string()),
     });
     file.messages = merged;
     file.model = model.to_string();
@@ -1456,11 +2222,13 @@ mod tests {
             connected: true,
             reply: Some("hi".to_string()),
             error: String::new(),
+            incomplete: false,
         };
         let v = serde_json::to_value(r).unwrap();
         assert_eq!(v["connected"], true);
         assert_eq!(v["reply"], "hi");
         assert_eq!(v["error"], "");
+        assert_eq!(v["incomplete"], false);
     }
 
     #[test]
@@ -1491,6 +2259,382 @@ mod tests {
         assert_eq!(out[1].1, "");
     }
 
+    #[test]
+    fn chat_agents_have_no_total_duration_cap() {
+        let stream = chat_stream_agent();
+        let t = stream.config().timeouts();
+        assert_eq!(t.global, None);
+        assert_eq!(t.per_call, None);
+        assert_eq!(t.recv_body, None);
+        assert_eq!(t.connect, Some(CHAT_CONNECT_TIMEOUT));
+        assert_eq!(t.recv_response, Some(CHAT_STREAM_HEADERS_TIMEOUT));
+        assert_eq!(
+            stream.config().timeout_per_read(),
+            Some(CHAT_STREAM_IDLE_TIMEOUT)
+        );
+        let plain = chat_agent();
+        let t = plain.config().timeouts();
+        assert_eq!(t.global, None);
+        assert_eq!(t.per_call, None);
+        assert_eq!(t.connect, Some(CHAT_CONNECT_TIMEOUT));
+        assert_eq!(t.recv_response, Some(CHAT_NONSTREAM_WAIT_TIMEOUT));
+        assert_eq!(plain.config().timeout_per_read(), None);
+    }
+
+    fn sse_delta(text: &str) -> String {
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n"
+        )
+    }
+
+    #[test]
+    fn stream_parser_marks_cut_off_replies() {
+        let idle = Duration::from_secs(300);
+        // Clean finish: final chunk, then [DONE].
+        let wire = format!(
+            "{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+            sse_delta("hello")
+        );
+        let mut seen = String::new();
+        let out = read_chat_stream(std::io::Cursor::new(wire), idle, &mut |d| seen.push_str(d));
+        assert_eq!(out.reply, "hello");
+        assert_eq!(seen, "hello");
+        assert_eq!(out.incomplete_reason, None);
+
+        // Server error event, then [DONE]: still incomplete, and
+        // the partial text survives for display.
+        let wire = format!(
+            "{}event: error\ndata: {{\"error\":{{\"message\":\"backend died\",\"type\":\"internal_error\"}}}}\n\ndata: [DONE]\n\n",
+            sse_delta("part")
+        );
+        let out = read_chat_stream(std::io::Cursor::new(wire), idle, &mut |_| {});
+        assert_eq!(out.reply, "part");
+        assert_eq!(
+            out.incomplete_reason.as_deref(),
+            Some("Reply cut off: backend died")
+        );
+
+        // EOF before [DONE]: incomplete, never a success.
+        let out = read_chat_stream(std::io::Cursor::new(sse_delta("half")), idle, &mut |_| {});
+        assert_eq!(out.reply, "half");
+        assert!(out
+            .incomplete_reason
+            .as_deref()
+            .unwrap()
+            .contains("ended before it finished"));
+
+        // Token limit finish: text arrived, reply still cut off.
+        let wire = format!(
+            "{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n\ndata: [DONE]\n\n",
+            sse_delta("long")
+        );
+        let out = read_chat_stream(std::io::Cursor::new(wire), idle, &mut |_| {});
+        assert_eq!(
+            out.incomplete_reason.as_deref(),
+            Some("Reply cut off at the token limit.")
+        );
+    }
+
+    // Tiny fake SSE server on loopback: sends each chunk after its
+    // delay, then closes. Returns the chat URL.
+    fn fake_sse_server(chunks: Vec<(Duration, String)>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            // Drain the request headers and body before answering.
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&req);
+                        if let Some(head_end) = text.find("\r\n\r\n") {
+                            let want: usize = text[..head_end]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse().ok())
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= head_end + 4 + want {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            for (delay, data) in chunks {
+                std::thread::sleep(delay);
+                let frame = format!("{:x}\r\n{}\r\n", data.len(), data);
+                if sock.write_all(frame.as_bytes()).is_err() {
+                    return;
+                }
+                let _ = sock.flush();
+            }
+            let _ = sock.write_all(b"0\r\n\r\n");
+            let _ = sock.flush();
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    fn one_user_msg() -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }]
+    }
+
+    #[test]
+    fn slow_drip_stream_is_not_cut_by_total_duration() {
+        // Idle limit 500 ms, chunks every 200 ms, total run well
+        // past the idle limit. A total cap at the idle value (the
+        // old design, scaled down) would cut this; per-read idle
+        // must not.
+        let idle = Duration::from_millis(500);
+        let mut chunks: Vec<(Duration, String)> = (0..8)
+            .map(|_| (Duration::from_millis(200), sse_delta("tok ")))
+            .collect();
+        chunks.push((
+            Duration::from_millis(200),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_string(),
+        ));
+        let url = fake_sse_server(chunks);
+        let started = std::time::Instant::now();
+        let mut seen = String::new();
+        let out = stream_chat_from(
+            &url,
+            chat_stream_agent_with_idle(idle),
+            idle,
+            "m",
+            &one_user_msg(),
+            &mut |d| seen.push_str(d),
+        )
+        .unwrap();
+        assert!(started.elapsed() > idle * 3, "drip really ran long");
+        assert_eq!(out.incomplete_reason, None);
+        assert_eq!(out.reply, "tok ".repeat(8));
+        assert_eq!(seen, out.reply);
+    }
+
+    #[test]
+    fn stalled_stream_is_cut_by_idle_timeout() {
+        let idle = Duration::from_millis(400);
+        let url = fake_sse_server(vec![
+            (Duration::ZERO, sse_delta("partial")),
+            (Duration::from_secs(3), "data: [DONE]\n\n".to_string()),
+        ]);
+        let started = std::time::Instant::now();
+        let out = stream_chat_from(
+            &url,
+            chat_stream_agent_with_idle(idle),
+            idle,
+            "m",
+            &one_user_msg(),
+            &mut |_| {},
+        )
+        .unwrap();
+        // Detected by the idle limit, not by waiting out the stall.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(out.reply, "partial");
+        let reason = out.incomplete_reason.expect("stalled stream is incomplete");
+        assert!(reason.contains("Reply cut off"), "{reason}");
+    }
+
+    #[test]
+    fn truncated_reply_persists_marked_incomplete() {
+        let dir = std::env::temp_dir().join(format!("falcon-gui-test-{}", new_id()));
+        let conv_dir = dir.join("conversations");
+        let msgs = one_user_msg();
+        let id = persist_chat_exchange_in(
+            &conv_dir,
+            "m",
+            Some("testconv1"),
+            &msgs,
+            "half an answer",
+            Some("Reply cut off: backend died"),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(conv_dir.join(format!("{id}.json"))).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let last = saved["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["content"], "half an answer");
+        assert_eq!(last["incomplete"], true);
+        assert_eq!(last["incomplete_reason"], "Reply cut off: backend died");
+
+        // Next exchange resends plain history including that reply;
+        // the mark must survive, and the new complete reply must
+        // carry no mark.
+        let history = vec![
+            ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "half an answer".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "again".to_string(),
+            },
+        ];
+        persist_chat_exchange_in(&conv_dir, "m", Some("testconv1"), &history, "full", None)
+            .unwrap();
+        let text = std::fs::read_to_string(conv_dir.join("testconv1.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let messages = saved["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1]["incomplete"], true);
+        assert!(messages[3].get("incomplete").is_none());
+        assert!(messages[3].get("incomplete_reason").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggestion_floor_tier_for_4gb_dual_core() {
+        let s = suggest_model(4.0, Some("old cpu".to_string()), Some(2), "test");
+        assert_eq!(s.tier, "floor");
+        assert_eq!(s.recommendation.name, "Qwen2.5-0.5B-Instruct");
+        assert_eq!(s.recommendation.quant, "Q4_K_M");
+        assert_eq!(
+            s.recommendation.pull_command,
+            "falcon pull bartowski/Qwen2.5-0.5B-Instruct-GGUF/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+        );
+        assert_eq!(s.alternatives[0].name, "Qwen2.5-1.5B-Instruct");
+        assert!(s.floor_note.contains("Nothing is downloaded automatically"));
+    }
+
+    #[test]
+    fn suggestion_tiers_follow_ram_table() {
+        let small = suggest_model(8.0, None, Some(4), "test");
+        assert_eq!(small.tier, "small");
+        assert_eq!(small.recommendation.name, "Qwen2.5-1.5B-Instruct");
+        assert!(small
+            .alternatives
+            .iter()
+            .any(|a| a.name == "Qwen2.5-3B-Instruct"));
+
+        // A 16 GB machine reports about 15.4 GiB usable.
+        let medium = suggest_model(15.4, None, Some(8), "test");
+        assert_eq!(medium.tier, "medium");
+        assert_eq!(medium.recommendation.name, "Qwen2.5-3B-Instruct");
+        assert_eq!(
+            medium.recommendation.repo,
+            "bartowski/Qwen2.5-3B-Instruct-GGUF"
+        );
+        assert_eq!(medium.recommendation.size_gb, 1.93);
+        assert!(medium
+            .alternatives
+            .iter()
+            .any(|a| a.name == "Qwen2.5-Coder-3B-Instruct"));
+
+        let large = suggest_model(32.0, None, Some(8), "test");
+        assert_eq!(large.tier, "large");
+        assert_eq!(large.recommendation.name, "Qwen2.5-7B-Instruct");
+        assert_eq!(large.recommendation.size_gb, 4.68);
+    }
+
+    #[test]
+    fn suggestion_unknown_ram_and_dual_core_stay_safe() {
+        let unknown = suggest_model(0.0, None, None, "test");
+        assert_eq!(unknown.tier, "floor");
+        assert!(unknown.floor_note.contains("could not be read"));
+        // Ample RAM does not lift a dual-core machine past small.
+        let capped = suggest_model(32.0, None, Some(2), "test");
+        assert_eq!(capped.tier, "small");
+        assert_eq!(capped.recommendation.name, "Qwen2.5-1.5B-Instruct");
+    }
+
+    #[test]
+    fn suggestion_serializes_camel_case_contract() {
+        let s = suggest_model(16.0, Some("cpu".to_string()), Some(8), "test");
+        let v = serde_json::to_value(&s).unwrap();
+        for key in [
+            "tier",
+            "ramGb",
+            "cpu",
+            "logicalCores",
+            "hardwareSource",
+            "recommendation",
+            "alternatives",
+            "floorNote",
+        ] {
+            assert!(v.get(key).is_some(), "missing {key}");
+        }
+        for key in [
+            "name",
+            "repo",
+            "file",
+            "sizeGb",
+            "quant",
+            "reason",
+            "pullCommand",
+        ] {
+            assert!(v["recommendation"].get(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn hardware_profile_requires_proven_vulkan_api() {
+        let loader_only = serde_json::json!({
+            "cpu": {"brand": "cpu", "logical_cores": 8, "physical_cores": 4},
+            "memory": {"total_bytes": 17179869184i64},
+            "gpus": [{"name": "Intel UHD Graphics 620", "apis": []}],
+            "vulkan_loader_present": true
+        });
+        let profile = parse_hardware_profile(&loader_only);
+        assert!(profile.connected);
+        assert_eq!(profile.logical_cores, Some(8));
+        assert_eq!(profile.gpu_names, vec!["Intel UHD Graphics 620"]);
+        assert!(profile.vulkan_loader_present);
+        assert!(!profile.vulkan_proven, "loader alone is not proof");
+
+        let proven = serde_json::json!({
+            "cpu": {"brand": "cpu", "logical_cores": 8},
+            "memory": {"total_bytes": 17179869184i64},
+            "gpus": [{"name": "Some GPU", "apis": ["Vulkan"]}],
+            "vulkan_loader_present": true
+        });
+        assert!(parse_hardware_profile(&proven).vulkan_proven);
+    }
+
+    #[test]
+    fn local_hardware_parses_proc_shapes() {
+        let meminfo = "MemTotal:       16384000 kB\nMemFree: 100 kB\n";
+        let cpuinfo = "processor\t: 0\nmodel name\t: Test CPU\ncpu cores\t: 4\nprocessor\t: 1\n";
+        let profile = parse_local_hardware(Some(meminfo), Some(cpuinfo));
+        assert!(!profile.connected);
+        assert_eq!(profile.ram_bytes, Some(16384000 * 1024));
+        assert_eq!(profile.cpu_brand.as_deref(), Some("Test CPU"));
+        assert_eq!(profile.logical_cores, Some(2));
+        assert_eq!(profile.physical_cores, Some(4));
+        assert!(!profile.vulkan_proven);
+        let empty = parse_local_hardware(None, None);
+        assert!(empty.ram_bytes.is_none() && empty.cpu_brand.is_none());
+    }
+
+    #[test]
+    fn account_conversations_dir_blocks_traversal() {
+        assert!(account_conversations_dir("alice").is_some());
+        assert!(account_conversations_dir("").is_none());
+        assert!(account_conversations_dir("..").is_none());
+        assert!(account_conversations_dir("../bob").is_none());
+        assert!(account_conversations_dir("a/b").is_none());
+    }
+
     // Live-server tests: skipped cleanly when no server runs.
     #[test]
     fn live_status_matches_server_when_up() {
@@ -1513,5 +2657,23 @@ mod tests {
             .models
             .iter()
             .any(|m| m.name == "qwen2.5-0.5b-instruct-q4_k_m"));
+    }
+
+    #[test]
+    fn cancel_chat_signals_only_the_matching_conversation() {
+        let flag = register_chat_cancel(Some("conv-a"));
+        assert!(!cancel_chat("conv-b"));
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(cancel_chat("conv-a"));
+        assert!(flag.load(Ordering::SeqCst));
+        clear_chat_cancel(&flag);
+        assert!(!cancel_chat("conv-a"));
+    }
+
+    #[test]
+    fn get_conversation_rejects_malformed_ids() {
+        assert!(get_conversation("../etc/passwd").is_err());
+        assert!(get_conversation("").is_err());
+        assert!(get_conversation("a/b").is_err());
     }
 }

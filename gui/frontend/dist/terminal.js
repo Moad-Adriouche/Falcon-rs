@@ -3,8 +3,12 @@
    proposal): window.FalconTerminal.propose(command, source). The chat
    calls propose(); the user approves in the panel; only Approve runs
    the command. Nothing runs silently: every execution shows live
-   output here. Auto-run is session-only (in-memory, default off) and
-   never skips approval for destructive commands. The destructive
+   output here. Approval is backend-enforced: after the user clicks
+   Approve (or auto-run applies) this page asks the backend for a
+   one-time token bound to the exact command, then runs with it.
+   falcon_terminal_run without a token executes nothing. Auto-run is
+   session-only (default off); the opt-in lives in the backend, and
+   destructive commands never get an auto-run token. The destructive
    detector below mirrors terminal.rs is_destructive(); the Rust copy
    is the tested reference, keep both in sync. */
 (function () {
@@ -17,6 +21,8 @@
   var runs = {}; // runId -> {id, command, startedUnix, lastSeq, lines, done, exitCode, killed, timer}
   var selectedRunId = null;
   var historyLoaded = false;
+  var lastHistory = null; // cached so a language switch repaints labels
+  var epoch = 0; // bumped on account switch; in-flight work from the old account drops its result
 
   function invoke(cmd, args) {
     if (!core || typeof core.invoke !== "function") return null;
@@ -24,6 +30,10 @@
   }
 
   function $(id) { return document.getElementById(id); }
+
+  function tr(key, params) {
+    return window.FalconI18n ? window.FalconI18n.t(key, params) : key;
+  }
 
   function el(tag, cls, text) {
     var n = document.createElement(tag);
@@ -33,14 +43,16 @@
   }
 
   function fmtTime(unix) {
-    try { return new Date(unix * 1000).toLocaleString(); }
-    catch (e) { return ""; }
+    try {
+      var d = new Date(unix * 1000);
+      return window.FalconI18n ? window.FalconI18n.formatDateTime(d) : d.toLocaleString();
+    } catch (e) { return ""; }
   }
 
   function exitLabel(run) {
-    if (run.killed) return "Killed";
-    if (run.exitCode === null || run.exitCode === undefined) return "Running";
-    return "Exit " + run.exitCode;
+    if (run.killed) return tr("terminal.killed");
+    if (run.exitCode === null || run.exitCode === undefined) return tr("status.running");
+    return tr("terminal.exitCode", { code: run.exitCode });
   }
 
   /* Destructive detector: mirror of terminal.rs is_destructive. */
@@ -100,7 +112,7 @@
     box.innerHTML = "";
     var run = selectedRunId ? runs[selectedRunId] : null;
     if (!run) {
-      box.appendChild(el("div", "term-line term-dim", "Output appears here. Standard output and errors are shown in different colors."));
+      box.appendChild(el("div", "term-line term-dim", tr("terminal.outputHint")));
       return;
     }
     run.lines.forEach(function (line) {
@@ -108,7 +120,11 @@
     });
     box.scrollTop = box.scrollHeight;
     var status = $("termRunStatus");
-    if (status) status.textContent = "$ " + run.command + "  -  " + exitLabel(run);
+    if (status) {
+      status.textContent = "";
+      status.appendChild(el("bdi", null, "$ " + run.command));
+      status.appendChild(document.createTextNode("  -  " + exitLabel(run)));
+    }
     var chip = $("termExitChip");
     if (chip) {
       if (run.done) {
@@ -126,15 +142,17 @@
     list.innerHTML = "";
     var ids = Object.keys(runs);
     if (!ids.length) {
-      list.appendChild(el("p", "meta", "No running commands."));
+      list.appendChild(el("p", "meta", tr("terminal.noRunning")));
       return;
     }
     ids.forEach(function (id) {
       var run = runs[id];
       var row = el("div", "term-run-row" + (id === selectedRunId ? " selected" : ""));
-      row.appendChild(el("span", "term-run-cmd", run.command));
+      var cmdSpan = el("span", "term-run-cmd");
+      cmdSpan.appendChild(el("bdi", null, run.command));
+      row.appendChild(cmdSpan);
       if (run.destructive) {
-        var tag = el("span", "chip", "Destructive");
+        var tag = el("span", "chip", tr("terminal.destructive"));
         tag.style.color = "var(--danger)";
         tag.style.borderColor = "var(--danger-rim)";
         row.appendChild(tag);
@@ -143,10 +161,10 @@
       if (!run.done) {
         var kill = el("button", "btn sm danger", null);
         kill.type = "button";
-        kill.setAttribute("aria-label", "Kill " + run.command);
+        kill.setAttribute("aria-label", tr("terminal.killCommand", { command: run.command }));
         var icon = el("span", "ms sm", "stop");
         kill.appendChild(icon);
-        kill.appendChild(document.createTextNode(" Kill"));
+        kill.appendChild(document.createTextNode(" " + tr("terminal.kill")));
         kill.addEventListener("click", function (e) {
           e.stopPropagation();
           killRun(id);
@@ -189,17 +207,26 @@
     }).catch(function () {});
   }
 
-  function runCommand(command, source) {
-    var p = invoke("falcon_terminal_run", { command: command });
+  // auto=true is the auto-run path: the backend checks its own
+  // opt-in and the destructive list before issuing a token.
+  // auto=false means the user just clicked Approve on this command.
+  function runCommand(command, source, auto) {
+    var ep = epoch;
     var box = $("termOutput");
-    if (!p) {
+    var approve = invoke("falcon_terminal_approve", { command: command, auto: !!auto });
+    if (!approve) {
       if (box) {
         box.innerHTML = "";
-        box.appendChild(el("div", "term-line term-line-err", "Terminal runs in the FALCON desktop app, not in a plain browser preview."));
+        box.appendChild(el("div", "term-line term-line-err", tr("terminal.desktopOnly")));
       }
       return;
     }
+    var p = approve.then(function (token) {
+      if (ep !== epoch) throw "account switched";
+      return invoke("falcon_terminal_run", { command: command, approvalToken: token });
+    });
     p.then(function (res) {
+      if (ep !== epoch) return; // account switched while starting; do not paint the old account's run
       var run = {
         id: res.run_id, command: res.command, startedUnix: res.started_unix,
         destructive: !!res.destructive,
@@ -212,9 +239,10 @@
       renderRuns();
       renderOutput();
     }).catch(function (err) {
+      if (ep !== epoch) return;
       if (box) {
         box.innerHTML = "";
-        box.appendChild(el("div", "term-line term-line-err", "Could not start command: " + err));
+        box.appendChild(el("div", "term-line term-line-err", tr("terminal.couldNotStart", { error: String(err) })));
       }
     });
   }
@@ -244,35 +272,32 @@
     // Auto-run skips the card only for safe commands from approved
     // sources. Destructive commands always wait for approval.
     if (autoRun && !destructive) {
-      runCommand(cmd, source || "agent");
+      runCommand(cmd, source || "agent", true);
       return null;
     }
     var card = el("div", "term-approval-card" + (destructive ? " destructive" : ""));
-    var label = el("div", "term-approval-label",
-      (destructive ? "Destructive command - approval required" : "Approval requested") +
-      (source ? "  -  " + source : ""));
-    if (destructive) {
-      var warn = el("span", "ms sm", "warning");
-      warn.style.verticalAlign = "-4px";
-      warn.style.marginRight = "4px";
-      label.insertBefore(warn, label.firstChild);
-    }
+    card.setAttribute("data-destructive", destructive ? "1" : "");
+    card.setAttribute("data-source", source || "");
+    var label = el("div", "term-approval-label");
+    paintApprovalLabel(label, destructive, source);
     card.appendChild(label);
-    card.appendChild(el("div", "term-approval-cmd", cmd));
+    var cmdBox = el("div", "term-approval-cmd");
+    cmdBox.appendChild(el("bdi", null, cmd));
+    card.appendChild(cmdBox);
     var row = el("div", "row");
     var approve = el("button", "btn primary", null);
     approve.type = "button";
     approve.appendChild(el("span", "ms", "check"));
-    approve.appendChild(document.createTextNode(" Approve"));
+    approve.appendChild(el("span", "term-approve-text", " " + tr("terminal.approve")));
     approve.addEventListener("click", function () {
       card.remove();
       if (!queue.children.length) showApprovalsEmpty(queue);
-      runCommand(cmd, source || "agent");
+      runCommand(cmd, source || "agent", false);
     });
     var reject = el("button", "btn", null);
     reject.type = "button";
     reject.appendChild(el("span", "ms", "close"));
-    reject.appendChild(document.createTextNode(" Reject"));
+    reject.appendChild(el("span", "term-reject-text", " " + tr("terminal.reject")));
     reject.addEventListener("click", function () {
       card.remove();
       if (!queue.children.length) showApprovalsEmpty(queue);
@@ -284,53 +309,125 @@
     return card;
   }
 
+  function paintApprovalLabel(label, destructive, source) {
+    label.textContent = "";
+    if (destructive) {
+      var warn = el("span", "ms sm", "warning");
+      warn.style.verticalAlign = "-4px";
+      warn.style.marginInlineEnd = "4px";
+      label.appendChild(warn);
+    }
+    label.appendChild(document.createTextNode(
+      tr(destructive ? "terminal.destructiveApproval" : "terminal.approvalRequested") +
+      (source ? "  -  " + source : "")));
+  }
+
   function showApprovalsEmpty(queue) {
-    queue.appendChild(el("p", "meta", "Nothing waiting for approval."));
+    queue.appendChild(el("p", "meta", tr("terminal.nothingWaiting")));
   }
 
   /* ---- history ---- */
 
+  function paintHistory(entries) {
+    var list = $("termHistory");
+    if (!list) return;
+    list.innerHTML = "";
+    if (!entries || !entries.length) {
+      list.appendChild(el("p", "meta", tr("terminal.noCommandsYet")));
+      return;
+    }
+    entries.forEach(function (entry) {
+      var item = el("button", "term-history-item", null);
+      item.type = "button";
+      item.title = entry.command;
+      var cmdSpan = el("span", "term-history-cmd");
+      cmdSpan.appendChild(el("bdi", null, entry.command));
+      item.appendChild(cmdSpan);
+      var meta = (entry.killed ? tr("terminal.killed") : (entry.exit_code === null || entry.exit_code === undefined ? "?" : tr("terminal.exitCode", { code: entry.exit_code }))) +
+        "  -  " + fmtTime(entry.started_unix);
+      item.appendChild(el("span", "meta", meta));
+      item.addEventListener("click", function () {
+        var input = $("termInput");
+        if (input) { input.value = entry.command; input.focus(); }
+      });
+      list.appendChild(item);
+    });
+  }
+
   function refreshHistory() {
+    var ep = epoch;
     var list = $("termHistory");
     if (!list) return;
     var p = invoke("falcon_terminal_history");
     if (!p) {
       if (!historyLoaded) {
         list.innerHTML = "";
-        list.appendChild(el("p", "meta", "History is available in the FALCON desktop app."));
+        list.appendChild(el("p", "meta", tr("terminal.historyDesktopOnly")));
         historyLoaded = true;
       }
       return;
     }
     p.then(function (entries) {
-      list.innerHTML = "";
-      if (!entries || !entries.length) {
-        list.appendChild(el("p", "meta", "No commands run yet."));
-        return;
-      }
-      entries.forEach(function (entry) {
-        var item = el("button", "term-history-item", null);
-        item.type = "button";
-        item.title = entry.command;
-        item.appendChild(el("span", "term-history-cmd", entry.command));
-        var meta = (entry.killed ? "Killed" : (entry.exit_code === null || entry.exit_code === undefined ? "?" : "Exit " + entry.exit_code)) +
-          "  -  " + fmtTime(entry.started_unix);
-        item.appendChild(el("span", "meta", meta));
-        item.addEventListener("click", function () {
-          var input = $("termInput");
-          if (input) { input.value = entry.command; input.focus(); }
-        });
-        list.appendChild(item);
-      });
+      if (ep !== epoch) return; // account switched; old history must not paint
+      lastHistory = entries || [];
+      paintHistory(lastHistory);
     }).catch(function () {});
   }
 
   /* ---- wiring ---- */
 
-  function setAutoRun(on) {
-    autoRun = !!on;
+  function paintAutoRun() {
     var t = $("termAutoRun");
     if (t) t.setAttribute("aria-checked", autoRun ? "true" : "false");
+  }
+
+  // The opt-in lives in the backend; the toggle only flips once the
+  // backend confirms. Turning off is local-first so reset() during
+  // an account switch never leaves the page believing auto-run is
+  // on (the backend opt-in is tied to the old account anyway).
+  function setAutoRun(on) {
+    on = !!on;
+    if (!on) {
+      autoRun = false;
+      paintAutoRun();
+      var off = invoke("falcon_terminal_set_auto_run", { enabled: false });
+      if (off) off.catch(function () {});
+      return;
+    }
+    var ep = epoch;
+    var p = invoke("falcon_terminal_set_auto_run", { enabled: true });
+    if (!p) { autoRun = false; paintAutoRun(); return; }
+    p.then(function () {
+      if (ep !== epoch) return;
+      autoRun = true;
+      paintAutoRun();
+    }).catch(function () {
+      if (ep !== epoch) return;
+      autoRun = false;
+      paintAutoRun();
+    });
+  }
+
+  /* Account switch: drop every run, timer, approval and history trace
+     of the previous account. Called from the account clear path. */
+  function reset() {
+    epoch++;
+    Object.keys(runs).forEach(function (id) {
+      if (runs[id].timer) clearInterval(runs[id].timer);
+    });
+    runs = {};
+    selectedRunId = null;
+    historyLoaded = false;
+    lastHistory = null;
+    setAutoRun(false);
+    var queue = $("termApprovals");
+    if (queue) { queue.innerHTML = ""; showApprovalsEmpty(queue); }
+    var hist = $("termHistory");
+    if (hist) { hist.innerHTML = ""; hist.appendChild(el("p", "meta", tr("terminal.noCommandsYet"))); }
+    var input = $("termInput");
+    if (input) input.value = "";
+    renderOutput();
+    renderRuns();
   }
 
   function onShow() {
@@ -367,11 +464,35 @@
     renderRuns();
   }
 
+  if (window.FalconI18n) {
+    window.FalconI18n.onChange(function () {
+      renderOutput();
+      renderRuns();
+      if (lastHistory) paintHistory(lastHistory);
+      var cards = document.querySelectorAll(".term-approval-card");
+      cards.forEach(function (card) {
+        var label = card.querySelector(".term-approval-label");
+        if (label) paintApprovalLabel(label, card.getAttribute("data-destructive") === "1",
+          card.getAttribute("data-source") || "");
+        var a = card.querySelector(".term-approve-text");
+        if (a) a.textContent = " " + tr("terminal.approve");
+        var r = card.querySelector(".term-reject-text");
+        if (r) r.textContent = " " + tr("terminal.reject");
+      });
+      var queue = $("termApprovals");
+      if (queue && queue.children.length === 1 && !queue.querySelector(".term-approval-card")) {
+        queue.innerHTML = "";
+        showApprovalsEmpty(queue);
+      }
+    });
+  }
+
   window.FalconTerminal = {
     propose: propose,
     onShow: onShow,
     isDestructive: isDestructive,
     setAutoRun: setAutoRun,
+    reset: reset,
     run: function (command) { propose(command, "manual"); }
   };
 

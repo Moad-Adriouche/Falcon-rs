@@ -1,8 +1,10 @@
 // Auto backend lifecycle: detect, spawn, and stop `falcon serve`.
 // The admin token lives in memory only, never on disk, and is
 // never returned to the frontend (only a bool says it exists).
+use crate::api;
 use crate::session;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,6 +42,65 @@ struct Prefs {
     last_model: Option<String>,
     #[serde(default)]
     default_model: Option<String>,
+    // Engine and acceleration choices, per account. The serve
+    // API has no engines endpoint, so these live GUI-side and
+    // apply through gpu_layers on the next model load.
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    acceleration: Option<String>,
+    #[serde(default)]
+    mission_engines: BTreeMap<String, String>,
+}
+
+// Engine ids. Stable strings: they are persisted in prefs and
+// sent over IPC, so they must not change spelling.
+pub const ENGINE_CPU: &str = "llama-cpp-cpu";
+pub const ENGINE_VULKAN: &str = "llama-cpp-vulkan";
+pub const ENGINE_OWN: &str = "falcon-own";
+
+// Layers requested when Vulkan offload is chosen. llama.cpp
+// clamps a request above the model's layer count to "all", and
+// the server accepts up to 10000; when the build or machine
+// cannot offload, the core falls back to CPU with a warning.
+const VULKAN_GPU_LAYERS: u32 = 999;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub detail: String,
+    pub active: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineList {
+    pub engines: Vec<EngineInfo>,
+    pub active_engine_id: String,
+    pub acceleration: String,
+    pub mission_assignments: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionAssignment {
+    pub mission_id: String,
+    pub engine_id: String,
+    pub assignments: BTreeMap<String, String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccelerationState {
+    pub mode: String,
+    pub effective_gpu_layers: Option<u32>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone)]
@@ -271,7 +332,7 @@ fn take_child() -> Option<Child> {
 // for /health. Never claims success without a passing /health.
 fn ensure_server() -> Result<bool, String> {
     let cfg = read_api_config();
-    let url = format!("http://{}:{}", cfg.host, cfg.port);
+    let url = format!("http://{}:{}", host_for_url(&cfg.host), cfg.port);
     if child_alive() {
         if health_ok(&url) {
             return Ok(true);
@@ -370,8 +431,11 @@ pub fn stop_owned_server() {
 
 // Forget a deleted model: drop last/default prefs pointing at it so
 // the next boot does not try to reload a model that is gone.
-pub fn forget_model(name: &str) {
-    let mut prefs = read_prefs();
+pub fn forget_model_for_account(name: &str, account: Option<&str>) {
+    let Some(dir) = account_dir(account) else {
+        return;
+    };
+    let mut prefs = read_prefs_at(&dir);
     let mut changed = false;
     if prefs.last_model.as_deref() == Some(name) {
         prefs.last_model = None;
@@ -382,13 +446,38 @@ pub fn forget_model(name: &str) {
         changed = true;
     }
     if changed {
-        let _ = write_prefs(&prefs);
+        let _ = write_prefs_at(&dir, &prefs);
+    }
+}
+
+// Data dir for a named account, or the signed-in account when
+// no name is given. None signed out: account prefs never fall
+// back to the shared dir.
+fn account_dir(account: Option<&str>) -> Option<PathBuf> {
+    match account {
+        Some(name) => {
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                None
+            } else {
+                Some(session::falcon_data_dir().join("accounts").join(name))
+            }
+        }
+        None => session::require_account_data_dir().ok(),
+    }
+}
+
+// IPv6 hosts need brackets in a URL authority.
+fn host_for_url(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
     }
 }
 
 pub fn base_url() -> String {
     let cfg = read_api_config();
-    format!("http://{}:{}", cfg.host, cfg.port)
+    format!("http://{}:{}", host_for_url(&cfg.host), cfg.port)
 }
 
 pub fn admin_token() -> Option<String> {
@@ -450,8 +539,28 @@ fn post_admin(
     Ok(parsed)
 }
 
-pub fn load_model(name: &str, context_tokens: u32) -> Result<String, String> {
-    let body = serde_json::json!({"model": name, "context_tokens": context_tokens});
+// Load body for POST /models/load. gpu_layers is sent only
+// when the account made an explicit engine or acceleration
+// choice; absent, the server config default decides, as before.
+fn load_body(name: &str, context_tokens: u32, gpu_layers: Option<u32>) -> serde_json::Value {
+    let mut body = serde_json::json!({"model": name, "context_tokens": context_tokens});
+    if let Some(layers) = gpu_layers {
+        body["gpu_layers"] = serde_json::json!(layers);
+    }
+    body
+}
+
+// Account-captured: a load can take minutes, and the
+// engine choice plus the last-model pref belong to the account
+// that started it, not to whoever is signed in when it lands.
+pub fn load_model_for_account(
+    name: &str,
+    context_tokens: u32,
+    account: Option<&str>,
+) -> Result<String, String> {
+    let dir = account_dir(account);
+    let prefs = dir.as_deref().map(read_prefs_at).unwrap_or_default();
+    let body = load_body(name, context_tokens, effective_gpu_layers(&prefs));
     let reply = post_admin("/models/load", body, LOAD_TIMEOUT)?;
     let backend = reply
         .get("backend")
@@ -461,9 +570,11 @@ pub fn load_model(name: &str, context_tokens: u32) -> Result<String, String> {
     if let Ok(mut state) = STATE.lock() {
         state.last_loaded = Some(name.to_string());
     }
-    let mut prefs = read_prefs();
-    prefs.last_model = Some(name.to_string());
-    let _ = write_prefs(&prefs);
+    if let Some(dir) = dir {
+        let mut prefs = read_prefs_at(&dir);
+        prefs.last_model = Some(name.to_string());
+        let _ = write_prefs_at(&dir, &prefs);
+    }
     Ok(backend)
 }
 
@@ -491,6 +602,216 @@ pub fn shutdown() {
     let _ = shutdown_owned();
 }
 
+// --- Engines and acceleration ---
+//
+// `falcon serve` has no engines endpoint and no mission store:
+// routes are health, models, load/unload, keys, hardware,
+// runtime and metrics, and missions live in config.toml. So
+// engine choice, acceleration mode and mission assignments are
+// GUI-side per-account prefs. They take effect on the next
+// model load through the gpu_layers field of POST /models/load;
+// switching never restarts the server or reloads a model by
+// itself, and the detail strings say so.
+
+fn acceleration_mode(prefs: &Prefs) -> String {
+    match prefs.acceleration.as_deref() {
+        Some("cpu") => "cpu".to_string(),
+        Some("vulkan") => "vulkan".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+// The gpu_layers a load should request for these prefs.
+// Acceleration cpu/vulkan wins; auto follows an explicit
+// engine choice; no explicit choice at all sends nothing and
+// the server config default (gpu.default_layers) decides.
+fn effective_gpu_layers(prefs: &Prefs) -> Option<u32> {
+    match acceleration_mode(prefs).as_str() {
+        "cpu" => Some(0),
+        "vulkan" => Some(VULKAN_GPU_LAYERS),
+        _ => match prefs.engine.as_deref() {
+            Some(ENGINE_VULKAN) => Some(VULKAN_GPU_LAYERS),
+            Some(ENGINE_CPU) => Some(0),
+            _ => None,
+        },
+    }
+}
+
+// The engine that counts as active: the stored choice while it
+// is still available, else the CPU engine. A stored Vulkan
+// choice on a machine that no longer reports proven offload
+// falls back instead of claiming an engine that is not there.
+fn active_engine_id(prefs: &Prefs, vulkan_proven: bool) -> String {
+    match prefs.engine.as_deref() {
+        Some(ENGINE_VULKAN) if vulkan_proven => ENGINE_VULKAN.to_string(),
+        _ => ENGINE_CPU.to_string(),
+    }
+}
+
+// Pure list builder. The Vulkan engine is present only when
+// the backend reports proven GPU offload capability (a GPU
+// whose acceleration APIs include Vulkan in /hardware); a
+// loader or GPU name alone does not add it. Even then its
+// status stays unverified: offload has not been proven on the
+// target hardware, and the core falls back to CPU when a load
+// cannot offload.
+fn build_engine_list(prefs: &Prefs, profile: &api::HardwareProfileInfo) -> EngineList {
+    let active = active_engine_id(prefs, profile.vulkan_proven);
+    let mut engines = vec![EngineInfo {
+        id: ENGINE_CPU.to_string(),
+        name: "llama.cpp (CPU)".to_string(),
+        kind: "cpu".to_string(),
+        status: "ready".to_string(),
+        detail: if !profile.vulkan_proven && profile.vulkan_loader_present {
+            "Runs GGUF models on the CPU. Always available; a switch to it applies on the next model load (gpu_layers 0). A Vulkan loader was found, but the backend does not report proven GPU offload, so no Vulkan engine is offered."
+                .to_string()
+        } else {
+            "Runs GGUF models on the CPU. Always available; a switch to it applies on the next model load (gpu_layers 0)."
+                .to_string()
+        },
+        active: active == ENGINE_CPU,
+        available: true,
+    }];
+    if profile.vulkan_proven {
+        let gpu = profile
+            .gpu_names
+            .first()
+            .map(|g| format!(" on {g}"))
+            .unwrap_or_default();
+        engines.push(EngineInfo {
+            id: ENGINE_VULKAN.to_string(),
+            name: "llama.cpp (Vulkan)".to_string(),
+            kind: "vulkan".to_string(),
+            status: "unverified".to_string(),
+            detail: format!(
+                "GPU offload reported by the backend{gpu}, but unverified on target hardware. Selecting it applies on the next model load (gpu_layers {VULKAN_GPU_LAYERS}); if offload fails the core falls back to CPU."
+            ),
+            active: active == ENGINE_VULKAN,
+            available: true,
+        });
+    }
+    engines.push(EngineInfo {
+        id: ENGINE_OWN.to_string(),
+        name: "FALCON engine".to_string(),
+        kind: "falcon".to_string(),
+        status: "not yet available".to_string(),
+        detail: "FALCON's own inference engine is not built yet. It cannot be selected."
+            .to_string(),
+        active: false,
+        available: false,
+    });
+    EngineList {
+        engines,
+        active_engine_id: active,
+        acceleration: acceleration_mode(prefs),
+        mission_assignments: prefs.mission_engines.clone(),
+    }
+}
+
+pub fn engines_list() -> EngineList {
+    build_engine_list(&read_prefs(), &api::hardware_profile())
+}
+
+// An engine id is selectable only when it is in the list and
+// available: CPU always, Vulkan only with proven offload, the
+// own engine never (yet), anything else is unknown.
+fn validate_engine_choice(engine_id: &str, vulkan_proven: bool) -> Result<(), String> {
+    match engine_id {
+        ENGINE_CPU => Ok(()),
+        ENGINE_VULKAN if vulkan_proven => Ok(()),
+        ENGINE_VULKAN => Err(
+            "llama.cpp (Vulkan) is not available: the backend does not report proven GPU offload capability on this machine."
+                .to_string(),
+        ),
+        ENGINE_OWN => Err(
+            "The FALCON engine is not yet available and cannot be selected.".to_string(),
+        ),
+        other => Err(format!(
+            "Unknown engine id: {other}. Known ids: {ENGINE_CPU}, {ENGINE_VULKAN}, {ENGINE_OWN}."
+        )),
+    }
+}
+
+pub fn switch_engine(engine_id: &str) -> Result<EngineList, String> {
+    let profile = api::hardware_profile();
+    validate_engine_choice(engine_id, profile.vulkan_proven)?;
+    let mut prefs = read_prefs();
+    prefs.engine = Some(engine_id.to_string());
+    write_prefs(&prefs)?;
+    Ok(build_engine_list(&prefs, &profile))
+}
+
+// Persist a mission to engine assignment for this account.
+// Missions are defined in config.toml and the serve API has no
+// mission routing, so this is a stored GUI-side preference: it
+// records the choice and does not change a running model.
+pub fn assign_mission_engine(
+    mission_id: &str,
+    engine_id: &str,
+) -> Result<MissionAssignment, String> {
+    let mission_id = mission_id.trim();
+    if mission_id.is_empty() {
+        return Err("No mission id given.".to_string());
+    }
+    if !api::configured_mission_ids()
+        .iter()
+        .any(|id| id == mission_id)
+    {
+        return Err(format!(
+            "Mission {mission_id} is not defined in the falcon config ([missions.{mission_id}])."
+        ));
+    }
+    let profile = api::hardware_profile();
+    validate_engine_choice(engine_id, profile.vulkan_proven)?;
+    let mut prefs = read_prefs();
+    prefs
+        .mission_engines
+        .insert(mission_id.to_string(), engine_id.to_string());
+    write_prefs(&prefs)?;
+    Ok(MissionAssignment {
+        mission_id: mission_id.to_string(),
+        engine_id: engine_id.to_string(),
+        assignments: prefs.mission_engines.clone(),
+        detail: "Assignment stored GUI-side for this account. Missions live in the falcon config and the server has no mission routing yet, so this records the choice without changing a running model."
+            .to_string(),
+    })
+}
+
+fn acceleration_state(prefs: &Prefs) -> AccelerationState {
+    let mode = acceleration_mode(prefs);
+    let detail = match mode.as_str() {
+        "cpu" => "CPU only. Applies on the next model load (gpu_layers 0); a loaded model keeps its current layers until reloaded."
+            .to_string(),
+        "vulkan" => format!(
+            "Vulkan offload requested on the next model load (gpu_layers {VULKAN_GPU_LAYERS}). Unverified on target hardware; if the build or machine cannot offload, the core falls back to CPU with a warning."
+        ),
+        _ => "Auto: follows the selected engine, or the server config default (gpu.default_layers) when no engine was explicitly selected. Applies on the next model load."
+            .to_string(),
+    };
+    AccelerationState {
+        effective_gpu_layers: effective_gpu_layers(prefs),
+        mode,
+        detail,
+    }
+}
+
+pub fn acceleration_get() -> AccelerationState {
+    acceleration_state(&read_prefs())
+}
+
+pub fn acceleration_set(mode: &str) -> Result<AccelerationState, String> {
+    let mode = mode.trim().to_lowercase();
+    if !matches!(mode.as_str(), "auto" | "cpu" | "vulkan") {
+        return Err(format!(
+            "Unknown acceleration mode: {mode}. Use auto, cpu or vulkan."
+        ));
+    }
+    let mut prefs = read_prefs();
+    prefs.acceleration = Some(mode);
+    write_prefs(&prefs)?;
+    Ok(acceleration_state(&prefs))
+}
+
 // --- Preferences ---
 
 fn prefs_path(dir: &Path) -> PathBuf {
@@ -515,16 +836,17 @@ fn write_prefs_at(dir: &Path, prefs: &Prefs) -> Result<(), String> {
     Ok(())
 }
 
-fn prefs_dir() -> PathBuf {
-    session::current_account_data_dir().unwrap_or_else(session::falcon_data_dir)
-}
-
 fn read_prefs() -> Prefs {
-    read_prefs_at(&prefs_dir())
+    // Signed out there are no account prefs; never read the shared dir.
+    match session::require_account_data_dir() {
+        Ok(dir) => read_prefs_at(&dir),
+        Err(_) => Prefs::default(),
+    }
 }
 
 fn write_prefs(prefs: &Prefs) -> Result<(), String> {
-    write_prefs_at(&prefs_dir(), prefs)
+    let dir = session::require_account_data_dir()?;
+    write_prefs_at(&dir, prefs)
 }
 
 // Last-used model wins over the default model.
@@ -535,80 +857,146 @@ fn pick_model_to_load(prefs: &Prefs) -> Option<String> {
         .or_else(|| prefs.default_model.clone())
 }
 
+// --- Async command plumbing ---
+//
+// Sync Tauri commands run on the UI thread, so a model load or
+// a backend boot used to freeze the window for its whole
+// duration. Blocking commands are async now and run their work
+// on Tauri's blocking pool; signatures and results are the
+// same as before. The session guard runs before the spawn and
+// again inside it: if the account changed while the work was
+// queued, the command fails instead of touching the new
+// account's data. Long work that writes on completion (chat
+// persistence, load prefs) captures the account up front.
+
+pub(crate) async fn run_blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?
+}
+
+pub(crate) async fn run_guarded_blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(String) -> Result<T, String> + Send + 'static,
+{
+    let account = session::require_session()?;
+    run_blocking(move || {
+        if session::current_account().as_deref() != Some(account.as_str()) {
+            return Err(session::SIGNED_OUT_ERROR.to_string());
+        }
+        work(account)
+    })
+    .await
+}
+
 // --- Tauri commands (pre-registered in lib.rs) ---
 
 #[tauri::command]
-pub fn falcon_backend_ensure() -> BackendStatus {
-    let url = base_url();
-    match ensure_server() {
-        Ok(owned) => BackendStatus {
-            running: true,
-            owned,
-            server_url: url,
-            admin_token_present: admin_token().is_some(),
-            error: None,
-        },
-        Err(e) => BackendStatus {
-            running: false,
-            owned: false,
-            server_url: url,
-            admin_token_present: admin_token().is_some(),
-            error: Some(e),
-        },
-    }
+pub async fn falcon_backend_ensure() -> Result<BackendStatus, String> {
+    run_guarded_blocking(|_| {
+        let url = base_url();
+        Ok(match ensure_server() {
+            Ok(owned) => BackendStatus {
+                running: true,
+                owned,
+                server_url: url,
+                admin_token_present: admin_token().is_some(),
+                error: None,
+            },
+            Err(e) => BackendStatus {
+                running: false,
+                owned: false,
+                server_url: url,
+                admin_token_present: admin_token().is_some(),
+                error: Some(e),
+            },
+        })
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn falcon_backend_load_last_or_default() -> LoadLastResult {
-    match ensure_server() {
-        Ok(_) => {}
-        Err(e) => {
-            return LoadLastResult {
+pub async fn falcon_backend_load_last_or_default() -> Result<LoadLastResult, String> {
+    run_guarded_blocking(|account| {
+        if let Err(e) = ensure_server() {
+            return Ok(LoadLastResult {
                 loaded: None,
                 error: Some(e),
-            };
+            });
         }
-    }
-    let Some(name) = pick_model_to_load(&read_prefs()) else {
-        return LoadLastResult {
-            loaded: None,
-            error: None,
+        let prefs = account_dir(Some(&account))
+            .as_deref()
+            .map(read_prefs_at)
+            .unwrap_or_default();
+        let Some(name) = pick_model_to_load(&prefs) else {
+            return Ok(LoadLastResult {
+                loaded: None,
+                error: None,
+            });
         };
-    };
-    match load_model(&name, 4096) {
-        Ok(_) => LoadLastResult {
-            loaded: Some(name),
+        Ok(match load_model_for_account(&name, 4096, Some(&account)) {
+            Ok(_) => LoadLastResult {
+                loaded: Some(name),
+                error: None,
+            },
+            Err(e) => LoadLastResult {
+                loaded: None,
+                error: Some(e),
+            },
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn falcon_backend_status() -> BackendStatus {
+    // Open command (connection state only), but the health
+    // check can block for its timeout, so it still leaves the
+    // UI thread. A failed background task reads as not running.
+    run_blocking(|| {
+        let url = base_url();
+        Ok(BackendStatus {
+            running: health_ok(&url),
+            owned: is_server_owned(),
+            server_url: url,
+            admin_token_present: admin_token().is_some(),
             error: None,
-        },
-        Err(e) => LoadLastResult {
-            loaded: None,
-            error: Some(e),
-        },
-    }
+        })
+    })
+    .await
+    .unwrap_or_else(|e| BackendStatus {
+        running: false,
+        owned: false,
+        server_url: base_url(),
+        admin_token_present: false,
+        error: Some(e),
+    })
 }
 
 #[tauri::command]
-pub fn falcon_backend_status() -> BackendStatus {
-    let url = base_url();
-    BackendStatus {
-        running: health_ok(&url),
-        owned: is_server_owned(),
-        server_url: url,
-        admin_token_present: admin_token().is_some(),
-        error: None,
-    }
+pub async fn falcon_backend_shutdown() -> Result<(), String> {
+    run_guarded_blocking(|_| {
+        shutdown();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn falcon_backend_shutdown() {
-    shutdown();
-}
-
-#[tauri::command]
-pub fn falcon_backend_set_default_model(model: Option<String>) -> Result<(), String> {
-    let mut prefs = read_prefs();
-    prefs.default_model = model;
-    write_prefs(&prefs)
+pub async fn falcon_backend_set_default_model(model: Option<String>) -> Result<(), String> {
+    run_guarded_blocking(move |account| {
+        let dir =
+            account_dir(Some(&account)).ok_or_else(|| session::SIGNED_OUT_ERROR.to_string())?;
+        let mut prefs = read_prefs_at(&dir);
+        prefs.default_model = model;
+        write_prefs_at(&dir, &prefs)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -668,6 +1056,7 @@ mod tests {
         let prefs = Prefs {
             last_model: Some("alpha".to_string()),
             default_model: Some("beta".to_string()),
+            ..Prefs::default()
         };
         write_prefs_at(&dir, &prefs).unwrap();
         let back = read_prefs_at(&dir);
@@ -697,14 +1086,171 @@ mod tests {
         let prefs = Prefs {
             last_model: Some("last-one".to_string()),
             default_model: Some("default-one".to_string()),
+            ..Prefs::default()
         };
         assert_eq!(pick_model_to_load(&prefs).as_deref(), Some("last-one"));
         let prefs = Prefs {
             last_model: None,
             default_model: Some("default-one".to_string()),
+            ..Prefs::default()
         };
         assert_eq!(pick_model_to_load(&prefs).as_deref(), Some("default-one"));
         assert!(pick_model_to_load(&Prefs::default()).is_none());
+    }
+
+    fn profile(vulkan_proven: bool) -> api::HardwareProfileInfo {
+        api::HardwareProfileInfo {
+            connected: true,
+            gpu_names: vec!["Test GPU".to_string()],
+            vulkan_proven,
+            vulkan_loader_present: true,
+            ..api::HardwareProfileInfo::default()
+        }
+    }
+
+    #[test]
+    fn engine_list_without_proven_offload_has_no_vulkan() {
+        let list = build_engine_list(&Prefs::default(), &profile(false));
+        let ids: Vec<&str> = list.engines.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec![ENGINE_CPU, ENGINE_OWN]);
+        assert_eq!(list.active_engine_id, ENGINE_CPU);
+        assert_eq!(list.acceleration, "auto");
+        let cpu = &list.engines[0];
+        assert_eq!(cpu.status, "ready");
+        assert!(cpu.active && cpu.available);
+        let own = &list.engines[1];
+        assert_eq!(own.status, "not yet available");
+        assert!(!own.active && !own.available);
+    }
+
+    #[test]
+    fn engine_list_with_proven_offload_shows_unverified_vulkan() {
+        let mut prefs = Prefs::default();
+        prefs.engine = Some(ENGINE_VULKAN.to_string());
+        let list = build_engine_list(&prefs, &profile(true));
+        let ids: Vec<&str> = list.engines.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec![ENGINE_CPU, ENGINE_VULKAN, ENGINE_OWN]);
+        assert_eq!(list.active_engine_id, ENGINE_VULKAN);
+        let vulkan = &list.engines[1];
+        assert_eq!(vulkan.status, "unverified");
+        assert!(vulkan.active && vulkan.available);
+        assert!(vulkan.detail.contains("unverified on target hardware"));
+        assert!(vulkan.detail.contains("next model load"));
+        // The same stored choice falls back when offload is no
+        // longer reported, instead of claiming a missing engine.
+        let fallen = build_engine_list(&prefs, &profile(false));
+        assert_eq!(fallen.active_engine_id, ENGINE_CPU);
+    }
+
+    #[test]
+    fn engine_list_serializes_camel_case_contract() {
+        let list = build_engine_list(&Prefs::default(), &profile(true));
+        let v = serde_json::to_value(&list).unwrap();
+        for key in [
+            "engines",
+            "activeEngineId",
+            "acceleration",
+            "missionAssignments",
+        ] {
+            assert!(v.get(key).is_some(), "missing {key}");
+        }
+        for key in [
+            "id",
+            "name",
+            "kind",
+            "status",
+            "detail",
+            "active",
+            "available",
+        ] {
+            assert!(v["engines"][0].get(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn engine_choice_validation() {
+        assert!(validate_engine_choice(ENGINE_CPU, false).is_ok());
+        assert!(validate_engine_choice(ENGINE_VULKAN, true).is_ok());
+        assert!(validate_engine_choice(ENGINE_VULKAN, false).is_err());
+        assert!(validate_engine_choice(ENGINE_OWN, true).is_err());
+        assert!(validate_engine_choice("nope", true).is_err());
+    }
+
+    #[test]
+    fn gpu_layers_follow_acceleration_then_engine() {
+        // No explicit choice: send nothing, server default wins.
+        assert_eq!(effective_gpu_layers(&Prefs::default()), None);
+        assert!(load_body("m", 4096, None).get("gpu_layers").is_none());
+
+        let mut prefs = Prefs::default();
+        prefs.engine = Some(ENGINE_CPU.to_string());
+        assert_eq!(effective_gpu_layers(&prefs), Some(0));
+        prefs.engine = Some(ENGINE_VULKAN.to_string());
+        assert_eq!(effective_gpu_layers(&prefs), Some(VULKAN_GPU_LAYERS));
+        assert_eq!(
+            load_body("m", 4096, Some(VULKAN_GPU_LAYERS))["gpu_layers"],
+            VULKAN_GPU_LAYERS
+        );
+
+        // Acceleration mode wins over the engine choice.
+        prefs.acceleration = Some("cpu".to_string());
+        assert_eq!(effective_gpu_layers(&prefs), Some(0));
+        prefs.engine = Some(ENGINE_CPU.to_string());
+        prefs.acceleration = Some("vulkan".to_string());
+        assert_eq!(effective_gpu_layers(&prefs), Some(VULKAN_GPU_LAYERS));
+        prefs.acceleration = Some("bogus".to_string());
+        assert_eq!(acceleration_mode(&prefs), "auto");
+        assert_eq!(effective_gpu_layers(&prefs), Some(0));
+    }
+
+    #[test]
+    fn engine_prefs_round_trip_and_old_prefs_still_parse() {
+        let dir = std::env::temp_dir().join(format!("falcon-engine-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut prefs = Prefs::default();
+        prefs.engine = Some(ENGINE_CPU.to_string());
+        prefs.acceleration = Some("vulkan".to_string());
+        prefs
+            .mission_engines
+            .insert("code".to_string(), ENGINE_CPU.to_string());
+        write_prefs_at(&dir, &prefs).unwrap();
+        let back = read_prefs_at(&dir);
+        assert_eq!(back.engine.as_deref(), Some(ENGINE_CPU));
+        assert_eq!(back.acceleration.as_deref(), Some("vulkan"));
+        assert_eq!(
+            back.mission_engines.get("code").map(|s| s.as_str()),
+            Some(ENGINE_CPU)
+        );
+        // A prefs file from before these fields existed parses
+        // with the new fields at their defaults.
+        std::fs::write(
+            prefs_path(&dir),
+            "{\"last_model\": \"alpha\", \"default_model\": null}",
+        )
+        .unwrap();
+        let old = read_prefs_at(&dir);
+        assert_eq!(old.last_model.as_deref(), Some("alpha"));
+        assert!(old.engine.is_none() && old.acceleration.is_none());
+        assert!(old.mission_engines.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guarded_blocking_runs_off_thread_and_fails_signed_out() {
+        let _lock = session::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let here = std::thread::current().id();
+        session::set_current_account(None);
+        let err = tauri::async_runtime::block_on(run_guarded_blocking(|_| Ok(1u32))).unwrap_err();
+        assert_eq!(err, session::SIGNED_OUT_ERROR);
+
+        session::set_current_account(Some("alice".to_string()));
+        let (account, worker) = tauri::async_runtime::block_on(run_guarded_blocking(|account| {
+            Ok((account, std::thread::current().id()))
+        }))
+        .unwrap();
+        assert_eq!(account, "alice");
+        assert_ne!(worker, here, "work must leave the calling thread");
+        session::set_current_account(None);
     }
 
     // Live check against the real `falcon serve` binary: spawn,
@@ -715,12 +1261,11 @@ mod tests {
         if health_ok(&base_url()) {
             return;
         }
-        let status = falcon_backend_ensure();
-        assert!(status.running, "ensure failed: {:?}", status.error);
-        assert!(status.owned, "expected an owned server");
-        assert!(status.admin_token_present);
-        assert!(health_ok(&status.server_url));
-        falcon_backend_shutdown();
+        let owned = ensure_server().expect("ensure failed");
+        assert!(owned, "expected an owned server");
+        assert!(admin_token().is_some());
+        assert!(health_ok(&base_url()));
+        shutdown();
         assert!(!is_server_owned());
         assert!(!health_ok(&base_url()));
     }

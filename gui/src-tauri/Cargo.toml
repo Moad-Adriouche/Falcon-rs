@@ -1,9 +1,9 @@
 [package]
 name = "falcon-gui"
-version = "0.0.3"
+version = "0.0.8"
 edition = "2021"
 rust-version = "1.85"
-description = "FALCON desktop GUI v0.0.3: Tauri app shell around the liquid-glass prototype"
+description = "FALCON desktop GUI v0.0.4: Tauri app shell around the liquid-glass prototype"
 authors = ["Moad Adriouche"]
 
 # Empty workspace table: the GUI is its own crate, not a member
@@ -20,8 +20,16 @@ ctrlc = { version = "3", features = ["termination"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 argon2 = "0.5"
 password-hash = "0.5"
+# Vault crypto: XChaCha20-Poly1305 entries, zeroized key material.
+chacha20poly1305 = "0.10"
+zeroize = "1"
+# Vault copy-to-clipboard from Rust, so secrets skip the frontend.
+tauri-plugin-clipboard-manager = "2"
 rand = "0.8"
 ureq = { version = "3", features = ["json"] }
+# Shared MCP registry and per-OS paths. This crate has no native
+# inference dependency, unlike falcon-models.
+falcon-core = { path = "../../crates/falcon-core" }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

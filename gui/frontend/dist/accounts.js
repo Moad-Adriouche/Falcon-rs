@@ -22,6 +22,10 @@
     return window.__TAURI__.core.invoke(name, args || {});
   }
 
+  function tr(key, params) {
+    return window.FalconI18n ? window.FalconI18n.t(key, params) : key;
+  }
+
   function el(tag, cls, text) {
     var n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -36,7 +40,8 @@
   function lastUsedLabel(account) {
     if (!account.last_used_unix) return "@" + account.username;
     var d = new Date(account.last_used_unix * 1000);
-    return "last used " + d.toLocaleDateString() + " \u00b7 @" + account.username;
+    var date = window.FalconI18n ? window.FalconI18n.formatDate(d) : d.toLocaleDateString();
+    return tr("auth.lastUsed", { date: date, username: account.username });
   }
 
   // Strength: +1 >=8 chars, +1 >=12, +1 mixed upper+lower, +1 digit or symbol.
@@ -46,9 +51,10 @@
     if (pw.length >= 12) score++;
     if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
     if (/[0-9]/.test(pw) || /[^A-Za-z0-9]/.test(pw)) score++;
-    var labels = ["Too short", "Weak", "Okay", "Strong", "Excellent"];
+    var labels = ["auth.strengthTooShort", "auth.strengthWeak", "auth.strengthOkay",
+      "auth.strengthStrong", "auth.strengthExcellent"];
     var colors = ["#ff7161", "#ff7161", "#fbbf24", "#2dd4bf", "#34d399"];
-    return { score: score, label: labels[score], color: colors[score] };
+    return { score: score, label: tr(labels[score]), color: colors[score] };
   }
 
   var state = {
@@ -69,13 +75,17 @@
     avatar.setAttribute("data-auth-user", "");
     var meta = el("div", "user-meta");
     meta.setAttribute("data-auth-user", "");
-    meta.appendChild(el("b", null, state.current.display_name));
-    meta.appendChild(el("span", null, "@" + state.current.username));
+    var nameB = el("b");
+    nameB.appendChild(el("bdi", null, state.current.display_name));
+    meta.appendChild(nameB);
+    var userSpan = el("span");
+    userSpan.appendChild(el("bdi", null, "@" + state.current.username));
+    meta.appendChild(userSpan);
     var out = el("button", "icon-btn");
     out.setAttribute("data-auth-user", "");
-    out.title = "Sign out";
-    out.setAttribute("aria-label", "Sign out");
-    out.innerHTML = '<span class="ms">logout</span>';
+    out.title = tr("auth.signOut");
+    out.setAttribute("aria-label", tr("auth.signOut"));
+    out.appendChild(el("span", "ms", "logout"));
     out.addEventListener("click", signOut);
     row.insertBefore(avatar, row.firstChild);
     row.insertBefore(meta, row.firstChild.nextSibling);
@@ -94,11 +104,24 @@
     if (window.FalconRefresh) window.FalconRefresh();
   }
 
+  // Drop every frontend cache that holds per-account content (chat,
+  // lists, keys, typed text). Defined in index.html; guarded because
+  // this file loads first. Clearing is local and instant, so it runs
+  // before the backend sign-out resolves.
+  function clearAccountCaches() {
+    if (typeof window.FalconClearAccountState === "function") {
+      window.FalconClearAccountState();
+    }
+  }
+
   function signOut() {
+    clearAccountCaches();
     var p = invoke("falcon_sign_out");
     if (p) p.catch(function () {});
     state.current = null;
     state.selected = "";
+    state.tab = "signin";
+    updateSidebar();
     lockApp();
     renderForm();
   }
@@ -110,12 +133,12 @@
     input.id = id;
     input.placeholder = placeholder;
     input.autocomplete = id.indexOf("create") === 0 ? "new-password" : "current-password";
-    var eye = el("button", "fa-eye", "Show");
+    var eye = el("button", "fa-eye", tr("common.show"));
     eye.type = "button";
     eye.addEventListener("click", function () {
       var show = input.type === "password";
       input.type = show ? "text" : "password";
-      eye.textContent = show ? "Hide" : "Show";
+      eye.textContent = show ? tr("common.hide") : tr("common.show");
     });
     wrap.appendChild(input);
     wrap.appendChild(eye);
@@ -136,24 +159,26 @@
     var tile = el("div", "fa-tile");
     var bird = document.createElement("img");
     bird.src = "assets/brand/svg/falcon-flat.svg";
-    bird.alt = "Falcon";
+    bird.alt = "Falcon"; /* brand name, not translated */
     tile.appendChild(bird);
     brand.appendChild(tile);
     var h1 = el("h1");
-    h1.innerHTML = 'Your AI, <span class="fa-accent">your</span> accounts. Still only on this machine.';
+    h1.appendChild(document.createTextNode(tr("auth.headlineBefore")));
+    h1.appendChild(el("span", "fa-accent", tr("auth.headlineAccent")));
+    h1.appendChild(document.createTextNode(tr("auth.headlineAfter")));
     brand.appendChild(h1);
     var points = el("div", "fa-points");
     var pointData = [
-      ["group", "Separate data per account"],
-      ["lock", "Local only, no cloud sign-in"],
-      ["play_arrow", "Engine starts on sign-in"],
+      ["group", "auth.pointSeparate"],
+      ["lock", "auth.pointLocal"],
+      ["play_arrow", "auth.pointEngine"],
     ];
     pointData.forEach(function (p) {
       var row = el("div", "fa-point");
       var chip = el("span", "fa-chip");
-      chip.innerHTML = '<span class="ms">' + p[0] + "</span>";
+      chip.appendChild(el("span", "ms", p[0]));
       row.appendChild(chip);
-      row.appendChild(el("span", null, p[1]));
+      row.appendChild(el("span", null, tr(p[1])));
       points.appendChild(row);
     });
     brand.appendChild(points);
@@ -162,8 +187,8 @@
     // Right glass card.
     var card = el("div", "fa-card");
     var tabs = el("div", "fa-tabs");
-    var tabIn = el("button", "fa-tab" + (state.tab === "signin" ? " active" : ""), "Sign in");
-    var tabCreate = el("button", "fa-tab" + (state.tab === "create" ? " active" : ""), "Create account");
+    var tabIn = el("button", "fa-tab" + (state.tab === "signin" ? " active" : ""), tr("auth.signIn"));
+    var tabCreate = el("button", "fa-tab" + (state.tab === "create" ? " active" : ""), tr("auth.createAccount"));
     tabIn.type = "button";
     tabCreate.type = "button";
     tabIn.addEventListener("click", function () { state.tab = "signin"; renderForm(); });
@@ -173,10 +198,9 @@
     card.appendChild(tabs);
 
     if (!hasTauri) {
-      var note = el("div", "fa-note",
-        "Local accounts run inside the desktop app. This browser preview cannot sign in.");
+      var note = el("div", "fa-note", tr("auth.browserNote"));
       card.appendChild(note);
-      var preview = el("button", "fa-primary", "Continue to workspace (browser preview)");
+      var preview = el("button", "fa-primary", tr("auth.continuePreview"));
       preview.type = "button";
       preview.addEventListener("click", unlockApp);
       card.appendChild(preview);
@@ -189,8 +213,8 @@
     auth.appendChild(inner);
 
     var footer = el("div", "fa-footer");
-    footer.appendChild(el("span", null, "FALCON \u00b7 local AI in Rust"));
-    footer.appendChild(el("span", null, "\u00a9 2026 Falcon Team"));
+    footer.appendChild(el("span", null, tr("auth.footerTagline")));
+    footer.appendChild(el("span", null, "© 2026 Falcon Team")); /* brand line */
     auth.appendChild(footer);
     root.appendChild(auth);
 
@@ -198,36 +222,36 @@
   }
 
   function renderSignIn(card) {
-    card.appendChild(el("h2", null, "Welcome back"));
-    card.appendChild(el("div", "fa-sub", "Pick an account and unlock it."));
+    card.appendChild(el("h2", null, tr("auth.welcomeBack")));
+    card.appendChild(el("div", "fa-sub", tr("auth.pickAccount")));
 
-    var label = el("label", "fa-label", "Accounts on this device");
+    var label = el("label", "fa-label", tr("auth.accountsOnDevice"));
     card.appendChild(label);
     var picker = el("div", "fa-picker");
     picker.id = "fa-picker";
     card.appendChild(picker);
 
-    var newBtn = el("button", "fa-link", "+ New account");
+    var newBtn = el("button", "fa-link", tr("auth.newAccount"));
     newBtn.type = "button";
     newBtn.addEventListener("click", function () { state.tab = "create"; renderForm(); });
     card.appendChild(newBtn);
 
-    var userLabel = el("label", "fa-label", "Username");
+    var userLabel = el("label", "fa-label", tr("auth.username"));
     userLabel.setAttribute("for", "fa-signin-user");
     card.appendChild(userLabel);
     var userInput = el("input", "fa-field");
     userInput.id = "fa-signin-user";
-    userInput.placeholder = "your username";
+    userInput.placeholder = tr("auth.usernamePlaceholder");
     userInput.autocomplete = "username";
     userInput.value = state.selected;
     card.appendChild(userInput);
     var userErr = el("div", "fa-err");
     card.appendChild(userErr);
 
-    var pwLabel = el("label", "fa-label", "Password");
+    var pwLabel = el("label", "fa-label", tr("auth.password"));
     pwLabel.setAttribute("for", "fa-signin-pass");
     card.appendChild(pwLabel);
-    card.appendChild(passwordField("fa-signin-pass", "your password"));
+    card.appendChild(passwordField("fa-signin-pass", tr("auth.passwordPlaceholder")));
     var pwErr = el("div", "fa-err");
     card.appendChild(pwErr);
 
@@ -235,13 +259,11 @@
     card.appendChild(formErr);
 
     var row = el("div", "fa-row-between");
-    var forgot = el("button", "fa-link", "Forgot password?");
+    var forgot = el("button", "fa-link", tr("auth.forgot"));
     forgot.type = "button";
     forgot.addEventListener("click", function () {
-      var n = el("div", "fa-note",
-        "Local accounts have no email reset and no password recovery. " +
-        "Your data stays locked without the password.");
-      var go = el("button", "fa-link", "Create a new account");
+      var n = el("div", "fa-note", tr("auth.noRecovery"));
+      var go = el("button", "fa-link", tr("auth.createNewAccount"));
       go.type = "button";
       go.addEventListener("click", function () { state.tab = "create"; renderForm(); });
       n.appendChild(document.createElement("br"));
@@ -252,7 +274,7 @@
     row.appendChild(forgot);
     card.appendChild(row);
 
-    var submit = el("button", "fa-primary", "Unlock & start FALCON \u2192");
+    var submit = el("button", "fa-primary", tr("auth.unlockStart"));
     submit.type = "button";
     submit.addEventListener("click", function () {
       setErr(userErr, "");
@@ -260,18 +282,21 @@
       setErr(formErr, "");
       var username = userInput.value.trim();
       var password = document.getElementById("fa-signin-pass").value;
-      if (!username) { setErr(userErr, "Enter your username."); return; }
-      if (!password) { setErr(pwErr, "Enter your password to unlock this account."); return; }
+      if (!username) { setErr(userErr, tr("auth.enterUsername")); return; }
+      if (!password) { setErr(pwErr, tr("auth.enterPassword")); return; }
       submit.disabled = true;
-      submit.textContent = "Unlocking\u2026";
+      submit.textContent = tr("auth.unlocking");
       invoke("falcon_sign_in", { username: username, password: password })
         .then(function (account) {
+          // Belt and braces: sign-out already cleared, but never let
+          // a previous account's caches reach this one if it did not.
+          clearAccountCaches();
           state.current = account;
           renderBoot(account, false);
         })
         .catch(function (err) {
           submit.disabled = false;
-          submit.textContent = "Unlock & start FALCON \u2192";
+          submit.textContent = tr("auth.unlockStart");
           setErr(formErr, String(err));
         });
     });
@@ -287,48 +312,48 @@
   }
 
   function renderCreate(card) {
-    card.appendChild(el("h2", null, "Create your account"));
-    card.appendChild(el("div", "fa-sub", "Set up your account on this device."));
+    card.appendChild(el("h2", null, tr("auth.createTitle")));
+    card.appendChild(el("div", "fa-sub", tr("auth.createSub")));
 
-    var nameLabel = el("label", "fa-label", "Display name");
+    var nameLabel = el("label", "fa-label", tr("auth.displayName"));
     nameLabel.setAttribute("for", "fa-create-name");
     card.appendChild(nameLabel);
     var nameInput = el("input", "fa-field");
     nameInput.id = "fa-create-name";
-    nameInput.placeholder = "e.g. Falcon User";
+    nameInput.placeholder = tr("auth.displayNamePlaceholder");
     nameInput.autocomplete = "name";
     card.appendChild(nameInput);
     var nameErr = el("div", "fa-err");
     card.appendChild(nameErr);
 
-    var userLabel = el("label", "fa-label", "Username");
+    var userLabel = el("label", "fa-label", tr("auth.username"));
     userLabel.setAttribute("for", "fa-create-user");
     card.appendChild(userLabel);
     var userInput = el("input", "fa-field");
     userInput.id = "fa-create-user";
-    userInput.placeholder = "e.g. falcon";
+    userInput.placeholder = tr("auth.usernameExample");
     userInput.autocomplete = "username";
     card.appendChild(userInput);
-    card.appendChild(el("div", "fa-hint", "Used to sign in on this device"));
+    card.appendChild(el("div", "fa-hint", tr("auth.usernameHint")));
     var userErr = el("div", "fa-err");
     card.appendChild(userErr);
 
-    var pwLabel = el("label", "fa-label", "Password");
+    var pwLabel = el("label", "fa-label", tr("auth.password"));
     pwLabel.setAttribute("for", "fa-create-pass");
     card.appendChild(pwLabel);
-    card.appendChild(passwordField("fa-create-pass", "choose a password"));
+    card.appendChild(passwordField("fa-create-pass", tr("auth.choosePassword")));
     var meter = el("div", "fa-meter");
     for (var i = 0; i < 4; i++) meter.appendChild(document.createElement("i"));
     card.appendChild(meter);
-    var meterLabel = el("div", "fa-meter-label", "Too short");
+    var meterLabel = el("div", "fa-meter-label", tr("auth.strengthTooShort"));
     card.appendChild(meterLabel);
     var pwErr = el("div", "fa-err");
     card.appendChild(pwErr);
 
-    var confirmLabel = el("label", "fa-label", "Confirm password");
+    var confirmLabel = el("label", "fa-label", tr("auth.confirmPassword"));
     confirmLabel.setAttribute("for", "fa-create-confirm");
     card.appendChild(confirmLabel);
-    card.appendChild(passwordField("fa-create-confirm", "repeat your password"));
+    card.appendChild(passwordField("fa-create-confirm", tr("auth.repeatPassword")));
     var confirmErr = el("div", "fa-err");
     card.appendChild(confirmErr);
 
@@ -346,7 +371,7 @@
       meterLabel.style.color = pwInput.value ? s.color : "";
     });
 
-    var submit = el("button", "fa-primary", "Create account & start FALCON \u2192");
+    var submit = el("button", "fa-primary", tr("auth.createStart"));
     submit.type = "button";
     submit.addEventListener("click", function () {
       setErr(nameErr, "");
@@ -358,27 +383,28 @@
       var username = userInput.value.trim();
       var password = pwInput.value;
       var confirm = document.getElementById("fa-create-confirm").value;
-      if (!displayName) { setErr(nameErr, "Give your account a display name."); return; }
+      if (!displayName) { setErr(nameErr, tr("auth.giveDisplayName")); return; }
       if (!/^[A-Za-z0-9_-]{3,}$/.test(username)) {
-        setErr(userErr, "Pick a username (letters, numbers, _ or -).");
+        setErr(userErr, tr("auth.pickUsername"));
         return;
       }
-      if (password.length < 8) { setErr(pwErr, "Use at least 8 characters."); return; }
-      if (password !== confirm) { setErr(confirmErr, "The passwords don't match."); return; }
+      if (password.length < 8) { setErr(pwErr, tr("auth.atLeast8")); return; }
+      if (password !== confirm) { setErr(confirmErr, tr("auth.passwordsDontMatch")); return; }
       submit.disabled = true;
-      submit.textContent = "Creating\u2026";
+      submit.textContent = tr("auth.creating");
       invoke("falcon_create_account", {
         displayName: displayName,
         username: username,
         password: password,
       })
         .then(function (account) {
+          clearAccountCaches();
           state.current = account;
           renderBoot(account, true);
         })
         .catch(function (err) {
           submit.disabled = false;
-          submit.textContent = "Create account & start FALCON \u2192";
+          submit.textContent = tr("auth.createStart");
           setErr(formErr, String(err));
         });
     });
@@ -400,7 +426,7 @@
             renderForm();
             return;
           }
-          picker.appendChild(el("div", "fa-hint", "No accounts on this device yet."));
+          picker.appendChild(el("div", "fa-hint", tr("auth.noAccountsYet")));
           return;
         }
         state.accounts.forEach(function (account) {
@@ -408,8 +434,12 @@
           btn.type = "button";
           btn.appendChild(el("span", "fa-avatar", initialOf(account.display_name)));
           var meta = el("div");
-          meta.appendChild(el("b", null, account.display_name));
-          meta.appendChild(el("span", null, lastUsedLabel(account)));
+          var pickName = el("b");
+          pickName.appendChild(el("bdi", null, account.display_name));
+          meta.appendChild(pickName);
+          var pickMeta = el("span");
+          pickMeta.appendChild(el("bdi", null, lastUsedLabel(account)));
+          meta.appendChild(pickMeta);
           btn.appendChild(meta);
           btn.addEventListener("click", function () {
             state.selected = account.username;
@@ -425,7 +455,7 @@
         });
       })
       .catch(function () {
-        picker.appendChild(el("div", "fa-hint", "Could not list accounts on this device."));
+        picker.appendChild(el("div", "fa-hint", tr("auth.couldNotList")));
       });
   }
 
@@ -442,34 +472,36 @@
     var card = el("div", "fa-card");
     var boot = el("div", "fa-boot");
     boot.appendChild(el("div", "fa-boot-avatar", initialOf(account.display_name)));
-    boot.appendChild(el("h2", null,
-      isNew ? "Account created, welcome, " + account.display_name
-            : "Welcome back, " + account.display_name));
-    boot.appendChild(el("div", "fa-sub", "Starting your workspace\u2026"));
+    var bootTitle = el("h2");
+    bootTitle.appendChild(el("bdi", null, tr(
+      isNew ? "auth.createdWelcome" : "auth.welcomeBackNamed",
+      { name: account.display_name })));
+    boot.appendChild(bootTitle);
+    boot.appendChild(el("div", "fa-sub", tr("auth.startingWorkspace")));
     var steps = el("div", "fa-steps");
     var stepNames = [
-      "Account unlocked on this device",
-      "Starting the Falcon API",
-      "Reconnecting your last model",
-      "Workspace ready",
+      "auth.stepUnlocked",
+      "auth.stepApi",
+      "auth.stepModel",
+      "auth.stepReady",
     ];
     var stepEls = stepNames.map(function (name, i) {
       var row = el("div", "fa-step");
       row.appendChild(el("span", "fa-num", String(i + 1)));
-      row.appendChild(el("span", null, name));
+      row.appendChild(el("span", null, tr(name)));
       steps.appendChild(row);
       return row;
     });
     boot.appendChild(steps);
     card.appendChild(boot);
 
-    var enter = el("button", "fa-primary", "Enter workspace");
+    var enter = el("button", "fa-primary", tr("auth.enterWorkspace"));
     enter.disabled = true;
     enter.style.opacity = "0.55";
     enter.addEventListener("click", unlockApp);
     card.appendChild(enter);
 
-    var signOutBtn = el("button", "fa-ghost", "Sign out");
+    var signOutBtn = el("button", "fa-ghost", tr("auth.signOut"));
     signOutBtn.type = "button";
     signOutBtn.addEventListener("click", signOut);
     card.appendChild(signOutBtn);
@@ -497,14 +529,14 @@
       if (st && st.running) {
         mark(1, "done");
       } else {
-        mark(1, "failed", "Falcon API did not start: " + ((st && st.error) || "server is not answering."));
+        mark(1, "failed", tr("auth.apiDidNotStart", { error: (st && st.error) || tr("auth.serverNotAnswering") }));
       }
     }).catch(function (err) {
       stepEls[1].classList.remove("active");
-      mark(1, "failed", "Falcon API did not start: " + err);
+      mark(1, "failed", tr("auth.apiDidNotStart", { error: String(err) }));
     }) : Promise.resolve().then(function () {
       stepEls[1].classList.remove("active");
-      mark(1, "failed", "Backend commands are not available yet.");
+      mark(1, "failed", tr("auth.backendUnavailable"));
     });
     ensureDone.then(function () {
       stepEls[2].classList.add("active");
@@ -512,20 +544,35 @@
       var loadDone = load ? load.then(function (res) {
         stepEls[2].classList.remove("active");
         if (res && res.error) {
-          mark(2, "failed", "No model reconnected: " + res.error + " You can retry from the Models page.");
+          mark(2, "failed", tr("auth.noModelReconnected", { error: res.error }));
         } else {
           mark(2, "done");
         }
       }).catch(function (err) {
         stepEls[2].classList.remove("active");
-        mark(2, "failed", "No model reconnected: " + err + " You can retry from the Models page.");
+        mark(2, "failed", tr("auth.noModelReconnected", { error: String(err) }));
       }) : Promise.resolve().then(function () {
         stepEls[2].classList.remove("active");
-        mark(2, "failed", "Backend commands are not available yet. You can retry from the Models page.");
+        mark(2, "failed", tr("auth.backendUnavailableRetry"));
       });
       loadDone.then(function () {
         mark(3, "done");
         enableEnter();
+      });
+    });
+  }
+
+  if (window.FalconI18n) {
+    window.FalconI18n.onChange(function () {
+      updateSidebar();
+      if (!root.classList.contains("open") || state.current) return;
+      var saved = {};
+      var fields = root.querySelectorAll("input[id]");
+      for (var i = 0; i < fields.length; i++) saved[fields[i].id] = fields[i].value;
+      renderForm();
+      Object.keys(saved).forEach(function (id) {
+        var f = document.getElementById(id);
+        if (f) f.value = saved[id];
       });
     });
   }

@@ -1,1 +1,86 @@
-{"$schema":"../gen/schemas/config-schema.json","app":{"security":{"csp":"default-src 'self' asset: https://asset.localhost; script-src 'self' 'unsafe-inline' asset: https://asset.localhost; style-src 'self' 'unsafe-inline' asset: https://asset.localhost; img-src 'self' asset: https://asset.localhost data:; font-src 'self' asset: https://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost"},"windows":[{"height":900,"label":"main","resizable":true,"title":"FALCON","width":1440}],"withGlobalTauri":true},"build":{"beforeBuildCommand":"","beforeDevCommand":"","frontendDist":"../frontend/dist"},"bundle":{"active":true,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.png"],"targets":["deb","appimage"],"linux":{"appimage":{"bundleMediaFramework":false}},"resources":["resources/brand-svg/*.svg","resources/brand-png/*.png"]},"identifier":"rs.falcon.desktop","productName":"FALCON","version":"0.0.3"}
+{
+  "$schema": "../gen/schemas/config-schema.json",
+  "app": {
+    "security": {
+      "csp": "default-src 'self' asset: https://asset.localhost; script-src 'self' asset: https://asset.localhost; style-src 'self' asset: https://asset.localhost; style-src-attr 'unsafe-inline'; img-src 'self' asset: https://asset.localhost data:; font-src 'self' asset: https://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'"
+    },
+    "windows": [
+      {
+        "height": 900,
+        "label": "main",
+        "resizable": true,
+        "title": "FALCON",
+        "width": 1440
+      }
+    ],
+    "withGlobalTauri": true
+  },
+  "build": {
+    "beforeBuildCommand": "",
+    "beforeDevCommand": "",
+    "frontendDist": "../frontend/dist"
+  },
+  "bundle": {
+    "active": true,
+    "category": "DeveloperTool",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "license": "LicenseRef-FALCON-Community-1.0",
+    "licenseFile": "../LICENSE",
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0t64 | libgtk-3-0"
+        ],
+        "recommends": [
+          "librsvg2-2"
+        ],
+        "section": "utils"
+      },
+      "pacman": {
+        "depends": [
+          "webkit2gtk-4.1",
+          "gtk3"
+        ],
+        "optdepends": [
+          "librsvg: SVG icon rendering on the desktop"
+        ],
+        "pkgname": "falcon-gui-bin",
+        "pkgrel": "1"
+      },
+      "rpm": {
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3"
+        ],
+        "recommends": [
+          "librsvg2"
+        ],
+        "release": "1"
+      }
+    },
+    "longDescription": "FALCON runs GGUF language models locally on your own machine. No account with a cloud provider, no model traffic leaving the computer. The desktop app is a shell around the falcon command line backend, which it starts and stops for you.",
+    "resources": [
+      "resources/brand-svg/*.svg",
+      "resources/brand-png/*.png"
+    ],
+    "shortDescription": "Local AI model runner",
+    "targets": [
+      "deb",
+      "rpm",
+      "pacman",
+      "appimage"
+    ]
+  },
+  "identifier": "rs.falcon.desktop",
+  "productName": "FALCON",
+  "version": "0.0.8"
+}

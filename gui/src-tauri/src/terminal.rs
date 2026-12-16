@@ -4,6 +4,19 @@
 // Terminal panel with live output. This module only executes processes;
 // the agent loop that turns chat into proposals lives elsewhere and
 // calls window.FalconTerminal.propose() on the frontend.
+//
+// Approval is enforced here, not just in the panel: a run needs a
+// one-time token from falcon_terminal_approve, bound to the exact
+// command text and the signed-in account, valid for a minute. The
+// frontend asks for a token only after the user clicks Approve, or,
+// for auto-run, only while the backend auto-run opt-in is on for this
+// account. Auto-run tokens are never issued for destructive commands,
+// and that check runs here against is_destructive, not in the page.
+// Honest limit: a manual-approval token still trusts the frontend to
+// have shown the card and seen the click. What the token buys is that
+// falcon_terminal_run on its own executes nothing, a token cannot be
+// replayed or swapped onto another command or account, and auto-run
+// cannot be switched on from page state alone.
 // A future screen-control module (v0.1.0) hooks in beside this one,
 // it does not belong inside process execution.
 use serde::{Deserialize, Serialize};
@@ -13,13 +26,23 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::session;
 
 const MAX_LINES_PER_RUN: usize = 2000;
 const MAX_LINE_CHARS: usize = 4096;
 const MAX_HISTORY_ENTRIES: usize = 100;
+// Finished runs kept in memory for output polling. Older finished
+// runs are evicted; running runs are never evicted.
+const MAX_RETAINED_FINISHED_RUNS: usize = 50;
+// Approval tokens live this long and work exactly once.
+const APPROVAL_TTL_SECS: u64 = 60;
+const MAX_PENDING_APPROVALS: usize = 64;
+// A run that outlives this is killed (whole process group). Long
+// enough for a slow build on weak hardware; override with
+// FALCON_TERMINAL_TIMEOUT_SECS (1 to 86400) when launching the app.
+const DEFAULT_RUN_TIMEOUT_SECS: u64 = 30 * 60;
 const HISTORY_FILE: &str = "terminal-history.json";
 
 // Targets that `rm -rf` must never touch.
@@ -77,6 +100,13 @@ struct RunState {
     // watcher can wait for the pipes to drain before marking done.
     readers_done: std::sync::Arc<AtomicUsize>,
     readers_expected: usize,
+    // Insertion order, for evicting the oldest finished runs.
+    insert_seq: u64,
+    deadline: Instant,
+    timed_out: bool,
+    // Process group id on Unix (the child leads its own group), so
+    // kill reaches grandchildren too. None elsewhere.
+    pgid: Option<i32>,
 }
 
 static RUNS: OnceLock<Mutex<HashMap<String, RunState>>> = OnceLock::new();
@@ -84,6 +114,138 @@ static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn runs() -> &'static Mutex<HashMap<String, RunState>> {
     RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct Approval {
+    command: String,
+    account: String,
+    expires: Instant,
+}
+
+static APPROVALS: OnceLock<Mutex<HashMap<String, Approval>>> = OnceLock::new();
+// Account that opted in to auto-run this session, if any. Held here,
+// not in the page, default off, and tied to the account name so an
+// account switch turns it off in effect even if nobody cleared it.
+static AUTO_RUN_ACCOUNT: Mutex<Option<String>> = Mutex::new(None);
+
+fn approvals() -> &'static Mutex<HashMap<String, Approval>> {
+    APPROVALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn auto_run_enabled_for(account: &str) -> bool {
+    AUTO_RUN_ACCOUNT
+        .lock()
+        .map(|slot| slot.as_deref() == Some(account))
+        .unwrap_or(false)
+}
+
+fn issue_approval_at(
+    command: &str,
+    account: &str,
+    now: Instant,
+    ttl: Duration,
+) -> Result<String, String> {
+    let mut map = approvals()
+        .lock()
+        .map_err(|_| "terminal state locked".to_string())?;
+    map.retain(|_, a| a.expires > now);
+    if map.len() >= MAX_PENDING_APPROVALS {
+        return Err("too many pending approvals, run or wait for one to expire".to_string());
+    }
+    let token = format!("{}{}", new_run_id(), new_run_id());
+    map.insert(
+        token.clone(),
+        Approval {
+            command: command.to_string(),
+            account: account.to_string(),
+            expires: now + ttl,
+        },
+    );
+    Ok(token)
+}
+
+// Single use even on a mismatch: the entry is removed before any
+// check, so a token cannot be probed against other commands.
+fn consume_approval_at(
+    token: &str,
+    command: &str,
+    account: &str,
+    now: Instant,
+) -> Result<(), String> {
+    let mut map = approvals()
+        .lock()
+        .map_err(|_| "terminal state locked".to_string())?;
+    let approval = map.remove(token).ok_or_else(|| {
+        "approval token missing, used, or expired; approve the command again".to_string()
+    })?;
+    if approval.expires <= now {
+        return Err("approval expired; approve the command again".to_string());
+    }
+    if approval.account != account {
+        return Err("approval was issued to a different account".to_string());
+    }
+    if approval.command != command {
+        return Err("approval does not match this command".to_string());
+    }
+    Ok(())
+}
+
+// Which finished runs to evict so at most `keep` remain, oldest
+// first. Input is (run_id, insert_seq) for finished runs only.
+fn runs_to_evict(finished: &[(String, u64)], keep: usize) -> Vec<String> {
+    if finished.len() <= keep {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&(String, u64)> = finished.iter().collect();
+    sorted.sort_by_key(|(_, seq)| *seq);
+    sorted[..finished.len() - keep]
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn prune_finished_runs(map: &mut HashMap<String, RunState>) {
+    let finished: Vec<(String, u64)> = map
+        .iter()
+        .filter(|(_, state)| state.done)
+        .map(|(id, state)| (id.clone(), state.insert_seq))
+        .collect();
+    for id in runs_to_evict(&finished, MAX_RETAINED_FINISHED_RUNS) {
+        map.remove(&id);
+    }
+}
+
+fn run_timeout() -> Duration {
+    let secs = std::env::var("FALCON_TERMINAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| (1..=86_400).contains(v))
+        .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+// Kill the whole process group on Unix so grandchildren (a sleep or
+// compiler the shell started) die with the shell. The direct child
+// is reaped by the watcher's try_wait; grandchildren are reparented
+// to init, which reaps them. Without a group (non-Unix) this falls
+// back to killing the direct child only.
+fn kill_run_process(state: &mut RunState) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(pgid) = state.pgid {
+        extern "C" {
+            fn killpg(pgrp: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        if unsafe { killpg(pgid, SIGKILL) } == 0 {
+            return Ok(());
+        }
+        // Group already gone (command just exited): fall through and
+        // let child.kill report the real state.
+    }
+    state
+        .child
+        .kill()
+        .map_err(|e| format!("failed to kill process: {e}"))
 }
 
 fn now_unix() -> i64 {
@@ -162,6 +324,18 @@ fn spawn_watcher(run_id: String) {
                         if state.done {
                             return;
                         }
+                        if !state.timed_out && Instant::now() >= state.deadline {
+                            state.timed_out = true;
+                            state.killed = true;
+                            let seq = state.next_seq;
+                            state.next_seq += 1;
+                            state.lines.push_back(TerminalLine {
+                                seq,
+                                stream: "err".to_string(),
+                                text: "[falcon] run timed out and was killed".to_string(),
+                            });
+                            let _ = kill_run_process(state);
+                        }
                         match state.child.try_wait() {
                             Ok(Some(status)) => {
                                 exit_code = Some(status.code());
@@ -199,6 +373,7 @@ fn spawn_watcher(run_id: String) {
                             killed: state.killed,
                         });
                     }
+                    prune_finished_runs(&mut map);
                 }
                 if let Some(entry) = finished {
                     record_history_entry(entry);
@@ -209,21 +384,105 @@ fn spawn_watcher(run_id: String) {
     });
 }
 
+// Issue a one-time approval token for this exact command. With
+// auto=true this is the auto-run path: it needs the backend opt-in
+// for this account and refuses destructive commands outright. With
+// auto=false the frontend calls it only after the user clicked
+// Approve on the card showing this command.
+
+// Flatpak sandbox gate. The Flatpak manifest sets
+// FALCON_FLATPAK=1 and deliberately grants no host shell
+// access: terminal control would either run inside the
+// sandbox (useless, confusing) or need flatpak-spawn host
+// access (breaks the sandbox model). Refuse plainly in
+// both approve and run, so no token is ever issued there.
+fn flatpak_terminal_refusal() -> Option<String> {
+    if std::env::var_os("FALCON_FLATPAK").is_some() {
+        Some(
+            "terminal control is disabled in the Flatpak build:              the sandbox has no host shell access. Use the              .deb, .rpm, pacman or AppImage build for terminal              control."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
-pub fn falcon_terminal_run(command: String) -> Result<TerminalRun, String> {
+pub fn falcon_terminal_approve(command: String, auto: bool) -> Result<String, String> {
+    if let Some(reason) = flatpak_terminal_refusal() {
+        return Err(reason);
+    }
+    let account = session::require_session()?;
     let command = command.trim().to_string();
     if command.is_empty() {
         return Err("empty command".to_string());
     }
+    if auto {
+        if !auto_run_enabled_for(&account) {
+            return Err("auto-run is off for this account".to_string());
+        }
+        if is_destructive(&command) {
+            return Err("destructive commands always need manual approval".to_string());
+        }
+    }
+    issue_approval_at(
+        &command,
+        &account,
+        Instant::now(),
+        Duration::from_secs(APPROVAL_TTL_SECS),
+    )
+}
+
+// Session opt-in for auto-run, held backend-side. Default off. The
+// frontend toggle calls this; page state alone cannot enable it.
+#[tauri::command]
+pub fn falcon_terminal_set_auto_run(enabled: bool) -> Result<bool, String> {
+    let account = session::require_session()?;
+    let mut slot = AUTO_RUN_ACCOUNT
+        .lock()
+        .map_err(|_| "terminal state locked".to_string())?;
+    *slot = if enabled { Some(account) } else { None };
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub fn falcon_terminal_run(command: String, approval_token: String) -> Result<TerminalRun, String> {
+    if let Some(reason) = flatpak_terminal_refusal() {
+        return Err(reason);
+    }
+    let account = session::require_session()?;
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return Err("empty command".to_string());
+    }
+    // The token is spent here, before spawn: a spawn failure means
+    // approving again, never reusing a token.
+    consume_approval_at(&approval_token, &command, &account, Instant::now())?;
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    let mut child = Command::new("/bin/bash")
+    let mut shell = Command::new("/bin/bash");
+    shell
         .arg("-c")
         .arg(&command)
+        // No stdin: a command reading input gets EOF instead of
+        // hanging on, or eating, the app's own stdin.
+        .stdin(Stdio::null())
         .current_dir(&home)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Own process group, so kill and the run timeout reach the
+    // whole tree the shell starts, not just the shell.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        shell.process_group(0);
+    }
+    let mut child = shell
         .spawn()
         .map_err(|e| format!("failed to spawn shell: {e}"))?;
+    #[cfg(unix)]
+    let pgid = Some(child.id() as i32);
+    #[cfg(not(unix))]
+    let pgid: Option<i32> = None;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let run_id = new_run_id();
@@ -247,10 +506,15 @@ pub fn falcon_terminal_run(command: String) -> Result<TerminalRun, String> {
         started_unix,
         readers_done: readers_done.clone(),
         readers_expected,
+        insert_seq: RUN_COUNTER.fetch_add(1, Ordering::Relaxed),
+        deadline: Instant::now() + run_timeout(),
+        timed_out: false,
+        pgid,
     };
     match runs().lock() {
         Ok(mut map) => {
             map.insert(run_id.clone(), state);
+            prune_finished_runs(&mut map);
         }
         Err(_) => return Err("terminal state locked".to_string()),
     }
@@ -277,6 +541,7 @@ pub fn falcon_terminal_run(command: String) -> Result<TerminalRun, String> {
 
 #[tauri::command]
 pub fn falcon_terminal_kill(run_id: String) -> Result<(), String> {
+    session::require_session()?;
     let mut map = runs()
         .lock()
         .map_err(|_| "terminal state locked".to_string())?;
@@ -287,29 +552,25 @@ pub fn falcon_terminal_kill(run_id: String) -> Result<(), String> {
         return Err("run already finished".to_string());
     }
     state.killed = true;
-    // Kills the direct child (bash) only. Grandchildren the command
-    // spawned keep running: std has no process-group kill, so that
-    // part is best-effort. The watcher still marks the run done.
-    state
-        .child
-        .kill()
-        .map_err(|e| format!("failed to kill process: {e}"))?;
-    Ok(())
+    // Whole process group on Unix, direct child elsewhere. The
+    // watcher reaps the child and marks the run done.
+    kill_run_process(state)
 }
 
 #[tauri::command]
-pub fn falcon_terminal_output(run_id: String, after: u64) -> TerminalOutput {
+pub fn falcon_terminal_output(run_id: String, after: u64) -> Result<TerminalOutput, String> {
+    session::require_session()?;
     let map = match runs().lock() {
         Ok(m) => m,
         Err(_) => {
-            return TerminalOutput {
+            return Ok(TerminalOutput {
                 lines: Vec::new(),
                 done: true,
                 exit_code: None,
-            }
+            })
         }
     };
-    match map.get(&run_id) {
+    Ok(match map.get(&run_id) {
         None => TerminalOutput {
             lines: Vec::new(),
             done: true,
@@ -325,23 +586,30 @@ pub fn falcon_terminal_output(run_id: String, after: u64) -> TerminalOutput {
             done: state.done,
             exit_code: state.exit_code,
         },
-    }
+    })
 }
 
 #[tauri::command]
-pub fn falcon_terminal_history() -> Vec<TerminalHistoryEntry> {
-    load_history(&history_path())
+pub fn falcon_terminal_history() -> Result<Vec<TerminalHistoryEntry>, String> {
+    session::require_session()?;
+    Ok(match history_path() {
+        Some(path) => load_history(&path),
+        None => Vec::new(),
+    })
 }
 
-fn history_path() -> PathBuf {
+fn history_path() -> Option<PathBuf> {
     // Test hook: point history at a temp dir so unit tests never touch
     // the user's real history file.
     if let Ok(dir) = std::env::var("FALCON_TERMINAL_HISTORY_DIR") {
         if !dir.is_empty() {
-            return PathBuf::from(dir).join(HISTORY_FILE);
+            return Some(PathBuf::from(dir).join(HISTORY_FILE));
         }
     }
-    session::current_data_dir_or_shared().join(HISTORY_FILE)
+    // Signed out there is no account history; never use the shared dir.
+    session::require_account_data_dir()
+        .ok()
+        .map(|dir| dir.join(HISTORY_FILE))
 }
 
 fn load_history(path: &PathBuf) -> Vec<TerminalHistoryEntry> {
@@ -368,7 +636,9 @@ fn save_history(path: &PathBuf, entries: &[TerminalHistoryEntry]) {
 }
 
 fn record_history_entry(entry: TerminalHistoryEntry) {
-    let path = history_path();
+    let Some(path) = history_path() else {
+        return; // signed out: no account history to record into
+    };
     let mut entries = load_history(&path);
     entries.retain(|e| e.run_id != entry.run_id);
     entries.insert(0, entry);
@@ -510,6 +780,22 @@ mod tests {
         }
     }
 
+    // Approve then run, the way the frontend does after a click.
+    fn approved_run(command: &str) -> Result<TerminalRun, String> {
+        let token = falcon_terminal_approve(command.to_string(), false)?;
+        falcon_terminal_run(command.to_string(), token)
+    }
+
+    fn wait_done(run_id: &str) -> TerminalOutput {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut out = falcon_terminal_output(run_id.to_string(), 0).expect("output");
+        while !out.done && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            out = falcon_terminal_output(run_id.to_string(), 0).expect("output");
+        }
+        out
+    }
+
     fn temp_history_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("falcon-term-test-{}-{}", std::process::id(), tag));
@@ -609,17 +895,19 @@ mod tests {
     #[test]
     fn echo_run_streams_output() {
         let _guard = test_lock();
+        let _session = session::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        session::set_current_account(Some("test".to_string()));
         let dir = temp_history_dir("echo");
         let _history = HistoryDirGuard::new(&dir);
-        let run = falcon_terminal_run("echo hello-falcon".to_string()).expect("spawn echo");
+        let run = approved_run("echo hello-falcon").expect("spawn echo");
         assert_eq!(run.status, "running");
         assert_eq!(run.run_id.len(), 16);
         assert!(run.run_id.chars().all(|c| c.is_ascii_hexdigit()));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut out = falcon_terminal_output(run.run_id.clone(), 0);
+        let mut out = falcon_terminal_output(run.run_id.clone(), 0).expect("output");
         while !out.done && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
-            out = falcon_terminal_output(run.run_id.clone(), 0);
+            out = falcon_terminal_output(run.run_id.clone(), 0).expect("output");
         }
         assert!(out.done, "echo run did not finish");
         assert_eq!(out.exit_code, Some(0));
@@ -629,25 +917,28 @@ mod tests {
             .any(|l| l.stream == "out" && l.text.contains("hello-falcon")));
         // Polling with `after` only returns newer lines.
         let last = out.lines.last().map(|l| l.seq).unwrap_or(0);
-        let again = falcon_terminal_output(run.run_id.clone(), last);
+        let again = falcon_terminal_output(run.run_id.clone(), last).expect("output");
         assert!(again.lines.is_empty());
         assert!(again.done);
+        session::set_current_account(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn kill_stops_a_running_command() {
         let _guard = test_lock();
+        let _session = session::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        session::set_current_account(Some("test".to_string()));
         let dir = temp_history_dir("kill");
         let _history = HistoryDirGuard::new(&dir);
-        let run = falcon_terminal_run("sleep 30".to_string()).expect("spawn sleep");
+        let run = approved_run("sleep 30").expect("spawn sleep");
         std::thread::sleep(Duration::from_millis(200));
         falcon_terminal_kill(run.run_id.clone()).expect("kill sleep");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut out = falcon_terminal_output(run.run_id.clone(), 0);
+        let mut out = falcon_terminal_output(run.run_id.clone(), 0).expect("output");
         while !out.done && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
-            out = falcon_terminal_output(run.run_id.clone(), 0);
+            out = falcon_terminal_output(run.run_id.clone(), 0).expect("output");
         }
         assert!(out.done, "killed run was not marked done");
         assert_eq!(out.exit_code, None);
@@ -659,6 +950,131 @@ mod tests {
         let entry = history.iter().find(|e| e.run_id == run.run_id);
         assert!(entry.is_some(), "killed run missing from history");
         assert!(entry.unwrap().killed);
+        session::set_current_account(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_is_bound_single_use_and_expires() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        // Happy path, then reuse of the spent token fails.
+        let token = issue_approval_at("echo bound", "alice", now, ttl).unwrap();
+        assert!(consume_approval_at(&token, "echo bound", "alice", now).is_ok());
+        assert!(consume_approval_at(&token, "echo bound", "alice", now).is_err());
+        // Wrong command: rejected, and the token is spent anyway.
+        let token = issue_approval_at("echo one", "alice", now, ttl).unwrap();
+        assert!(consume_approval_at(&token, "echo two", "alice", now).is_err());
+        assert!(consume_approval_at(&token, "echo one", "alice", now).is_err());
+        // Wrong account.
+        let token = issue_approval_at("echo acct", "alice", now, ttl).unwrap();
+        assert!(consume_approval_at(&token, "echo acct", "bob", now).is_err());
+        // Expired.
+        let token = issue_approval_at("echo old", "alice", now, ttl).unwrap();
+        let later = now + Duration::from_secs(61);
+        assert!(consume_approval_at(&token, "echo old", "alice", later).is_err());
+        // Never issued.
+        assert!(consume_approval_at("deadbeef", "echo x", "alice", now).is_err());
+    }
+
+    #[test]
+    fn run_without_approval_and_auto_run_gate() {
+        let _guard = test_lock();
+        let _session = session::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        session::set_current_account(Some("test".to_string()));
+        let dir = temp_history_dir("gate");
+        let _history = HistoryDirGuard::new(&dir);
+        // No token, no run. A made-up token, no run.
+        assert!(falcon_terminal_run("echo nope".to_string(), String::new()).is_err());
+        assert!(falcon_terminal_run("echo nope".to_string(), "f".repeat(32)).is_err());
+        // Auto-run token refused while the backend opt-in is off,
+        // even though the caller asks nicely.
+        let _ = falcon_terminal_set_auto_run(false);
+        assert!(falcon_terminal_approve("echo auto".to_string(), true).is_err());
+        // Opt in: safe command gets a token, destructive never does.
+        assert_eq!(falcon_terminal_set_auto_run(true).unwrap(), true);
+        let token = falcon_terminal_approve("echo auto".to_string(), true).unwrap();
+        let run = falcon_terminal_run("echo auto".to_string(), token).expect("auto run");
+        assert!(wait_done(&run.run_id).done);
+        assert!(falcon_terminal_approve("rm -rf /".to_string(), true).is_err());
+        // Opt back out: auto tokens stop again. Manual still works.
+        assert_eq!(falcon_terminal_set_auto_run(false).unwrap(), false);
+        assert!(falcon_terminal_approve("echo auto".to_string(), true).is_err());
+        assert!(falcon_terminal_approve("echo manual".to_string(), false).is_ok());
+        session::set_current_account(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retention_evicts_oldest_finished_only() {
+        let finished: Vec<(String, u64)> = (0..60).map(|i| (format!("run{i}"), i)).collect();
+        let evict = runs_to_evict(&finished, MAX_RETAINED_FINISHED_RUNS);
+        assert_eq!(evict.len(), 10);
+        assert_eq!(evict.first().map(|s| s.as_str()), Some("run0"));
+        assert_eq!(evict.last().map(|s| s.as_str()), Some("run9"));
+        // At or under the bound nothing is evicted, any order.
+        assert!(runs_to_evict(&finished[..50], 50).is_empty());
+        let shuffled: Vec<(String, u64)> = vec![
+            ("b".to_string(), 7),
+            ("a".to_string(), 3),
+            ("c".to_string(), 9),
+        ];
+        assert_eq!(runs_to_evict(&shuffled, 2), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn run_timeout_kills_the_command() {
+        let _guard = test_lock();
+        let _session = session::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        session::set_current_account(Some("test".to_string()));
+        let dir = temp_history_dir("timeout");
+        let _history = HistoryDirGuard::new(&dir);
+        std::env::set_var("FALCON_TERMINAL_TIMEOUT_SECS", "1");
+        let run = approved_run("sleep 30").expect("spawn sleep");
+        std::env::remove_var("FALCON_TERMINAL_TIMEOUT_SECS");
+        let out = wait_done(&run.run_id);
+        assert!(out.done, "timed out run was not marked done");
+        assert_eq!(out.exit_code, None);
+        assert!(out.lines.iter().any(|l| l.text.contains("timed out")));
+        session::set_current_account(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_reaches_grandchildren() {
+        let _guard = test_lock();
+        let _session = session::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        session::set_current_account(Some("test".to_string()));
+        let dir = temp_history_dir("grandchild");
+        let _history = HistoryDirGuard::new(&dir);
+        let run = approved_run("sleep 30 & echo grandchild:$!; wait").expect("spawn");
+        // Wait for the grandchild pid line.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut pid: Option<u32> = None;
+        while pid.is_none() && std::time::Instant::now() < deadline {
+            let out = falcon_terminal_output(run.run_id.clone(), 0).expect("output");
+            for line in &out.lines {
+                if let Some(rest) = line.text.strip_prefix("grandchild:") {
+                    pid = rest.trim().parse().ok();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pid = pid.expect("grandchild pid line");
+        assert!(PathBuf::from(format!("/proc/{pid}")).exists());
+        falcon_terminal_kill(run.run_id.clone()).expect("kill");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while PathBuf::from(format!("/proc/{pid}")).exists() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "grandchild {pid} survived the kill"
+        );
+        assert!(wait_done(&run.run_id).done);
+        session::set_current_account(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
