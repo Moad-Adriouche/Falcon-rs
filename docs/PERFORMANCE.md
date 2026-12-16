@@ -309,3 +309,85 @@ the model: 0.2 tok/s on a loaded VM, back to 18.0 prompt tok/s
 once the load cleared. Do not quote those runs as benchmarks;
 re-run `falcon bench` on a quiet VM (or the ThinkPad) for a
 real number.
+
+## KV prefix reuse: observability and retention (v0.0.9)
+
+The backend has reused the KV prefix across generations on a
+loaded model for a while (only the prompt suffix past the
+shared prefix is decoded), but the reuse was visible only in
+a debug log line. It is now measured where the other
+generation numbers are:
+
+- Per generation, the non-streaming response body carries a
+  `timings` object next to `usage`: total and
+  time-to-first-token milliseconds, the backend prompt eval
+  and token eval milliseconds, `prompt_tokens_evaluated`
+  (the suffix the backend actually decoded),
+  `kv_reused_tokens` and `kv_reuse_fraction`. Unknown
+  values are null, never zero: a backend that reports no
+  timings leaves reuse unknown, which is not the same as
+  no reuse.
+- `GET /metrics` carries process totals:
+  `kv_measured_generations`, `kv_reuse_generations`,
+  `kv_reused_tokens`, `kv_prompt_tokens` and
+  `kv_reuse_fraction` (null until one generation is
+  measured). The fraction is over measured generations
+  only, so unmeasured work cannot dilute it as a fake miss.
+
+The reuse number is derived, not estimated: the full prompt
+count the backend tokenized minus the prompt tokens it
+evaluated (llama.cpp `n_p_eval`). With prefix reuse the
+backend decodes only the suffix, so the difference is the
+reused prefix. An evaluated count of zero, or one above
+the full prompt, is treated as unknown rather than clamped.
+One llama.cpp detail keeps the common chat case exact: when
+the prompt matches the cache except for the last token,
+which is always re-decoded, that one-token suffix is
+counted as token eval and `n_p_eval` reports its floor of
+1, so the difference still equals the reused prefix.
+
+Two-turn check, to run on a quiet VM or the ThinkPad before
+quoting a magnitude: load the 0.5B model, send the same
+long chat prompt twice (or a second turn that extends the
+first), and compare `timings.prompt_tokens_evaluated`,
+`timings.kv_reused_tokens` and `timings.prompt_eval_ms`
+between the two responses, then read the `/metrics` totals.
+The first turn should report zero reuse, the second should
+report most of the shared prefix reused and a prompt eval
+for the suffix only. No such run is recorded here yet, so
+no reuse magnitude is claimed in this file.
+
+### Retention decision
+
+Decision: the safe default is to clear the KV prefix when
+the account or the model identity behind a request
+changes, and to keep it only within one identity on one
+loaded model. What is true today, stated plainly:
+
+- Each loaded model has its own context and prefix. A
+  different resident model never reuses another model's
+  prefix, and unloading a model drops its context and
+  prefix with it, so a reload starts clean.
+- The same loaded model keeps its prefix across requests,
+  missions and API keys, because no account or mission
+  identity is threaded from the API into the backend
+  generation request today. Reuse only hits when the next
+  prompt starts with the exact cached tokens, so cached
+  content is never returned to a different caller; the
+  exposure is a timing side channel (a faster prompt eval
+  reveals a shared prefix), which matters once screen
+  control frames share a model with chat.
+- Clearing on account or mission switch is therefore not
+  implemented yet. It needs identity threaded through the
+  generation request and a clear call in the backend when
+  the identity changes. Until that lands, the mitigation
+  is operational: unload the model to drop its prefix.
+
+Delegated chat streaming also changed in v0.0.9: the
+primary answer now streams token by token through a
+holdback filter that suppresses delegate markup, instead
+of arriving as one buffered chunk after the specialist
+finishes. Time to first answer token for a delegated reply
+is now the first primary piece that is provably not
+delegate markup, not the end of the whole tree. No timing
+run for that is recorded here yet either.

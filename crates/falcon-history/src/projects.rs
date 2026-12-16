@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use falcon_core::{FalconError, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::file_lock::atomic_write_bytes;
 use crate::now_unix;
 use crate::store::ConversationStore;
 
@@ -43,6 +44,23 @@ pub fn validate_project_name(name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Turn free-form user input ("My Project!") into a valid
+/// project name ("my-project"), or `None` when nothing usable
+/// remains. Callers show the slug back before creating, so the
+/// stored name is never a surprise.
+pub fn slugify_project_name(input: &str) -> Option<String> {
+    let mut slug = String::new();
+    for c in input.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() { None } else { Some(slug) }
 }
 
 /// The project store, rooted at `<data dir>/projects/`.
@@ -93,13 +111,11 @@ impl ProjectStore {
         let text = serde_json::to_string_pretty(&project)
             .map_err(|e| FalconError::Internal(format!("failed to render project JSON: {e}")))?;
         // Best effort cleanup: a failed write must not leave a
-        // half-created project behind.
-        if let Err(e) = fs::write(&path, text) {
+        // half-created project behind. The write itself is
+        // atomic, like conversation saves.
+        if let Err(e) = atomic_write_bytes(&path, text.as_bytes()) {
             fs::remove_dir_all(&dir).ok();
-            return Err(FalconError::Io {
-                path: Some(path),
-                source: e,
-            });
+            return Err(e);
         }
         Ok(project)
     }
@@ -174,6 +190,16 @@ impl ProjectStore {
     /// `delete_cascade` for the full removal.
     pub fn delete(&self, name: &str) -> Result<bool> {
         let dir = self.project_dir(name)?;
+        // A symlinked project dir points outside the store;
+        // removing through it could delete someone else's tree.
+        if fs::symlink_metadata(&dir)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(FalconError::Internal(format!(
+                "project '{name}' is a symbolic link; refusing to delete through it"
+            )));
+        }
         match fs::remove_dir_all(&dir) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -201,6 +227,27 @@ impl ProjectStore {
         }
         let existed = self.delete(name)?;
         Ok((existed, removed))
+    }
+
+    /// Remove a project but keep its conversations, unassigning
+    /// them first so none points at a project that is gone.
+    /// Returns `(existed, conversations_kept)`. Conversations
+    /// naming an already-missing project are unassigned too,
+    /// so this also cleans up orphans.
+    pub fn delete_keep_conversations(
+        &self,
+        name: &str,
+        conversations: &ConversationStore,
+    ) -> Result<(bool, usize)> {
+        validate_project_name(name)?;
+        let convs = conversations.list_by_project(name)?;
+        let mut kept = 0;
+        for conv in &convs {
+            conversations.set_project(&conv.id, None, false)?;
+            kept += 1;
+        }
+        let existed = self.delete(name)?;
+        Ok((existed, kept))
     }
 }
 
@@ -338,6 +385,47 @@ mod tests {
         assert!(!existed);
         assert_eq!(removed, 0);
         assert!(convs.get(&conv.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn slugify_makes_valid_names() {
+        assert_eq!(
+            slugify_project_name("My Project!").as_deref(),
+            Some("my-project")
+        );
+        assert_eq!(
+            slugify_project_name("  falcon_rs 2 ").as_deref(),
+            Some("falcon_rs-2")
+        );
+        assert_eq!(slugify_project_name("!!!"), None);
+        assert_eq!(slugify_project_name(""), None);
+        for input in ["My Project!", "a/b", "..\\x", "UPPER_case"] {
+            let slug = slugify_project_name(input).unwrap();
+            validate_project_name(&slug).unwrap();
+        }
+    }
+
+    #[test]
+    fn delete_keep_conversations_unassigns_them() {
+        let (_dir, projects, convs) = stores();
+        projects.create("alpha", None).unwrap();
+        let in_alpha = convs
+            .create_with_project("qwen", "in alpha", Some("alpha"))
+            .unwrap();
+        let orphan = convs
+            .create_with_project("qwen", "orphan", Some("ghost"))
+            .unwrap();
+        let (existed, kept) = projects.delete_keep_conversations("alpha", &convs).unwrap();
+        assert!(existed);
+        assert_eq!(kept, 1);
+        assert!(projects.get("alpha").unwrap().is_none());
+        let back = convs.get(&in_alpha.id).unwrap().unwrap();
+        assert!(back.project.is_none());
+        // Orphans naming a missing project are cleaned too.
+        let (existed, kept) = projects.delete_keep_conversations("ghost", &convs).unwrap();
+        assert!(!existed);
+        assert_eq!(kept, 1);
+        assert!(convs.get(&orphan.id).unwrap().unwrap().project.is_none());
     }
 
     #[test]

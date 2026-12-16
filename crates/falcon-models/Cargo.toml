@@ -13,6 +13,7 @@ falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }
 falcon-memory = { path = "../falcon-memory", version = "0.1.0" }
 gguf-rs-lib = "=0.3.9"
 serde = { version = "1.0", features = ["derive"] }
+sysinfo.workspace = true
 toml = "0.9"
 tracing.workspace = true
 ureq.workspace = true

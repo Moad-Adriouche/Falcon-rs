@@ -46,7 +46,7 @@ Portability warning from the llama.cpp build guides: a native CPU build may use 
 | Crate | What it does | Verdict |
 |---|---|---|
 | **`sysinfo`** | Cross-platform system info: total/used/free RAM + swap, CPU count/usage, processes, disks. | **Adopt (Phase 2).** v0.39.6 (2026-07-09); MSRV 1.95; 264 releases. Caveats: values are delta-based - keep one `System` instance and call `refresh_*` before reading; CPU usage needs two measurements separated by `MINIMUM_CPU_UPDATE_INTERVAL`. Does **not** do CPUID feature flags or GPU/VRAM. |
-| **`raw-cpuid`** | Direct CPUID parsing: vendor, brand string, feature flags (SSE/AVX/AVX2/FMA…), cache info. | **Adopt (Phase 2), behind a std fallback.** Primary feature check should be `std::is_x86_feature_detected!` (no dependency, always correct for the running CPU); `raw-cpuid` adds brand/cache detail. Verify exact version at `cargo add` time - search returned usage, not a version number. |
+| **`raw-cpuid`** | Direct CPUID parsing: vendor, brand string, feature flags (SSE/AVX/AVX2/FMA…), cache info. | **Adopt (Phase 2), behind a std fallback.** Primary feature check should be `std::is_x86_feature_detected!` (no dependency, always correct for the running CPU); `raw-cpuid` adds brand/cache detail. Verify exact version at `cargo add` time - search returned usage, not a version number. Since v0.0.9 the dependency is target-gated to `cfg(target_arch = "x86_64")` in `crates/falcon-hardware/Cargo.toml`, matching its only use in `cpu.rs`, so aarch64 builds do not compile it. |
 | `std` (`is_x86_feature_detected!`, `std::thread::available_parallelism`) | Runtime CPU-feature detection, logical core count. | **Use as the baseline.** Zero-dependency, no MSRV concern on stable 1.100. |
 | GPU discovery | No single Rust crate covers this well. | **Hand-roll thin detection in `falcon-hardware` (Phase 2):** parse `/sys/class/drm/` + PCI IDs on Linux, `lspci`-style data where available; Vulkan device enumeration later (Phase 10) via the backend, not the detector. Distinguish dedicated vs shared memory explicitly; report `None` when unknown rather than inventing a number. Do not depend on `nvidia-smi` (absent here, NVIDIA-only anyway). |
 
@@ -105,3 +105,43 @@ Note: GGUF metadata is **not** a substitute for backend-reported capability. Arc
 3. `cargo audit` / `cargo deny` (or equivalent) from Phase 1; run before every phase report. Phase 12 ran `cargo audit` 0.23.0: no vulnerabilities, one yanked warning (`pin-project-lite` 0.2.18, transitive via tokio; the update was tried and reverted, see `docs/PHASE_12_REPORT.md`). Phase 12 also ran `cargo deny` 0.22.3 (bans/licenses/sources ok, policy in `deny.toml`); advisories under deny were not run, they are covered by the audit.
 4. Every new dependency gets a one-line justification in the phase report that introduced it.
 5. No dependency is added "for later". If a phase doesn't use it, it doesn't enter the tree in that phase.
+
+## 9. Paths and OS random bytes (v0.0.9 decision: no new dependency)
+
+Per-OS user paths and OS random bytes are hand-rolled in
+`crates/falcon-core/src/paths.rs`, with no `dirs`,
+`directories`, `getrandom` or `rand` dependency added.
+Neither falcon-core nor falcon-api had a random-number
+dependency to reuse (checked in their `Cargo.toml` files and
+the workspace table in the v0.0.9 portability round), and
+the surface needed is small enough that a dependency would
+cost more than it saves on floor-tier build time:
+
+- Paths are environment variables only: XDG bases on Linux,
+  `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` on Windows,
+  `HOME` plus `Library/Application Support` on macOS. The
+  layout rules, including the Linux byte-identical default
+  and the Windows data-local/config-roaming split, are
+  FALCON's own decisions and are pinned by fixture-env unit
+  tests in `paths.rs`; a paths crate would still need those
+  decisions made and tested here.
+- Random bytes are one OS call per platform:
+  `/dev/urandom` read-exact on Unix, `BCryptGenRandom` with
+  `BCRYPT_USE_SYSTEM_PREFERRED_RNG` on Windows, linked
+  against the system bcrypt library through a single
+  `extern "system"` declaration. That is the documented
+  system RNG entry point, the same source the `getrandom`
+  crate wraps on Windows. There is deliberately no fallback
+  to time, pid or a userspace PRNG: these bytes become admin
+  tokens and API key secrets, so a platform with no wired
+  source returns an error.
+
+Revisit only if a platform appears where the OS source
+needs real provider setup (for example a target without
+`/dev/urandom` and without a one-call system RNG), or if
+path resolution grows shell-folder queries beyond
+environment variables (known-folder APIs, sandboxed
+containers). At that point evaluate `getrandom` for bytes
+and the platform known-folder API for paths, verify the
+crate on crates.io and its MSRV first, and record the
+change here.

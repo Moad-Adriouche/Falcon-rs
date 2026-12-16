@@ -18,7 +18,11 @@ use std::time::{Duration, Instant};
 pub struct BackendTimings {
     /// Time the backend spent evaluating the prompt, milliseconds.
     pub prompt_eval_ms: f64,
-    /// Prompt tokens the backend evaluated.
+    /// Prompt tokens the backend evaluated. With KV prefix
+    /// reuse this is only the suffix past the shared prefix,
+    /// not the full prompt; the full count is
+    /// `GenerationTiming::prompt_tokens`, and the difference
+    /// is the reuse (see `GenerationTiming::kv_reused_tokens`).
     pub prompt_tokens: u32,
     /// Time the backend spent evaluating generated tokens,
     /// milliseconds.
@@ -90,6 +94,53 @@ impl GenerationTiming {
             return None;
         }
         Some(f64::from(self.tokens_generated) / gen_time.as_secs_f64())
+    }
+
+    /// Prompt tokens served from the KV prefix cache instead of
+    /// being decoded again, when both counts needed to know it
+    /// were reported. `None` means unknown, never guessed.
+    ///
+    /// The derivation: `prompt_tokens` is the full prompt the
+    /// backend tokenized, and `backend.prompt_tokens` is how
+    /// many prompt tokens it actually evaluated (llama.cpp's
+    /// `n_p_eval`). With KV prefix reuse the backend decodes
+    /// only the suffix past the shared prefix, so the
+    /// difference is exactly the reused prefix. Two guards
+    /// keep the number honest. An evaluated count of zero is
+    /// unknown, not "everything was reused": a backend that
+    /// reports no prompt evaluation has told us nothing. An
+    /// evaluated count above the full prompt is inconsistent
+    /// (a counter leak across generations would look like
+    /// that), so it is unknown too, never a negative reuse
+    /// clamped to zero. A backend with no prefix cache
+    /// evaluates the whole prompt and reports a reuse of
+    /// zero, which is a measured zero, not an unknown.
+    ///
+    /// One llama.cpp detail makes the suffix case exact: a
+    /// one-token suffix (the prompt matched the cache except
+    /// for the last token, which is always re-decoded) is
+    /// counted as token eval, not prompt eval, and
+    /// `n_p_eval` is then reported as its floor of 1, which
+    /// is the suffix length. So the difference still equals
+    /// the reused prefix.
+    pub fn kv_reused_tokens(&self) -> Option<u32> {
+        let prompt = self.prompt_tokens?;
+        let evaluated = self.backend?.prompt_tokens;
+        if evaluated == 0 || evaluated > prompt {
+            return None;
+        }
+        Some(prompt - evaluated)
+    }
+
+    /// Reused share of the prompt, 0.0 to 1.0. `None` when
+    /// the reuse is unknown or the prompt was empty.
+    pub fn kv_reuse_fraction(&self) -> Option<f64> {
+        let prompt = self.prompt_tokens?;
+        if prompt == 0 {
+            return None;
+        }
+        self.kv_reused_tokens()
+            .map(|reused| f64::from(reused) / f64::from(prompt))
     }
 
     /// Prompt processing speed, tokens per second, from the prompt
@@ -196,6 +247,51 @@ mod tests {
             ..Default::default()
         };
         assert!((timing.falcon_overhead_fraction() - 0.005).abs() < 1e-9);
+    }
+
+    fn timing_with(prompt: Option<u32>, evaluated: Option<u32>) -> GenerationTiming {
+        GenerationTiming {
+            prompt_tokens: prompt,
+            backend: evaluated.map(|prompt_tokens| BackendTimings {
+                prompt_tokens,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn kv_reuse_is_the_prompt_minus_the_evaluated_suffix() {
+        // Full prompt 100, only the 25-token suffix decoded:
+        // 75 tokens came from the prefix cache.
+        let timing = timing_with(Some(100), Some(25));
+        assert_eq!(timing.kv_reused_tokens(), Some(75));
+        assert_eq!(timing.kv_reuse_fraction(), Some(0.75));
+        // No reuse: the whole prompt was evaluated. That is a
+        // measured zero, not an unknown.
+        let timing = timing_with(Some(100), Some(100));
+        assert_eq!(timing.kv_reused_tokens(), Some(0));
+        assert_eq!(timing.kv_reuse_fraction(), Some(0.0));
+        // The one-token suffix case: the prompt matched the
+        // cache except for the re-decoded last token, and
+        // llama.cpp reports n_p_eval at its floor of 1.
+        let timing = timing_with(Some(100), Some(1));
+        assert_eq!(timing.kv_reused_tokens(), Some(99));
+    }
+
+    #[test]
+    fn kv_reuse_is_unknown_without_both_counts() {
+        // No backend timings at all.
+        assert_eq!(timing_with(Some(100), None).kv_reused_tokens(), None);
+        // No full prompt count.
+        assert_eq!(timing_with(None, Some(25)).kv_reused_tokens(), None);
+        // An evaluated count of zero says nothing; it must not
+        // read as full reuse.
+        assert_eq!(timing_with(Some(100), Some(0)).kv_reused_tokens(), None);
+        // Evaluated above the full prompt is inconsistent
+        // data, unknown rather than clamped.
+        assert_eq!(timing_with(Some(100), Some(101)).kv_reused_tokens(), None);
+        assert_eq!(timing_with(Some(0), Some(0)).kv_reuse_fraction(), None);
     }
 
     #[test]

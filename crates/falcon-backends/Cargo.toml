@@ -9,6 +9,11 @@ description = "FALCON.rs inference backends: trait, registry, selector"
 [dependencies]
 falcon-core = { path = "../falcon-core", version = "0.1.0" }
 falcon-hardware = { path = "../falcon-hardware", version = "0.1.0" }
+# Estimator arithmetic only: the adaptive micro-batch cap and
+# floor-tier compute budget the context is created with, priced
+# by the same code the planner reserves with, plus the peak-RSS
+# hook. No cycle: falcon-memory depends on core and hardware.
+falcon-memory = { path = "../falcon-memory", version = "0.1.0" }
 # CPU-only by default. Pinned exact, per the Phase 4 spike. The
 # `vulkan` feature builds llama.cpp with GGML_VULKAN; it needs a
 # Vulkan SDK at build time (headers, SPIRV-Headers, glslc).

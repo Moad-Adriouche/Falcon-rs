@@ -1,6 +1,6 @@
 //! Draining a generation stream into text.
 
-use falcon_backends::GenerationStream;
+use falcon_backends::{ContextSettingsMismatch, GenerationStream};
 use falcon_core::Result;
 use falcon_telemetry::GenerationTiming;
 
@@ -15,6 +15,9 @@ pub struct GeneratedText {
     /// tokenization. `None` when the backend reports none: the
     /// count is unknown, never guessed.
     pub prompt_tokens: Option<u32>,
+    /// Context settings the request asked for that the reused
+    /// context did not have. Empty means it ran as asked.
+    pub context_settings_mismatches: Vec<ContextSettingsMismatch>,
     /// False when the stream ended without a `Finished` event, e.g.
     /// the backend failed mid-generation. The text is still whatever
     /// arrived before that.

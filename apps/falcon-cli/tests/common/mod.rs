@@ -44,9 +44,15 @@ pub fn falcon() -> Command {
 pub fn falcon_with_home() -> (Command, PathBuf) {
     let home = scratch_home();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_falcon"));
+    // XDG and FALCON_DATA_DIR are removed, not pointed at the
+    // scratch HOME: tests that override HOME seed data under
+    // that HOME, and a stale XDG base would send the binary
+    // back to the scratch dir instead.
     cmd.env("HOME", &home)
-        .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_CACHE_HOME", home.join(".cache"));
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("FALCON_DATA_DIR")
+        .env_remove("FALCON_GUI_DATA_DIR");
     (cmd, home)
 }

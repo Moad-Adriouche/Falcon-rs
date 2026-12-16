@@ -8,10 +8,17 @@ description = "FALCON.rs hardware detection: CPU, memory, and GPU discovery (no 
 
 [dependencies]
 falcon-core = { path = "../falcon-core", version = "0.1.0" }
-raw-cpuid.workspace = true
 serde.workspace = true
 sysinfo.workspace = true
 tracing.workspace = true
+
+# raw-cpuid is only used under #[cfg(target_arch = "x86_64")]
+# in cpu.rs (vendor/brand string). Gating the dependency the
+# same way keeps ARM and other builds from compiling a crate
+# they cannot use, and removes the unused-dependency warning
+# the platform audit recorded on aarch64.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+raw-cpuid.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

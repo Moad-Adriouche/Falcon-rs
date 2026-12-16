@@ -107,6 +107,9 @@ mod tests {
                 gpu_layers: None,
                 gpu_offload_fraction: None,
                 kv_bytes_per_token: None,
+                cache_type_k: None,
+                cache_type_v: None,
+                compute_budget_bytes: None,
             },
         );
         w.id = WorkloadId(match name {
