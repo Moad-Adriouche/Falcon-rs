@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FALCON
+GenericName=Local AI model runner
+Comment=Run GGUF language models locally on your own machine
+Exec=falcon-gui
+Icon=rs.falcon.desktop
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=FALCON

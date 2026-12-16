@@ -22,7 +22,7 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev \
   libayatana-appindicator3-dev librsvg2-dev patchelf
 ```
 
-## Installable bundles (.deb and .AppImage)
+## Installable bundles (.deb, .rpm, pacman, .AppImage, Flatpak)
 
 ```sh
 cd src-tauri
@@ -35,9 +35,13 @@ it builds the bundle icons from `assets/brand/svg/falcon-glass-dark.svg`
 with `cargo tauri icon` and the 10 runtime window-icon renders from
 the SVGs with rsvg-convert.
 
-Bundles land in `src-tauri/target/release/bundle/`: `deb/` and
-`appimage/`. Only these two formats are built for v0.0.3; .exe, .app,
-.rpm, .arch, and .hap are later rounds.
+Bundles land in `src-tauri/target/release/bundle/`: `deb/`, `rpm/`,
+`pacman/` (a tarball with PKGBUILD and .SRCINFO for the AUR), and
+`appimage/`. A Flatpak manifest lives in `packaging/flatpak/`.
+`packaging/README.md` is the packaging reference: dependency names
+per distro, the Flatpak sandbox decisions, and what is not verified
+yet on Fedora, Arch, and in the sandbox. .exe, .app, and .hap are
+later rounds.
 
 ### Packaging notes (v0.0.3)
 
@@ -68,13 +72,14 @@ bigger packed-size saving. Tauri has no hook between AppDir creation and
 packing, so the order is build first, then slim and repack:
 
 ```sh
-cd src-tauri
-umask 0022 && APPIMAGE_EXTRACT_AND_RUN=1 cargo tauri build --bundles appimage
-cd ..
-scripts/slim-appimage.sh --check src-tauri/target/release/bundle/appimage/FALCON.AppDir
-scripts/slim-appimage.sh src-tauri/target/release/bundle/appimage/FALCON.AppDir \
-  --repack src-tauri/target/release/bundle/appimage/FALCON_0.0.3_amd64.AppImage
+scripts/build-appimage.sh
 ```
+
+That one script builds, slims, repacks, and fails if the AppImage
+is over the size ceiling (88 MiB by default). `--skip-build` slims
+and asserts an existing bundle, `--check-only` only asserts the
+size. The manual steps it replaced were build, then
+`slim-appimage.sh --check`, then `slim-appimage.sh --repack`.
 
 GStreamer stays. The GUI plays no audio or video and
 `bundle.linux.appimage.bundleMediaFramework` is false, so no media
@@ -94,7 +99,7 @@ drop them while a shipped binary needs them.
   documented adaptations below is what guarantees nothing is forgotten.
 - `src-tauri/tauri.conf.json` points at `../frontend/dist` and opens a
   1440x900 window. No frontend build step. Bundle targets are
-  `["deb", "appimage"]` only.
+  `["deb", "rpm", "pacman", "appimage"]`; see `packaging/README.md`.
 - `src-tauri/src/main.rs` is a thin entry point.
   `src-tauri/src/lib.rs` holds the Tauri setup.
   `src-tauri/src/commands.rs` holds the Tauri commands.

@@ -1,0 +1,94 @@
+# FALCON desktop GUI as a Flatpak. Local build only for now:
+# nothing here is submitted to Flathub, and the manifest wraps a
+# release binary built outside the sandbox instead of compiling
+# from source. See README.md in this directory for the sandbox
+# decisions and the honest limits before building.
+#
+# Build (needs flatpak-builder and the GNOME runtime):
+#   cargo build --release            (in src-tauri, first)
+#   flatpak-builder --user --install --force-clean build-dir \
+#     packaging/flatpak/rs.falcon.desktop.yml
+#
+# The GNOME runtime is what provides WebKitGTK 4.1 and GTK 3, the
+# two libraries the GUI binary links. Bump runtime-version when
+# the runtime reaches end of life; 48 is the version this manifest
+# was written against and it has not been run yet.
+
+app-id: rs.falcon.desktop
+runtime: org.gnome.Platform
+runtime-version: "48"
+sdk: org.gnome.Sdk
+command: falcon-gui
+
+finish-args:
+  # Display. Wayland first, X11 as fallback for older sessions.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # GPU access for WebKit compositing and the glass effects.
+  # Weak GPUs still work: WebKit falls back to software rendering.
+  - --device=dri
+  # The backend is falcon serve on 127.0.0.1:8080 on the host.
+  # Sharing the network namespace is how the sandboxed GUI reaches
+  # it. This also gives the app general network access, which it
+  # does not use itself: model downloads happen in the host
+  # backend, never in the GUI. There is no narrower Flatpak
+  # permission for localhost only.
+  - --share=network
+  # One shared data directory with the host CLI: model registry,
+  # downloaded models, accounts, vault, conversations. The GUI
+  # resolves it as $HOME/.local/share/falcon, so grant exactly
+  # that path instead of the whole home directory. Everything
+  # else in home stays invisible to the sandbox.
+  - --filesystem=~/.local/share/falcon:create
+  # Lets the GUI detect the sandbox and refuse terminal control
+  # inside it (see README.md).
+  - --env=FALCON_FLATPAK=1
+  # Screen and mouse control (planned) goes through
+  # xdg-desktop-portal, which is the sanctioned path inside a
+  # sandbox and needs no extra permission here. Do not add
+  # --talk-name for the portal: portal access is mediated by
+  # flatpak itself, and a talk-name grant would bypass that.
+
+modules:
+  - name: falcon-gui
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 falcon-gui /app/bin/falcon-gui
+      - install -Dm644 rs.falcon.desktop.desktop
+          /app/share/applications/rs.falcon.desktop.desktop
+      - install -Dm644 rs.falcon.desktop.metainfo.xml
+          /app/share/metainfo/rs.falcon.desktop.metainfo.xml
+      - install -Dm644 icon.png
+          /app/share/icons/hicolor/512x512/apps/rs.falcon.desktop.png
+      # Brand resources the GUI loads at runtime (icon picker).
+      # The deb/rpm/pacman bundles put them under
+      # /usr/lib/FALCON/resources; here they land in /app/share.
+      # Whether the binary finds them from this location is
+      # unverified until the Flatpak is actually run.
+      - mkdir -p /app/share/falcon/resources
+      - cp -r brand-svg brand-png /app/share/falcon/resources/
+      - install -Dm644 LICENSE /app/share/licenses/rs.falcon.desktop/LICENSE
+    sources:
+      # Prebuilt release binary. A Flathub build would compile
+      # from source with vendored cargo dependencies instead;
+      # that is a later, approval-gated step.
+      - type: file
+        path: ../../src-tauri/target/release/falcon-gui
+        dest-filename: falcon-gui
+      - type: file
+        path: rs.falcon.desktop.desktop
+      - type: file
+        path: rs.falcon.desktop.metainfo.xml
+      - type: file
+        path: ../../src-tauri/icons/icon.png
+        dest-filename: icon.png
+      - type: dir
+        path: ../../src-tauri/resources/brand-svg
+        dest: brand-svg
+      - type: dir
+        path: ../../src-tauri/resources/brand-png
+        dest: brand-png
+      - type: file
+        path: ../../LICENSE
+        dest-filename: LICENSE

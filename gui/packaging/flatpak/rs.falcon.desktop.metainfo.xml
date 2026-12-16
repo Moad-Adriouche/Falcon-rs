@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>rs.falcon.desktop</id>
+  <name>FALCON</name>
+  <summary>Local AI model runner</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <!-- Custom license, not an SPDX identifier. The full text ships
+       in the package at share/licenses/rs.falcon.desktop/LICENSE. -->
+  <project_license>LicenseRef-FALCON-Community-1.0</project_license>
+  <description>
+    <p>
+      FALCON runs GGUF language models locally on your own machine.
+      No account with a cloud provider, no model traffic leaving the
+      computer. The desktop app is a shell around the falcon command
+      line backend, which it connects to on localhost.
+    </p>
+    <p>
+      The Flatpak build shares one data directory with the host
+      installation, ~/.local/share/falcon, so models, accounts and
+      conversations are the same inside and outside the sandbox.
+      Terminal control is not available in the Flatpak build: a
+      sandboxed shell is not your host shell. See the packaging
+      README for the full list of sandbox decisions.
+    </p>
+  </description>
+  <launchable type="desktop-id">rs.falcon.desktop.desktop</launchable>
+  <categories>
+    <category>Development</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <!-- No homepage or screenshot URLs yet: the public site and repo
+       are not final. Add them here before any store submission,
+       do not invent placeholder URLs. -->
+</component>
