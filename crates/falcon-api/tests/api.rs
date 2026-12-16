@@ -16,6 +16,7 @@ use falcon_backends::{
     GenerationStream, InferenceBackend, MockBackend, ModelFormat, ModelHandle, ModelSpec,
 };
 use falcon_core::config::FalconConfig;
+use falcon_core::locking::LockRecover;
 use falcon_core::{FalconError, Result};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -81,8 +82,11 @@ async fn call_raw(
     (status, value)
 }
 
-fn auth() -> [(&'static str, &'static str); 1] {
-    [("authorization", "Bearer test-admin-token-for-phase-9")]
+fn auth() -> [(&'static str, &'static str); 2] {
+    [
+        ("authorization", "Bearer test-admin-token-for-phase-9"),
+        ("content-type", "application/json"),
+    ]
 }
 
 /// A backend that emits fixed tokens, so streaming behaviour can
@@ -423,7 +427,10 @@ async fn load_needs_the_admin_token() {
         router(rt.clone()),
         Method::POST,
         "/models/load",
-        &[("authorization", "Bearer wrong-token")],
+        &[
+            ("authorization", "Bearer wrong-token"),
+            ("content-type", "application/json"),
+        ],
         r#"{"model":"alpha"}"#,
     )
     .await;
@@ -794,7 +801,7 @@ async fn unload_round_trip() {
 }
 
 #[tokio::test]
-async fn concurrent_clients_get_200_or_409_never_500() {
+async fn concurrent_plain_clients_queue_and_all_succeed() {
     let (router, _dir) = loaded_router().await;
     let mut tasks = Vec::new();
     for _ in 0..5 {
@@ -812,16 +819,13 @@ async fn concurrent_clients_get_200_or_409_never_500() {
             resp.status()
         }));
     }
-    let mut saw_ok = false;
+    // Plain work queues within its bound instead of taking
+    // an immediate 409 for a busy model, so every client is
+    // served in turn. None of them may fail with a 500.
     for task in tasks {
         let status = task.await.unwrap();
-        assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(status == StatusCode::OK || status == StatusCode::CONFLICT);
-        if status == StatusCode::OK {
-            saw_ok = true;
-        }
+        assert_eq!(status, StatusCode::OK);
     }
-    assert!(saw_ok);
 }
 
 #[tokio::test]
@@ -1628,11 +1632,40 @@ async fn common_openai_fields_and_seed_min_p_are_accepted() {
                "messages": [{"role": "user", "content": "hi", "name": "bob"}],
                "max_tokens": 2, "seed": 42, "min_p": 0.05,
                "presence_penalty": 0.5, "frequency_penalty": -0.5,
-               "logprobs": true, "top_logprobs": 3, "n": 1,
+               "n": 1,
                "user": "u-1", "parallel_tool_calls": false}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // logprobs are refused, not silently dropped: no logprob
+    // data is returned, so asking for it is a plain 400.
+    for extra in [
+        json!({"logprobs": true}),
+        json!({"top_logprobs": 3}),
+        json!({"logit_bias": {"1": 2.0}}),
+    ] {
+        let mut req = json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "hi"}],
+               "max_tokens": 2});
+        req.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, body) = call(
+            router.clone(),
+            Method::POST,
+            "/v1/chat/completions",
+            req,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not supported"),
+            "{body}"
+        );
+    }
     // n above 1 is refused, not silently served as one choice.
     let (status, body) = call(
         router.clone(),
@@ -1872,4 +1905,1328 @@ async fn server_sampling_defaults_apply_and_requests_override_them() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
+}
+
+// ---- Orchestration: missions, delegation, info gating ----
+
+/// Scripted backend for delegation tests. The primary emits
+/// a delegate call for code requests, the specialist answers,
+/// and the primary then writes the final answer from the tool
+/// result. Deterministic, no real model.
+struct ScriptBackend {
+    loaded: std::collections::HashMap<ModelHandle, String>,
+    next_handle: u64,
+}
+
+impl ScriptBackend {
+    fn new() -> Self {
+        Self {
+            loaded: std::collections::HashMap::new(),
+            next_handle: 1,
+        }
+    }
+}
+
+impl InferenceBackend for ScriptBackend {
+    fn id(&self) -> BackendId {
+        BackendId::new("cpu")
+    }
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cpu
+    }
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            max_context_tokens: Some(8192),
+            streaming: true,
+            cancellation: true,
+            gpu_offload: false,
+            max_concurrent_generations: 1,
+        }
+    }
+    fn health(&self) -> BackendHealth {
+        BackendHealth::Healthy
+    }
+    fn load_model(&mut self, spec: &ModelSpec) -> Result<ModelHandle> {
+        if !spec.path.exists() {
+            return Err(FalconError::Internal("model file not found".to_string()));
+        }
+        let handle = ModelHandle(self.next_handle);
+        self.next_handle += 1;
+        self.loaded.insert(
+            handle,
+            spec.path
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        Ok(handle)
+    }
+    fn unload_model(&mut self, handle: ModelHandle) -> Result<()> {
+        self.loaded.remove(&handle);
+        Ok(())
+    }
+    fn generate(
+        &mut self,
+        handle: ModelHandle,
+        req: &GenerationRequest,
+    ) -> Result<GenerationStream> {
+        if !self.loaded.contains_key(&handle) {
+            return Err(FalconError::Internal("unknown handle".to_string()));
+        }
+        let text = req
+            .chat_messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let answer = if text.contains("Tool result (delegate): error:") {
+            "final answer after error".to_string()
+        } else if text.contains("Tool result (delegate):") {
+            "final answer with specialist help".to_string()
+        } else if text.contains("You write code.") {
+            "specialist code answer".to_string()
+        } else if text.contains("delegate to nowhere") {
+            "<tool_call>{\"name\": \"delegate\", \"arguments\": \
+             {\"mission\": \"nope\", \"task\": \"x\"}}</tool_call>"
+                .to_string()
+        } else if text.contains("write code please") {
+            "<tool_call>{\"name\": \"delegate\", \"arguments\": \
+             {\"mission\": \"code\", \"task\": \"write a function\", \
+             \"context_summary\": \"user wants code\"}}</tool_call>"
+                .to_string()
+        } else {
+            "plain answer".to_string()
+        };
+        let tokens = answer.split_whitespace().count() as u32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(GenerationEvent::Token(answer));
+        let _ = tx.send(GenerationEvent::Finished {
+            tokens_generated: tokens,
+            reason: falcon_backends::FinishReason::Stop,
+        });
+        Ok(GenerationStream::new(rx))
+    }
+    fn embed(&mut self, _handle: ModelHandle, texts: &[String]) -> Result<EmbeddingResult> {
+        Ok(EmbeddingResult {
+            vectors: texts.iter().map(|_| vec![1.0, 0.0]).collect(),
+            prompt_tokens: texts.len() as u32,
+        })
+    }
+    fn apply_chat_template(
+        &mut self,
+        _handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        Ok(messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+    fn tokenize(
+        &mut self,
+        _handle: ModelHandle,
+        text: &str,
+    ) -> Result<Vec<falcon_backends::Token>> {
+        Ok(text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, w)| falcon_backends::Token::new(i as i32, w))
+            .collect())
+    }
+    fn memory_usage(&self) -> BackendMemoryReport {
+        BackendMemoryReport {
+            used_bytes: 0,
+            available_bytes: None,
+        }
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn mission_runtime() -> (Arc<Runtime>, tempfile::TempDir) {
+    use falcon_core::config::{MissionConfig, MissionPriority, MissionRole};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = FalconConfig::default();
+    config.model_dir = dir.path().to_path_buf();
+    config.data_dir = dir.path().to_path_buf();
+    config.api.admin_token = Some(TOKEN.to_string());
+    let mission = |model: &str, role, system: Option<&str>, targets: Vec<String>| MissionConfig {
+        model: model.to_string(),
+        system: system.map(|s| s.to_string()),
+        context: Some(2048),
+        temperature: None,
+        top_p: None,
+        max_tokens: Some(64),
+        role,
+        can_delegate_to: targets,
+        priority: MissionPriority::Normal,
+    };
+    config.missions.insert(
+        "chat".to_string(),
+        mission(
+            "alpha",
+            MissionRole::Chat,
+            Some("You are helpful."),
+            vec!["code".to_string()],
+        ),
+    );
+    config.missions.insert(
+        "code".to_string(),
+        mission("beta", MissionRole::Coder, Some("You write code."), vec![]),
+    );
+    model_file(dir.path(), "alpha");
+    model_file(dir.path(), "beta");
+    let mut registry = BackendRegistry::new();
+    registry.register(Box::new(ScriptBackend::new())).unwrap();
+    let runtime = Arc::new(Runtime::with_backends(config, registry).unwrap());
+    (runtime, dir)
+}
+
+async fn call_text(router: Router, uri: &str, body: Value) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_string(&body).unwrap()))
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn mission_routing_loads_and_answers() {
+    let (rt, _dir) = mission_runtime();
+    let app = router(rt);
+    // No model loaded beforehand: the mission loads its own.
+    let (status, body) = call(
+        app.clone(),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"mission": "chat", "messages": [{"role": "user", "content": "hello"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], "alpha");
+    assert_eq!(body["mission"], "chat");
+    assert_eq!(body["choices"][0]["message"]["content"], "plain answer");
+
+    // Runtime view carries the orchestration fields.
+    let (status, body) = call(app.clone(), Method::GET, "/runtime", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["loaded_models"], json!(["alpha"]));
+    assert_eq!(body["queue_depth"], 0);
+    assert!(body["ram"]["usable_bytes"].as_u64().unwrap() > 0);
+    assert!(body["ram"]["reserved_bytes"].as_u64().unwrap() > 0);
+    let missions = body["missions"].as_array().unwrap();
+    assert_eq!(missions.len(), 2);
+    let chat = missions.iter().find(|m| m["name"] == "chat").unwrap();
+    assert_eq!(chat["model"], "alpha");
+    assert_eq!(chat["role"], "chat");
+    assert_eq!(chat["state"], "loaded");
+    assert_eq!(chat["can_delegate_to"], json!(["code"]));
+    let code = missions.iter().find(|m| m["name"] == "code").unwrap();
+    assert_eq!(code["role"], "coder");
+    assert_eq!(code["state"], "not_loaded");
+
+    // Unknown mission and delegate without targets are 400s.
+    let (status, body) = call(
+        app.clone(),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"mission": "nope", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _body) = call(
+        app,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"mission": "code", "delegate": true,
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn delegation_runs_specialist_and_traces_child_run() {
+    let (rt, dir) = mission_runtime();
+    let app = router(rt);
+    let (status, body) = call(
+        app,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"mission": "chat", "delegate": true,
+               "messages": [{"role": "user", "content": "write code please"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "final answer with specialist help"
+    );
+    let delegations = body["delegations"].as_array().unwrap();
+    assert_eq!(delegations.len(), 1);
+    assert_eq!(delegations[0]["mission"], "code");
+    assert_eq!(delegations[0]["model"], "beta");
+    assert_eq!(delegations[0]["outcome"], "completed");
+
+    // Run history: child record names its parent and mission.
+    let runs = falcon_history::list_runs(dir.path(), 20).unwrap();
+    let child = runs
+        .iter()
+        .find(|r| r.mission.as_deref() == Some("code"))
+        .expect("child run recorded");
+    let parent_id = child.parent_id.clone().expect("child has parent");
+    let parent = runs.iter().find(|r| r.id == parent_id).expect("parent run");
+    assert_eq!(parent.mission.as_deref(), Some("chat"));
+    assert_eq!(parent.parent_id, None);
+}
+
+#[tokio::test]
+async fn delegation_to_unknown_mission_is_a_tool_error_not_a_failure() {
+    let (rt, _dir) = mission_runtime();
+    let app = router(rt);
+    let (status, body) = call(
+        app,
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"mission": "chat", "delegate": true,
+               "messages": [{"role": "user", "content": "delegate to nowhere"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "final answer after error"
+    );
+    assert_eq!(body["delegations"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn delegation_streaming_emits_status_then_answer() {
+    let (rt, _dir) = mission_runtime();
+    let app = router(rt);
+    let (status, text) = call_text(
+        app,
+        "/v1/chat/completions",
+        json!({"mission": "chat", "delegate": true, "stream": true,
+               "messages": [{"role": "user", "content": "write code please"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("event: status"), "{text}");
+    assert!(text.contains("\"mission\":\"code\""), "{text}");
+    assert!(text.contains("\"model\":\"beta\""), "{text}");
+    assert!(text.contains("final answer with specialist help"), "{text}");
+    assert!(text.contains("[DONE]"), "{text}");
+    // The delegate markup itself never reaches the client.
+    assert!(!text.contains("tool_call"), "{text}");
+}
+
+#[tokio::test]
+async fn info_endpoints_need_auth_off_loopback() {
+    let (rt, _dir) = mission_runtime();
+    let app = router(rt);
+    let call_peer = |app: Router, peer: &str, auth: bool| {
+        let peer: std::net::SocketAddr = peer.parse().unwrap();
+        async move {
+            let mut builder = Request::builder().method(Method::GET).uri("/runtime");
+            if auth {
+                builder = builder.header("authorization", format!("Bearer {TOKEN}"));
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            let resp = app.oneshot(req).await.unwrap();
+            resp.status()
+        }
+    };
+    // Loopback without a credential: the GUI path.
+    assert_eq!(
+        call_peer(app.clone(), "127.0.0.1:5000", false).await,
+        StatusCode::OK
+    );
+    // Non-loopback without a credential: refused.
+    assert_eq!(
+        call_peer(app.clone(), "192.168.1.20:5000", false).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // Non-loopback with the admin token: allowed.
+    assert_eq!(
+        call_peer(app, "192.168.1.20:5000", true).await,
+        StatusCode::OK
+    );
+}
+
+/// A backend that records what each generation request
+/// carried: the flash attention flag and the flattened
+/// prompt or chat text. Proves content parts reach the
+/// backend as text and flash choices are threaded, not
+/// just accepted.
+struct CapturingBackend {
+    loaded: std::collections::HashSet<ModelHandle>,
+    next_handle: u64,
+    seen: Arc<std::sync::Mutex<Vec<(bool, String)>>>,
+}
+
+impl InferenceBackend for CapturingBackend {
+    fn id(&self) -> BackendId {
+        BackendId::new("capturing")
+    }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cpu
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            max_context_tokens: Some(8192),
+            streaming: true,
+            cancellation: true,
+            gpu_offload: false,
+            max_concurrent_generations: 1,
+        }
+    }
+
+    fn health(&self) -> BackendHealth {
+        BackendHealth::Healthy
+    }
+
+    fn load_model(&mut self, spec: &ModelSpec) -> Result<ModelHandle> {
+        if !spec.path.exists() {
+            return Err(FalconError::Internal("model file not found".to_string()));
+        }
+        let handle = ModelHandle(self.next_handle);
+        self.next_handle += 1;
+        self.loaded.insert(handle);
+        Ok(handle)
+    }
+
+    fn unload_model(&mut self, handle: ModelHandle) -> Result<()> {
+        if self.loaded.remove(&handle) {
+            Ok(())
+        } else {
+            Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )))
+        }
+    }
+
+    fn generate(
+        &mut self,
+        handle: ModelHandle,
+        req: &GenerationRequest,
+    ) -> Result<GenerationStream> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        let text = if req.chat_messages.is_empty() {
+            req.prompt.clone()
+        } else {
+            req.chat_messages
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+                .join("|")
+        };
+        self.seen.lock_recover().push((req.flash_attn, text));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(GenerationEvent::Token("ok".to_string()));
+            let _ = tx.send(GenerationEvent::Finished {
+                tokens_generated: 1,
+                reason: falcon_backends::FinishReason::Stop,
+            });
+        });
+        Ok(GenerationStream::new(rx))
+    }
+
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "capturing backend cannot embed".to_string(),
+        ))
+    }
+
+    fn apply_chat_template(
+        &mut self,
+        _handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        Ok(messages
+            .iter()
+            .map(|m| format!("{}: {}", m.role, m.content))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn memory_usage(&self) -> BackendMemoryReport {
+        BackendMemoryReport {
+            used_bytes: 0,
+            available_bytes: None,
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        self.loaded.clear();
+        Ok(())
+    }
+}
+
+fn capturing_runtime() -> (
+    Arc<Runtime>,
+    tempfile::TempDir,
+    Arc<std::sync::Mutex<Vec<(bool, String)>>>,
+) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend = CapturingBackend {
+        loaded: std::collections::HashSet::new(),
+        next_handle: 1,
+        seen: seen.clone(),
+    };
+    let (rt, dir) = runtime_with_backend(Box::new(backend));
+    model_file(dir.path(), "alpha");
+    (rt, dir, seen)
+}
+
+#[tokio::test]
+async fn get_single_model_and_unknown_model_404() {
+    let (rt, dir) = test_runtime();
+    model_file(dir.path(), "alpha");
+    // Registered but not loaded: same shape as a list entry.
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::GET,
+        "/v1/models/alpha",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["id"], "alpha");
+    assert_eq!(body["object"], "model");
+    assert_eq!(body["owned_by"], "falcon");
+    assert_eq!(body["state"], "registered");
+    // Unknown id: the same 404 shape as loading one.
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::GET,
+        "/v1/models/nope",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["type"], "not_found_error");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown model 'nope'"),
+        "{body}"
+    );
+    // Loaded: state flips and load detail rides along.
+    let (status, _) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::GET,
+        "/v1/models/alpha",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "loaded");
+    assert_eq!(body["context_tokens"], 4096);
+    assert!(body["cache_type_k"].is_null());
+    assert_eq!(body["cache_type_applied"], true);
+    assert!(body["flash_attn"].is_null());
+}
+
+#[tokio::test]
+async fn chat_text_parts_are_served_and_image_parts_are_a_clear_400() {
+    let (rt, _dir, seen) = capturing_runtime();
+    let (status, _) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Text parts flatten in order and reach the backend.
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Hello "},
+            {"type": "text", "text": "world"}]}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(seen.lock_recover().last().unwrap().1, "Hello world");
+    // The plain string shape still works unchanged.
+    let (status, _) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha", "messages": [{"role": "user", "content": "plain"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen.lock_recover().last().unwrap().1, "plain");
+    // An image part is rejected clearly, never dropped:
+    // no generation reaches the backend for it.
+    let before = seen.lock_recover().len();
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("messages[0].content part 1"), "{message}");
+    assert!(
+        message.contains("image input is not supported yet"),
+        "{message}"
+    );
+    assert_eq!(seen.lock_recover().len(), before);
+    // Malformed parts are 400s naming the problem too.
+    for content in [
+        json!([{"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}]),
+        json!([{"type": "image_url", "image_url": {"url": "https://e/x.png", "detail": "ultra"}}]),
+        json!([{"type": "text"}]),
+        json!([{"type": "input_audio"}]),
+        json!([]),
+    ] {
+        let (status, body) = call(
+            router(rt.clone()),
+            Method::POST,
+            "/v1/chat/completions",
+            json!({"model": "alpha", "messages": [{"role": "user", "content": content}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn prompt_parts_and_string_array_rules() {
+    let (rt, _dir, seen) = capturing_runtime();
+    let (status, _) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": [
+            {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen.lock_recover().last().unwrap().1, "ab");
+    let (status, _) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": ["only"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen.lock_recover().last().unwrap().1, "only");
+    // Several prompts and image parts are clear 400s.
+    for (prompt, needle) in [
+        (json!(["a", "b"]), "only one prompt"),
+        (
+            json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]),
+            "image input is not supported yet",
+        ),
+    ] {
+        let (status, body) = call(
+            router(rt.clone()),
+            Method::POST,
+            "/v1/completions",
+            json!({"model": "alpha", "prompt": prompt}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains(needle),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn load_cache_and_flash_options_validate_store_and_echo() {
+    let (rt, _dir, seen) = capturing_runtime();
+    // A bad cache type is a 400 naming the allowed set,
+    // and loads nothing.
+    let (status, body) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha","cache_type_k":"q3_k"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"].as_str().unwrap().contains("q8_0"),
+        "{body}"
+    );
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::GET,
+        "/v1/models/alpha",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "registered");
+    // Valid options: stored canonicalised and echoed, with
+    // the honest not-applied flag for the cache types.
+    let (status, body) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha","cache_type_k":"Q8_0","cache_type_v":"f16","flash_attn":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cache_type_k"], "q8_0");
+    assert_eq!(body["cache_type_v"], "f16");
+    assert_eq!(body["cache_type_applied"], true);
+    assert_eq!(body["flash_attn"], true);
+    // Echoed in runtime status and on the single model.
+    let (status, body) = call(router(rt.clone()), Method::GET, "/runtime", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["loaded_model"]["cache_type_k"], "q8_0");
+    assert_eq!(body["loaded_model"]["cache_type_applied"], true);
+    assert_eq!(body["loaded_model"]["flash_attn"], true);
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::GET,
+        "/v1/models/alpha",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cache_type_v"], "f16");
+    assert_eq!(body["flash_attn"], true);
+    // Load-time flash is the generation default, threaded
+    // to the backend request.
+    let (status, _) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(seen.lock_recover().last().unwrap().0);
+    // An explicit per-request false wins over the load default.
+    let (status, _) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/chat/completions",
+        json!({"model": "alpha", "flash_attn": false,
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!seen.lock_recover().last().unwrap().0);
+    // Reloading with different options updates the stored
+    // record instead of silently keeping the old values.
+    let (status, body) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha","cache_type_k":"q4_0"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cache_type_k"], "q4_0");
+    assert!(body["flash_attn"].is_null());
+    let (status, body) = call(
+        router(rt.clone()),
+        Method::GET,
+        "/v1/models/alpha",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cache_type_k"], "q4_0");
+    assert!(body["cache_type_v"].is_null());
+    // With no load default left, a per-request true threads.
+    let (status, _) = call(
+        router(rt.clone()),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hi", "flash_attn": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(seen.lock_recover().last().unwrap().0);
+}
+
+// ---- Bounded-wait queueing for plain API work ----
+
+/// Like `call`, but also returns the response headers, for
+/// the Retry-After hint on a busy 409.
+async fn call_with_headers(
+    router: Router,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_string(&body).unwrap()))
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+/// Wait until the scheduler shows exactly this running and
+/// queued count, so a test can submit work in a known order
+/// instead of racing the handlers.
+async fn wait_for_scheduler(rt: &Arc<Runtime>, running: usize, queued: usize) {
+    for _ in 0..500 {
+        let status = rt.scheduler_status();
+        if status.running == running && status.queued == queued {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let status = rt.scheduler_status();
+    panic!(
+        "scheduler never reached running={running} queued={queued}; \
+         last seen running={} queued={}",
+        status.running, status.queued
+    );
+}
+
+/// Shared gate for `GatedBackend`: generations record the
+/// order they started in, then wait for the gate to open
+/// (or their cancellation token) before emitting one token
+/// carrying their label.
+struct GateState {
+    open: std::sync::atomic::AtomicBool,
+    started: std::sync::Mutex<Vec<String>>,
+}
+
+impl GateState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: std::sync::atomic::AtomicBool::new(false),
+            started: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn open(&self) {
+        self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn close(&self) {
+        self.open.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn started(&self) -> Vec<String> {
+        self.started.lock_recover().clone()
+    }
+}
+
+/// A backend whose generations block on a shared gate. The
+/// label is the prompt, or the last chat message, so a test
+/// can hold the model busy, queue work behind it in a known
+/// order, then release everything and read the start order.
+struct GatedBackend {
+    loaded: std::collections::HashSet<ModelHandle>,
+    next_handle: u64,
+    gate: Arc<GateState>,
+}
+
+impl InferenceBackend for GatedBackend {
+    fn id(&self) -> BackendId {
+        BackendId::new("gated")
+    }
+
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cpu
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            formats: vec![ModelFormat::Gguf],
+            max_context_tokens: Some(8192),
+            streaming: true,
+            cancellation: true,
+            gpu_offload: false,
+            max_concurrent_generations: 1,
+        }
+    }
+
+    fn health(&self) -> BackendHealth {
+        BackendHealth::Healthy
+    }
+
+    fn load_model(&mut self, spec: &ModelSpec) -> Result<ModelHandle> {
+        if !spec.path.exists() {
+            return Err(FalconError::Io {
+                path: Some(spec.path.clone()),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "model file not found"),
+            });
+        }
+        let handle = ModelHandle(self.next_handle);
+        self.next_handle += 1;
+        self.loaded.insert(handle);
+        Ok(handle)
+    }
+
+    fn unload_model(&mut self, handle: ModelHandle) -> Result<()> {
+        if self.loaded.remove(&handle) {
+            Ok(())
+        } else {
+            Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )))
+        }
+    }
+
+    fn generate(
+        &mut self,
+        handle: ModelHandle,
+        req: &GenerationRequest,
+    ) -> Result<GenerationStream> {
+        if !self.loaded.contains(&handle) {
+            return Err(FalconError::Internal(format!(
+                "unknown model handle {}",
+                handle.0
+            )));
+        }
+        let label = if req.prompt.trim().is_empty() {
+            req.chat_messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_default()
+        } else {
+            req.prompt.clone()
+        };
+        self.gate.started.lock_recover().push(label.clone());
+        let gate = self.gate.clone();
+        let token = req.cancellation.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while !gate.open.load(std::sync::atomic::Ordering::SeqCst) {
+                if token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    let _ = tx.send(GenerationEvent::Cancelled {
+                        tokens_generated: 0,
+                    });
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if tx.send(GenerationEvent::Token(label)).is_err() {
+                return;
+            }
+            let _ = tx.send(GenerationEvent::Finished {
+                tokens_generated: 1,
+                reason: falcon_backends::FinishReason::Stop,
+            });
+        });
+        Ok(GenerationStream::new(rx))
+    }
+
+    fn embed(&mut self, _handle: ModelHandle, _texts: &[String]) -> Result<EmbeddingResult> {
+        Err(FalconError::Internal(
+            "gated backend cannot embed".to_string(),
+        ))
+    }
+
+    fn apply_chat_template(
+        &mut self,
+        _handle: ModelHandle,
+        messages: &[ChatMessage],
+    ) -> Result<String> {
+        Ok(messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn memory_usage(&self) -> BackendMemoryReport {
+        BackendMemoryReport {
+            used_bytes: 0,
+            available_bytes: None,
+        }
+    }
+
+    fn shutdown(&mut self) -> Result<()> {
+        self.loaded.clear();
+        Ok(())
+    }
+}
+
+/// A runtime with the gated backend and alpha loaded. Run
+/// history stays in the temp dir, as in every test here.
+async fn gated_router() -> (Arc<Runtime>, Router, tempfile::TempDir, Arc<GateState>) {
+    let gate = GateState::new();
+    let (rt, dir) = runtime_with_backend(Box::new(GatedBackend {
+        loaded: std::collections::HashSet::new(),
+        next_handle: 1,
+        gate: gate.clone(),
+    }));
+    model_file(dir.path(), "alpha");
+    let (status, _) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let app = router(rt.clone());
+    (rt, app, dir, gate)
+}
+
+fn spawn_call(
+    router: Router,
+    uri: &'static str,
+    body: Value,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    tokio::spawn(async move { call(router, Method::POST, uri, body).await })
+}
+
+#[tokio::test]
+async fn plain_work_waits_for_a_busy_model_then_succeeds() {
+    let (rt, app, _dir, gate) = gated_router().await;
+    // Hold the model with one plain completion.
+    let holder = spawn_call(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hold", "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 0).await;
+    // A plain chat behind it queues instead of taking an
+    // immediate 409, and is still waiting while held.
+    let plain = spawn_call(
+        app.clone(),
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "plain"}],
+               "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!plain.is_finished(), "plain chat answered while queued");
+    gate.open();
+    let (status, body) = holder.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = plain.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "plain");
+    wait_for_scheduler(&rt, 0, 0).await;
+
+    // Streaming plain work queues the same way: the SSE
+    // response only starts once the model frees, then the
+    // chunks and [DONE] arrive as usual.
+    gate.close();
+    let holder = spawn_call(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hold", "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 0).await;
+    let stream_app = app.clone();
+    let streamed = tokio::spawn(async move {
+        call_stream(
+            stream_app,
+            r#"{"model": "alpha", "prompt": "plain-stream", "max_tokens": 1, "stream": true}"#,
+        )
+        .await
+    });
+    wait_for_scheduler(&rt, 1, 1).await;
+    gate.open();
+    let (status, _) = holder.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let (status, text) = streamed.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("plain-stream"), "SSE body: {text}");
+    assert!(text.contains("data: [DONE]"), "SSE body: {text}");
+    wait_for_scheduler(&rt, 0, 0).await;
+}
+
+#[tokio::test]
+async fn queue_bound_expiry_opt_out_and_validation() {
+    let (rt, app, _dir, gate) = gated_router().await;
+    let holder = spawn_call(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hold", "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 0).await;
+
+    // A bound past the cap is a 400 naming the field, before
+    // anything is admitted or queued.
+    let (status, body) = call(
+        app.clone(),
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "plain", "queue_wait_secs": 301}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("queue_wait_secs"),
+        "{body}"
+    );
+    wait_for_scheduler(&rt, 1, 0).await;
+
+    // Opting out with 0 keeps the old behaviour: an immediate
+    // busy 409, now with a Retry-After hint.
+    let started = std::time::Instant::now();
+    let (status, headers, body) = call_with_headers(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "plain", "queue_wait_secs": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "opt-out waited {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "5"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("model is busy"),
+        "{body}"
+    );
+
+    // A short explicit bound expires while the model stays
+    // busy: a clear 409 naming the bound and the queue depth
+    // at expiry, with Retry-After, and no queue entry left.
+    let started = std::time::Instant::now();
+    let (status, headers, body) = call_with_headers(
+        app.clone(),
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "plain"}],
+               "queue_wait_secs": 1}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900),
+        "bound expired early after {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "bound overshot badly after {elapsed:?}"
+    );
+    assert_eq!(
+        headers
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "5"
+    );
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("stayed busy for 1 seconds"), "{message}");
+    assert!(message.contains("queue depth 1"), "{message}");
+    wait_for_scheduler(&rt, 1, 0).await;
+
+    gate.open();
+    let (status, _) = holder.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    wait_for_scheduler(&rt, 0, 0).await;
+}
+
+#[tokio::test]
+async fn disconnect_while_queued_cancels_the_workload() {
+    let (rt, app, _dir, gate) = gated_router().await;
+    let holder = spawn_call(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hold", "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 0).await;
+    let queued = spawn_call(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "plain", "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 1).await;
+    // Aborting the handler future is the in-process shape of
+    // a client disconnect: the queued workload must be
+    // cancelled, not left to win admission for nobody.
+    queued.abort();
+    assert!(queued.await.unwrap_err().is_cancelled());
+    wait_for_scheduler(&rt, 1, 0).await;
+    gate.open();
+    let (status, _) = holder.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    // The cancelled entry blocks nothing behind it.
+    let (status, body) = call(
+        app,
+        Method::POST,
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "after", "max_tokens": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["text"], "after");
+    wait_for_scheduler(&rt, 0, 0).await;
+}
+
+#[tokio::test]
+async fn plain_work_cannot_jump_a_queued_mission_and_keeps_fifo() {
+    use falcon_core::config::{MissionConfig, MissionPriority, MissionRole};
+    // The hardest fairness case: the mission is configured
+    // Low, the lowest mission priority. Plain work queues at
+    // Low too, so submission order decides and a plain
+    // request submitted after the mission cannot jump it.
+    let gate = GateState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = FalconConfig::default();
+    config.model_dir = dir.path().to_path_buf();
+    config.data_dir = dir.path().to_path_buf();
+    config.api.admin_token = Some(TOKEN.to_string());
+    config.missions.insert(
+        "chat".to_string(),
+        MissionConfig {
+            model: "alpha".to_string(),
+            system: None,
+            context: Some(2048),
+            temperature: None,
+            top_p: None,
+            max_tokens: Some(64),
+            role: MissionRole::Chat,
+            can_delegate_to: vec![],
+            priority: MissionPriority::Low,
+        },
+    );
+    model_file(dir.path(), "alpha");
+    let mut registry = BackendRegistry::new();
+    registry
+        .register(Box::new(GatedBackend {
+            loaded: std::collections::HashSet::new(),
+            next_handle: 1,
+            gate: gate.clone(),
+        }))
+        .unwrap();
+    let rt = Arc::new(Runtime::with_backends(config, registry).unwrap());
+    // Load at the mission context, so the mission request
+    // queues for admission instead of switching the model.
+    let (status, _) = call_raw(
+        router(rt.clone()),
+        Method::POST,
+        "/models/load",
+        &auth(),
+        r#"{"model":"alpha","context_tokens":2048}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let app = router(rt.clone());
+
+    let holder = spawn_call(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "hold", "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 0).await;
+    let mission = spawn_call(
+        app.clone(),
+        "/v1/chat/completions",
+        json!({"mission": "chat",
+               "messages": [{"role": "user", "content": "mission"}]}),
+    );
+    wait_for_scheduler(&rt, 1, 1).await;
+    let plain_one = spawn_call(
+        app.clone(),
+        "/v1/completions",
+        json!({"model": "alpha", "prompt": "plain-one", "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 2).await;
+    let plain_two = spawn_call(
+        app.clone(),
+        "/v1/chat/completions",
+        json!({"model": "alpha",
+               "messages": [{"role": "user", "content": "plain-two"}],
+               "max_tokens": 1}),
+    );
+    wait_for_scheduler(&rt, 1, 3).await;
+    gate.open();
+    for task in [holder, mission, plain_one, plain_two] {
+        let (status, body) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // Admission order, read from generation starts: the
+    // queued mission first, then plain work in submission
+    // order. Plain work neither jumped the mission nor
+    // reordered among itself.
+    assert_eq!(
+        gate.started(),
+        vec![
+            "hold".to_string(),
+            "mission".to_string(),
+            "plain-one".to_string(),
+            "plain-two".to_string(),
+        ]
+    );
+    wait_for_scheduler(&rt, 0, 0).await;
 }

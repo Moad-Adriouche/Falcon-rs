@@ -15,11 +15,28 @@ use std::time::{Duration, Instant};
 
 use axum::response::sse::Event;
 use falcon_backends::{
-    CancellationToken, FinishReason, GenerationEvent, GenerationStream, StreamPoll,
+    CancellationToken, ContextSettingsMismatch, FinishReason, GenerationEvent, GenerationStream,
+    StreamPoll,
 };
 use falcon_telemetry::{BackendTimings, GenerationTiming, WaitTimer};
 use serde_json::json;
 use tokio::sync::mpsc::Sender;
+
+/// How long the drain may go without sending anything before
+/// it sends an SSE comment (`: keepalive`) instead. A long
+/// prompt decode produces no tokens for a while, and proxies
+/// and clients drop connections that look dead; a comment
+/// keeps the connection visibly alive and is ignored by SSE
+/// parsers, so it never reaches the client's chunk stream.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Longest single wait for the next backend event. The drain
+/// wakes at least this often to re-check the cancellation
+/// token, the deadline and the client channel, so a client
+/// disconnect or a cancel is noticed promptly even while the
+/// backend is silent (prompt decode) and even when a long
+/// generation timeout is set.
+const POLL_SLICE: Duration = Duration::from_millis(100);
 
 /// Completion chunks carry `text`; chat chunks carry `delta`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +53,9 @@ pub struct StreamOutcome {
     /// Tokens the backend counted in the prompt, when it reports
     /// one. `None` means unknown, never guessed.
     pub prompt_tokens: Option<u32>,
+    /// Context settings the request asked for that the reused
+    /// context did not have. Empty means it ran as asked.
+    pub context_settings_mismatches: Vec<ContextSettingsMismatch>,
     pub finished: bool,
     pub cancelled: bool,
     /// Why the generation finished, when it did: a natural stop
@@ -53,7 +73,13 @@ pub struct StreamOutcome {
     pub timing: GenerationTiming,
 }
 
-fn token_chunk(kind: StreamKind, model: &str, id: &str, created: u64, text: &str) -> Event {
+pub(crate) fn token_chunk(
+    kind: StreamKind,
+    model: &str,
+    id: &str,
+    created: u64,
+    text: &str,
+) -> Event {
     let choices = match kind {
         StreamKind::Completion => json!([{
             "text": text,
@@ -82,7 +108,7 @@ fn token_chunk(kind: StreamKind, model: &str, id: &str, created: u64, text: &str
     )
 }
 
-fn final_chunk(
+pub(crate) fn final_chunk(
     kind: StreamKind,
     model: &str,
     id: &str,
@@ -90,6 +116,7 @@ fn final_chunk(
     finish_reason: Option<&str>,
     prompt_tokens: Option<u32>,
     tokens_generated: u32,
+    context_settings_mismatches: &[ContextSettingsMismatch],
 ) -> Event {
     let choices = match kind {
         StreamKind::Completion => json!([{
@@ -125,6 +152,30 @@ fn final_chunk(
                 "completion_tokens": tokens_generated,
                 "total_tokens": total_tokens,
             },
+            "context_settings_mismatches": context_settings_mismatches
+                .iter()
+                .map(|m| json!({
+                    "field": m.field,
+                    "requested": m.requested,
+                    "applied": m.applied,
+                }))
+                .collect::<Vec<_>>(),
+        })
+        .to_string(),
+    )
+}
+
+/// A delegation status event: sent while a specialist runs,
+/// so a streaming client sees who is working instead of a
+/// silent stall. Named event type `status`; token chunks are
+/// unnamed, so existing clients ignore it.
+pub(crate) fn status_event(mission: &str, model: &str, state: &str) -> Event {
+    Event::default().event("status").data(
+        json!({
+            "type": "delegation",
+            "mission": mission,
+            "model": model,
+            "state": state,
         })
         .to_string(),
     )
@@ -187,8 +238,38 @@ pub fn drain_to_sse(
     id: &str,
     created: u64,
 ) -> StreamOutcome {
+    drain_to_sse_with_keepalive(
+        stream,
+        stop_sequences,
+        timeout,
+        token,
+        tx,
+        kind,
+        model,
+        id,
+        created,
+        KEEPALIVE_INTERVAL,
+    )
+}
+
+/// The drain itself, with the keepalive interval as a
+/// parameter so tests can use a short one instead of waiting
+/// out the production interval.
+#[allow(clippy::too_many_arguments)]
+fn drain_to_sse_with_keepalive(
+    stream: &mut GenerationStream,
+    stop_sequences: &[String],
+    timeout: Option<Duration>,
+    token: &CancellationToken,
+    tx: Option<&Sender<Result<Event, Infallible>>>,
+    kind: StreamKind,
+    model: &str,
+    id: &str,
+    created: u64,
+    keepalive: Duration,
+) -> StreamOutcome {
     let started = Instant::now();
-    let deadline = timeout.map(|t| Instant::now() + t);
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     let mut wait = WaitTimer::new();
     let mut text = String::new();
     // Text received but not sent yet. Its tail is held back while
@@ -196,6 +277,7 @@ pub fn drain_to_sse(
     let mut pending = String::new();
     let mut tokens_generated = 0;
     let mut prompt_tokens = None;
+    let mut context_settings_mismatches = Vec::new();
     let mut backend = None;
     let mut finished = false;
     let mut cancelled = false;
@@ -203,6 +285,9 @@ pub fn drain_to_sse(
     let mut error = None;
     let mut client_gone = false;
     let mut first_token_at: Option<Instant> = None;
+    // When the client last heard from us (a chunk, or a
+    // keepalive comment). Drives the keepalive below.
+    let mut last_sent = Instant::now();
 
     loop {
         if token.is_cancelled() {
@@ -222,31 +307,35 @@ pub fn drain_to_sse(
                 break;
             }
         }
-        let event = match (deadline, token) {
-            (Some(d), _) => {
-                let remaining = d.saturating_duration_since(Instant::now());
-                wait.begin();
-                let polled = stream.poll_timeout(remaining);
-                wait.end();
-                match polled {
-                    StreamPoll::Event(event) => Some(event),
-                    StreamPoll::Timeout => {
+        // Wait one short slice, never the whole remaining
+        // timeout: the loop head re-checks the token, the
+        // deadline and the client channel between slices, so
+        // a disconnect cancels promptly even while the backend
+        // is silent. A slice that runs out is not the
+        // generation timing out; the deadline check above
+        // decides that.
+        let slice = match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()).min(POLL_SLICE),
+            None => POLL_SLICE,
+        };
+        wait.begin();
+        let polled = stream.poll_timeout(slice);
+        wait.end();
+        let event = match polled {
+            StreamPoll::Event(event) => Some(event),
+            StreamPoll::Timeout => {
+                if tx.is_some() && last_sent.elapsed() >= keepalive {
+                    if !send_event(tx, Event::default().comment("keepalive")) {
+                        token.cancel();
                         cancelled = true;
+                        client_gone = true;
                         break;
                     }
-                    StreamPoll::Closed => None,
+                    last_sent = Instant::now();
                 }
+                continue;
             }
-            (None, _) => {
-                wait.begin();
-                let polled = stream.poll_timeout(Duration::from_millis(100));
-                wait.end();
-                match polled {
-                    StreamPoll::Event(event) => Some(event),
-                    StreamPoll::Timeout => continue,
-                    StreamPoll::Closed => None,
-                }
-            }
+            StreamPoll::Closed => None,
         };
         let Some(event) = event else {
             break;
@@ -290,10 +379,14 @@ pub fn drain_to_sse(
                         client_gone = true;
                         break;
                     }
+                    last_sent = Instant::now();
                 }
             }
             GenerationEvent::PromptTokens { count } => {
                 prompt_tokens = Some(count);
+            }
+            GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                context_settings_mismatches = mismatches;
             }
             GenerationEvent::BackendTimings {
                 prompt_eval_ms,
@@ -376,6 +469,7 @@ pub fn drain_to_sse(
                     reason,
                     prompt_tokens,
                     tokens_generated,
+                    &context_settings_mismatches,
                 ),
             );
             let _ = send_event(tx, Event::default().data("[DONE]"));
@@ -393,6 +487,7 @@ pub fn drain_to_sse(
         text,
         tokens_generated,
         prompt_tokens,
+        context_settings_mismatches,
         finished,
         cancelled,
         finish_reason,
@@ -674,6 +769,87 @@ mod tests {
         );
         assert!(!out.finished);
         assert!(out.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn keepalive_comments_flow_while_the_backend_is_silent() {
+        // A slow prompt decode: nothing for 350 ms, then the
+        // generation finishes. With a 50 ms keepalive the
+        // client should hear comments during the silence, not
+        // stare at a dead connection.
+        let (tx, rx) = mpsc::channel::<GenerationEvent>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            let _ = tx.send(GenerationEvent::Token("hi".to_string()));
+            let _ = tx.send(GenerationEvent::Finished {
+                tokens_generated: 1,
+                reason: FinishReason::Stop,
+            });
+        });
+        let mut stream = GenerationStream::new(rx);
+        let token = CancellationToken::new();
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+        let out = tokio::task::spawn_blocking(move || {
+            let out = drain_to_sse_with_keepalive(
+                &mut stream,
+                &[],
+                None,
+                &token,
+                Some(&sse_tx),
+                StreamKind::Chat,
+                "m",
+                "chatcmpl-1",
+                now_unix(),
+                Duration::from_millis(50),
+            );
+            drop(sse_tx);
+            out
+        })
+        .await
+        .unwrap();
+        assert!(out.finished);
+        assert_eq!(out.text, "hi");
+        let mut wire = String::new();
+        while let Some(event) = sse_rx.recv().await {
+            wire.push_str(&format!("{:?}", event.unwrap()));
+        }
+        assert!(wire.contains("keepalive"), "{wire}");
+        assert!(wire.contains("[DONE]"), "{wire}");
+    }
+
+    #[test]
+    fn cancel_is_noticed_while_the_backend_is_silent() {
+        // The disconnect case: a long timeout is set and the
+        // backend sends nothing (prompt decode), then the
+        // token is cancelled from elsewhere. The drain must
+        // stop at the next poll slice, not wait out the
+        // timeout.
+        let (_tx, rx) = mpsc::channel::<GenerationEvent>();
+        let mut stream = GenerationStream::new(rx);
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let out = drain_to_sse(
+            &mut stream,
+            &[],
+            Some(Duration::from_secs(60)),
+            &token,
+            None,
+            StreamKind::Completion,
+            "m",
+            "cmpl-1",
+            now_unix(),
+        );
+        assert!(out.cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "drain took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

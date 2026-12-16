@@ -12,7 +12,7 @@ use falcon_core::config::FalconConfig;
 use falcon_core::{FalconError, Result};
 use tokio::net::TcpListener;
 
-use crate::routes::router as build_router;
+use crate::routes::{router as build_router, router_on_port};
 use crate::state::Runtime;
 
 pub use crate::routes::router;
@@ -32,7 +32,14 @@ pub async fn serve_listener(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let app = build_router(rt.clone());
+    // The browser boundary guard checks the Host port against
+    // the port actually bound, which is not always the
+    // configured one (tests bind port 0).
+    let bound_port = listener
+        .local_addr()
+        .map_err(|e| FalconError::Internal(format!("failed to read the bound address: {e}")))?
+        .port();
+    let app = router_on_port(rt.clone(), bound_port);
     let notify = Arc::new(tokio::sync::Notify::new());
     let notify_for_server = notify.clone();
     let rt_for_cancel = rt.clone();
@@ -51,12 +58,17 @@ pub async fn serve_listener(
         }
         notify.notify_waiters();
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            notify_for_server.notified().await;
-        })
-        .await
-        .map_err(|e| FalconError::Internal(format!("HTTP server failed: {e}")))
+    // Connect info gives handlers the peer address, which
+    // the info endpoints use for their loopback rule.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        notify_for_server.notified().await;
+    })
+    .await
+    .map_err(|e| FalconError::Internal(format!("HTTP server failed: {e}")))
 }
 
 /// Serve the API for a config, blocking until Ctrl-C. Builds the
@@ -69,7 +81,13 @@ pub fn run_server(config: FalconConfig) -> Result<()> {
         .map_err(|e| FalconError::Internal(format!("failed to start the async runtime: {e}")))?;
     runtime.block_on(async move {
         let rt = Arc::new(Runtime::with_default_backends(config)?);
-        let addr = format!("{}:{}", rt.config.api.host, rt.config.api.port);
+        // IPv6 hosts need brackets in a socket address string.
+        let host = rt.config.api.host.trim();
+        let addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{}", rt.config.api.port)
+        } else {
+            format!("{host}:{}", rt.config.api.port)
+        };
         let listener = TcpListener::bind(&addr)
             .await
             .map_err(|e| FalconError::Io {
@@ -90,7 +108,9 @@ pub fn run_server(config: FalconConfig) -> Result<()> {
 fn print_startup(rt: &Runtime, bound: std::net::SocketAddr) {
     eprintln!("FALCON.rs API listening on http://{bound}");
     eprintln!("  models: {}", rt.config.model_dir.display());
-    eprintln!("  read:   GET /health /v1/models /hardware /runtime /metrics");
+    eprintln!(
+        "  read:   GET /health /v1/models, GET /hardware /runtime /metrics (loopback or bearer)"
+    );
     eprintln!("  generate: POST /v1/completions /v1/chat/completions /v1/embeddings");
     eprintln!("  admin:  POST /models/load /models/unload, GET/POST/DELETE /v1/keys");
     if rt.admin_token_generated() {

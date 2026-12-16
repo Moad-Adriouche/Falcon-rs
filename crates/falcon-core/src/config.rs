@@ -1,8 +1,16 @@
 //! Runtime configuration (TOML).
 //!
-//! Explicit `--config` path, else `~/.config/falcon/config.toml`
-//! when it exists, else built-in defaults. A bad config file is a
-//! startup error, not a silent fallback to defaults.
+//! Explicit `--config` path, else the per-OS default config
+//! file (`paths::config_path`: `~/.config/falcon/config.toml`
+//! on Linux, `%APPDATA%\Falcon\config.toml` on Windows,
+//! `~/Library/Application Support/Falcon/config.toml` on
+//! macOS) when it exists, else built-in defaults. A bad config file is a
+//! startup error, not a silent fallback to defaults. Unknown keys
+//! are rejected and named, so a typo cannot silently keep a
+//! default. Path values may start with `~` or `~/` for the home
+//! directory. When `model_dir` is unset it is derived as
+//! `<data_dir>/models`; with neither path set that is exactly the
+//! historical default.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,6 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FalconError, Result};
+use crate::paths;
 
 /// Default API bind address: localhost only.
 pub const DEFAULT_API_HOST: &str = "127.0.0.1";
@@ -29,17 +38,83 @@ pub const DEFAULT_MISSION_TEMPERATURE: f32 = 0.7;
 /// Default top-p for a mission.
 pub const DEFAULT_MISSION_TOP_P: f32 = 0.9;
 
+/// What a mission is for. A label for the UI and the router,
+/// never a hardcoded model: any model can hold any role. A
+/// mission with no role in the config is `Custom` and behaves
+/// exactly as missions did before roles existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MissionRole {
+    Chat,
+    Coder,
+    Embeddings,
+    #[default]
+    Custom,
+}
+
+impl MissionRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissionRole::Chat => "chat",
+            MissionRole::Coder => "coder",
+            MissionRole::Embeddings => "embeddings",
+            MissionRole::Custom => "custom",
+        }
+    }
+}
+
+/// Scheduler priority a mission runs at. Serialized lowercase;
+/// the API maps it to the scheduler priority of the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MissionPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Critical,
+}
+
+impl MissionPriority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissionPriority::Low => "low",
+            MissionPriority::Normal => "normal",
+            MissionPriority::High => "high",
+            MissionPriority::Critical => "critical",
+        }
+    }
+
+    /// One level lower, for delegated child work: a request
+    /// never starves behind its own children.
+    pub fn lowered(self) -> Self {
+        match self {
+            MissionPriority::Critical => MissionPriority::High,
+            MissionPriority::High => MissionPriority::Normal,
+            MissionPriority::Normal => MissionPriority::Low,
+            MissionPriority::Low => MissionPriority::Low,
+        }
+    }
+}
+
 /// One named mission: a model plus the defaults used when that
 /// mission runs. Missions live in the config file only; there is
 /// no separate mission store. See `[missions.<name>]` in the
 /// config, e.g. `[missions.code]` with `model`, `system`,
-/// `context`, `temperature`, `top_p`, `max_tokens`.
+/// `context`, `temperature`, `top_p`, `max_tokens`, and the
+/// orchestration fields `role`, `can_delegate_to`, `priority`.
+/// Every orchestration field is serde-default, so a config
+/// written before they existed parses unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MissionConfig {
     /// Path to a GGUF file, or a registered model name. A
     /// registered name is resolved through the model registry
     /// (same rules as `falcon inspect <name>`); a path that
-    /// exists on disk wins.
+    /// exists on disk wins. A leading `~` or `~/` is expanded
+    /// to the home directory; a bare registered name is not a
+    /// path and is left alone.
+    #[serde(deserialize_with = "deserialize_mission_model")]
     pub model: String,
     /// System prompt sent as the first turn, when set.
     #[serde(default)]
@@ -56,6 +131,17 @@ pub struct MissionConfig {
     /// Max tokens to generate. Default 128.
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// Role label: chat, coder, embeddings or custom.
+    /// Default custom (no role behaviour).
+    #[serde(default)]
+    pub role: MissionRole,
+    /// Missions this mission may delegate to, by name. Empty
+    /// (the default) means no delegation at all.
+    #[serde(default)]
+    pub can_delegate_to: Vec<String>,
+    /// Scheduler priority. Default normal.
+    #[serde(default)]
+    pub priority: MissionPriority,
 }
 
 impl MissionConfig {
@@ -77,20 +163,135 @@ impl MissionConfig {
     }
 }
 
+/// True when a bind host only reaches this machine: a loopback
+/// IP (127.0.0.0/8, ::1, bracketed or not) or the name
+/// `localhost`. Anything else, including 0.0.0.0, :: and other
+/// hostnames, counts as network-facing.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 fn default_model_dir() -> PathBuf {
     default_data_dir().join("models")
 }
 
-/// The FALCON data dir: `~/.local/share/falcon` (XDG), or `.falcon`
-/// next to the working directory when HOME is not set.
-pub fn default_data_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("falcon")
+/// Expand a leading `~` or `~/` (also `~\` for a config file
+/// shared with Windows) to `home`. `~user` forms are not
+/// expanded: there is no portable passwd lookup here, and
+/// guessing would be worse than leaving the path literal.
+/// With no home directory the path is returned unchanged.
+fn expand_tilde_with(path: &Path, home: Option<&Path>) -> PathBuf {
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return path.to_path_buf();
+    };
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if text == "~" {
+        return home.to_path_buf();
+    }
+    for prefix in ["~/", "~\\"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return home.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Expand a leading tilde in a config path using the
+/// per-OS home directory (`paths::home_dir`, so `USERPROFILE`
+/// on Windows where `HOME` is normally unset).
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let home = paths::home_dir();
+    expand_tilde_with(path, home.as_deref())
+}
+
+fn deserialize_mission_model<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let model = String::deserialize(deserializer)?;
+    if model == "~" || model.starts_with("~/") || model.starts_with("~\\") {
+        Ok(expand_tilde(Path::new(&model))
+            .to_string_lossy()
+            .into_owned())
     } else {
-        PathBuf::from(".falcon")
+        Ok(model)
+    }
+}
+
+/// The FALCON data dir for this OS: `~/.local/share/falcon`
+/// on Linux (or `$XDG_DATA_HOME/falcon` when that holds an
+/// absolute path), `%LOCALAPPDATA%\Falcon` on Windows,
+/// `~/Library/Application Support/Falcon` on macOS, or
+/// `.falcon` next to the working directory when the
+/// environment names no per-user location. The one logic
+/// lives in `crate::paths`; this wrapper keeps the name
+/// existing callers use. Linux with no XDG variables set is
+/// byte-identical to the historical default.
+pub fn default_data_dir() -> PathBuf {
+    paths::data_dir()
+}
+
+/// Env var that overrides the data dir for one process. A
+/// portable install (Talisman) sets this so every store lands
+/// next to the binary instead of in the home directory. Same
+/// shape as the GUI's `FALCON_GUI_DATA_DIR` hook.
+pub const DATA_DIR_ENV_VAR: &str = "FALCON_DATA_DIR";
+
+/// The one data-dir resolution path. Precedence: the
+/// `FALCON_DATA_DIR` env var (non-empty), then the configured
+/// `data_dir` when the caller has a config in hand, then
+/// `default_data_dir()`. The env override itself is
+/// unchanged on every OS. Callers with a config pass
+/// `Some(&config.data_dir)`; that is what makes an explicit
+/// `--config` file's `data_dir` win over the default config
+/// file. With neither env nor config set, the result is
+/// the per-OS default; on Linux with no XDG variables set
+/// that is exactly the old default, so nothing moves for
+/// existing installs.
+pub fn resolve_data_dir(configured: Option<&Path>) -> PathBuf {
+    resolve_data_dir_with(std::env::var_os(DATA_DIR_ENV_VAR), configured)
+}
+
+fn resolve_data_dir_with(env: Option<std::ffi::OsString>, configured: Option<&Path>) -> PathBuf {
+    if let Some(dir) = env.filter(|dir| !dir.is_empty()) {
+        return expand_tilde(&PathBuf::from(dir));
+    }
+    match configured {
+        Some(dir) if !dir.as_os_str().is_empty() => expand_tilde(dir),
+        _ => default_data_dir(),
+    }
+}
+
+/// Resolve the data dir when no config is in hand: env var,
+/// then the `data_dir` from the default config file
+/// (`default_config_path()` when it exists), then the
+/// built-in default. A config file that fails to parse falls
+/// back to the default here because the path helpers that use
+/// this cannot return an error; the startup config load still
+/// reports the bad file loudly in every flow that loads one.
+/// Callers that already loaded a config (including from an
+/// explicit `--config` path) should use `resolve_data_dir`
+/// with that config instead, so the file they loaded is the
+/// one that decides.
+pub fn resolved_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os(DATA_DIR_ENV_VAR).filter(|dir| !dir.is_empty()) {
+        return expand_tilde(&PathBuf::from(dir));
+    }
+    match load(None) {
+        Ok(config) => config.data_dir,
+        Err(_) => default_data_dir(),
     }
 }
 
@@ -99,6 +300,7 @@ pub fn default_data_dir() -> PathBuf {
 /// default, a set field replaces it for every generation request
 /// that does not name its own value. Request fields always win.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiSamplingConfig {
     /// Sampling temperature, 0.0-2.0 (0 = greedy).
     #[serde(default)]
@@ -122,10 +324,16 @@ pub struct ApiSamplingConfig {
     /// Max tokens to generate when a request does not say.
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// Threads for prompt processing (batch decode). Unset keeps
+    /// the backend default; `falcon serve` fills in the hardware
+    /// thread count when neither flag nor config sets it.
+    #[serde(default)]
+    pub batch_threads: Option<u32>,
 }
 
 /// API configuration (the server itself lands in Phase 9).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiConfig {
     /// Bind address. Default `127.0.0.1` - never `0.0.0.0` by default.
     #[serde(default = "default_api_host")]
@@ -165,6 +373,7 @@ impl Default for ApiConfig {
 /// Memory-budget configuration (enforced in Phase 7; declared here
 /// so the config shape does not change under users later).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryConfig {
     /// Optional hard cap on RAM FALCON may reserve, in bytes.
     /// `None` means "no explicit cap beyond the OS headroom rule".
@@ -207,6 +416,7 @@ impl Default for MemoryConfig {
 
 /// GPU configuration (Phase 10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GpuConfig {
     /// Default layers to offload when a load does not name a
     /// count. `None` means CPU-only unless the caller asks. `Some(0)`
@@ -232,6 +442,7 @@ impl Default for GpuConfig {
 /// default only when the user says so: when disabled, the API
 /// records nothing and `GET /metrics` reports zeros.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
     /// Record metrics, timing splits and diagnostics.
     #[serde(default = "default_telemetry_enabled")]
@@ -250,6 +461,7 @@ impl Default for TelemetryConfig {
 
 /// Logging configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     /// One of `trace`, `debug`, `info`, `warn`, `error` (case-insensitive).
     #[serde(default = "default_log_level")]
@@ -269,34 +481,85 @@ impl Default for LoggingConfig {
 }
 
 /// The whole runtime configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FalconConfig {
     /// Directory where local GGUF models are discovered (Phase 5).
-    #[serde(default = "default_model_dir")]
+    /// In the config file this is optional: when unset it is
+    /// derived as `<data_dir>/models`, which with no `data_dir`
+    /// either is `models` inside the per-OS default data dir
+    /// (the historical `~/.local/share/falcon/models` on Linux).
     pub model_dir: PathBuf,
     /// Directory for runtime data: run history (`runs.jsonl`)
-    /// and API keys. Default `~/.local/share/falcon`.
-    #[serde(default = "default_data_dir")]
+    /// and API keys. Default is the per-OS data dir from
+    /// `default_data_dir` (`~/.local/share/falcon` on Linux).
     pub data_dir: PathBuf,
     /// API configuration.
-    #[serde(default)]
     pub api: ApiConfig,
     /// Memory-budget configuration.
-    #[serde(default)]
     pub memory: MemoryConfig,
     /// GPU configuration.
-    #[serde(default)]
     pub gpu: GpuConfig,
     /// Telemetry configuration.
-    #[serde(default)]
     pub telemetry: TelemetryConfig,
     /// Logging configuration.
-    #[serde(default)]
     pub logging: LoggingConfig,
     /// Named missions, keyed by mission name (`[missions.<name>]`).
     /// Empty by default; a config with no missions is valid.
-    #[serde(default)]
     pub missions: BTreeMap<String, MissionConfig>,
+}
+
+/// Deserialization shape for `FalconConfig`. The two path fields
+/// stay optional here so an unset `model_dir` can be derived
+/// from the effective `data_dir` instead of always falling back
+/// to the built-in default, while an explicit `model_dir` (even
+/// one equal to the old default) is preserved as written apart
+/// from tilde expansion.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFalconConfig {
+    #[serde(default)]
+    model_dir: Option<PathBuf>,
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+    #[serde(default)]
+    api: ApiConfig,
+    #[serde(default)]
+    memory: MemoryConfig,
+    #[serde(default)]
+    gpu: GpuConfig,
+    #[serde(default)]
+    telemetry: TelemetryConfig,
+    #[serde(default)]
+    logging: LoggingConfig,
+    #[serde(default)]
+    missions: BTreeMap<String, MissionConfig>,
+}
+
+impl<'de> Deserialize<'de> for FalconConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawFalconConfig::deserialize(deserializer)?;
+        let data_dir = raw
+            .data_dir
+            .map(|dir| expand_tilde(&dir))
+            .unwrap_or_else(default_data_dir);
+        let model_dir = raw
+            .model_dir
+            .map(|dir| expand_tilde(&dir))
+            .unwrap_or_else(|| data_dir.join("models"));
+        Ok(Self {
+            model_dir,
+            data_dir,
+            api: raw.api,
+            memory: raw.memory,
+            gpu: raw.gpu,
+            telemetry: raw.telemetry,
+            logging: raw.logging,
+            missions: raw.missions,
+        })
+    }
 }
 
 impl Default for FalconConfig {
@@ -312,6 +575,120 @@ impl Default for FalconConfig {
             missions: BTreeMap::new(),
         }
     }
+}
+
+/// Known keys per table, for the unknown-key precheck in
+/// `from_toml`. `deny_unknown_fields` on every section is the
+/// backstop for direct serde use; this table exists so the
+/// error can name the full dotted key (`api.prot`), which serde
+/// alone does not report. Keep in step with the structs above:
+/// a key added to a struct but not here would be rejected, so
+/// add new keys to both places.
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "model_dir",
+    "data_dir",
+    "api",
+    "memory",
+    "gpu",
+    "telemetry",
+    "logging",
+    "missions",
+];
+const API_KEYS: &[&str] = &["host", "port", "admin_token", "sampling"];
+const API_SAMPLING_KEYS: &[&str] = &[
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "repeat_penalty",
+    "seed",
+    "max_tokens",
+    "batch_threads",
+];
+const MEMORY_KEYS: &[&str] = &["max_ram_bytes", "max_vram_bytes", "os_headroom_bytes"];
+const GPU_KEYS: &[&str] = &["default_layers"];
+const TELEMETRY_KEYS: &[&str] = &["enabled"];
+const LOGGING_KEYS: &[&str] = &["level"];
+const MISSION_KEYS: &[&str] = &[
+    "model",
+    "system",
+    "context",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "role",
+    "can_delegate_to",
+    "priority",
+];
+
+fn unknown_key_error(key: &str, source: Option<&Path>) -> FalconError {
+    FalconError::config(format!(
+        "unknown config key '{key}'{}: check the spelling or remove it; \
+         unknown keys are rejected so a typo cannot silently keep a default \
+         (see docs/CONFIGURATION.md)",
+        source
+            .map(|p| format!(" in {}", p.display()))
+            .unwrap_or_default()
+    ))
+}
+
+fn check_known_keys(
+    table: &toml::Table,
+    known: &[&str],
+    prefix: &str,
+    source: Option<&Path>,
+) -> Result<()> {
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            let dotted = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            return Err(unknown_key_error(&dotted, source));
+        }
+    }
+    Ok(())
+}
+
+/// Reject unknown keys with the full dotted name before serde
+/// runs. A file that is not even valid TOML, or whose sections
+/// have the wrong shape, is left for the serde parse to report.
+fn reject_unknown_keys(text: &str, source: Option<&Path>) -> Result<()> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    let table = &table;
+    check_known_keys(table, TOP_LEVEL_KEYS, "", source)?;
+    for (section, known) in [
+        ("memory", MEMORY_KEYS),
+        ("gpu", GPU_KEYS),
+        ("telemetry", TELEMETRY_KEYS),
+        ("logging", LOGGING_KEYS),
+    ] {
+        if let Some(section_table) = table.get(section).and_then(toml::Value::as_table) {
+            check_known_keys(section_table, known, section, source)?;
+        }
+    }
+    if let Some(api) = table.get("api").and_then(toml::Value::as_table) {
+        check_known_keys(api, API_KEYS, "api", source)?;
+        if let Some(sampling) = api.get("sampling").and_then(toml::Value::as_table) {
+            check_known_keys(sampling, API_SAMPLING_KEYS, "api.sampling", source)?;
+        }
+    }
+    if let Some(missions) = table.get("missions").and_then(toml::Value::as_table) {
+        for (name, mission) in missions {
+            if let Some(mission_table) = mission.as_table() {
+                check_known_keys(
+                    mission_table,
+                    MISSION_KEYS,
+                    &format!("missions.{name}"),
+                    source,
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl FalconConfig {
@@ -355,6 +732,28 @@ impl FalconConfig {
                 ));
             }
         }
+        // Binding beyond loopback exposes generation and the
+        // info endpoints to the network. That is allowed, but
+        // only with a configured admin token: a generated token
+        // printed once at startup is too easy to lose track of
+        // for a network-facing server, and the info endpoints
+        // rely on it off loopback.
+        if !is_loopback_host(&self.api.host)
+            && self
+                .api
+                .admin_token
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+        {
+            return Err(FalconError::invalid_config(
+                "api.host",
+                format!(
+                    "'{}' is not a loopback address: set api.admin_token                      before binding beyond loopback, or bind 127.0.0.1",
+                    self.api.host
+                ),
+                source.map(Path::to_path_buf),
+            ));
+        }
         // Server sampling defaults use the same ranges the API
         // checks per request, so a bad default fails at startup
         // with the config key named, not on the first request.
@@ -396,17 +795,25 @@ impl FalconConfig {
             }
         }
         if let Some(r) = sampling.repeat_penalty {
-            if !(r > 0.0) {
+            if !(r > 0.0 && r <= 10.0) {
                 return Err(bad_sampling(
                     "repeat_penalty",
-                    "must be greater than 0.0".to_string(),
+                    "must be greater than 0.0 and at most 10.0".to_string(),
                 ));
             }
         }
         if let Some(n) = sampling.max_tokens {
-            if n == 0 {
+            if n == 0 || n > 1_048_576 {
                 return Err(bad_sampling(
                     "max_tokens",
+                    "must be between 1 and 1048576".to_string(),
+                ));
+            }
+        }
+        if let Some(n) = sampling.batch_threads {
+            if n == 0 {
+                return Err(bad_sampling(
+                    "batch_threads",
                     "must be greater than 0".to_string(),
                 ));
             }
@@ -500,6 +907,29 @@ impl FalconConfig {
                     ));
                 }
             }
+            for target in &mission.can_delegate_to {
+                if target.trim().is_empty() {
+                    return Err(FalconError::invalid_config(
+                        format!("{key}.can_delegate_to"),
+                        "mission names must not be empty",
+                        source.map(Path::to_path_buf),
+                    ));
+                }
+                if target == name {
+                    return Err(FalconError::invalid_config(
+                        format!("{key}.can_delegate_to"),
+                        "a mission cannot delegate to itself",
+                        source.map(Path::to_path_buf),
+                    ));
+                }
+                if !self.missions.contains_key(target) {
+                    return Err(FalconError::invalid_config(
+                        format!("{key}.can_delegate_to"),
+                        format!("unknown mission '{target}'"),
+                        source.map(Path::to_path_buf),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -531,6 +961,7 @@ impl FalconConfig {
 
     /// Parse TOML text. `source` is used only in error messages.
     pub fn from_toml(text: &str, source: Option<&Path>) -> Result<Self> {
+        reject_unknown_keys(text, source)?;
         let config: FalconConfig = toml::from_str(text).map_err(|e| {
             FalconError::config(format!(
                 "failed to parse config{}: {e}",
@@ -553,15 +984,15 @@ impl FalconConfig {
     }
 }
 
-/// The default config path: `~/.config/falcon/config.toml`.
-/// Returns `None` when `HOME` is not set.
+/// The default config path for this OS:
+/// `~/.config/falcon/config.toml` on Linux (or
+/// `$XDG_CONFIG_HOME/falcon/config.toml`),
+/// `%APPDATA%\Falcon\config.toml` on Windows,
+/// `~/Library/Application Support/Falcon/config.toml` on
+/// macOS. Returns `None` when the environment names no
+/// per-user location. The one logic lives in `crate::paths`.
 pub fn default_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join("falcon")
-            .join("config.toml")
-    })
+    paths::config_path()
 }
 
 /// Load the runtime configuration.
@@ -585,6 +1016,47 @@ pub fn load(path: Option<&Path>) -> Result<FalconConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_dir_resolution_precedence() {
+        let custom = Path::new("/tmp/falcon-custom-data");
+        // Env var wins over a configured dir: a portable
+        // launcher can redirect one process without editing
+        // the user's config file.
+        assert_eq!(
+            resolve_data_dir_with(
+                Some(std::ffi::OsString::from("/tmp/falcon-portable")),
+                Some(custom)
+            ),
+            PathBuf::from("/tmp/falcon-portable")
+        );
+        // Configured dir wins over the built-in default.
+        assert_eq!(resolve_data_dir_with(None, Some(custom)), custom);
+        // Neither set: exactly the old default, nothing moves.
+        assert_eq!(resolve_data_dir_with(None, None), default_data_dir());
+        // Empty values count as unset, never as a relative
+        // empty path.
+        assert_eq!(
+            resolve_data_dir_with(Some(std::ffi::OsString::new()), Some(custom)),
+            custom
+        );
+        assert_eq!(
+            resolve_data_dir_with(None, Some(Path::new(""))),
+            default_data_dir()
+        );
+    }
+
+    #[test]
+    fn custom_data_dir_parses_from_toml() {
+        let config =
+            FalconConfig::from_toml("data_dir = \"/tmp/falcon-custom-data\"\n", None).unwrap();
+        assert_eq!(config.data_dir, PathBuf::from("/tmp/falcon-custom-data"));
+        // Unset stays the built-in default.
+        assert_eq!(
+            FalconConfig::from_toml("", None).unwrap().data_dir,
+            default_data_dir()
+        );
+    }
 
     #[test]
     fn telemetry_defaults_to_enabled() {
@@ -780,6 +1252,67 @@ mod tests {
     }
 
     #[test]
+    fn mission_orchestration_fields_parse_and_default() {
+        // Old shape: no role fields at all.
+        let config = FalconConfig::from_toml("[missions.chat]\nmodel = \"qwen\"\n", None).unwrap();
+        let chat = config.mission("chat").unwrap();
+        assert_eq!(chat.role, MissionRole::Custom);
+        assert!(chat.can_delegate_to.is_empty());
+        assert_eq!(chat.priority, MissionPriority::Normal);
+
+        let config = FalconConfig::from_toml(
+            "[missions.chat]\nmodel = \"qwen\"\nrole = \"chat\"\n\
+             can_delegate_to = [\"code\"]\npriority = \"high\"\n\
+             [missions.code]\nmodel = \"coder\"\nrole = \"coder\"\n",
+            None,
+        )
+        .unwrap();
+        let chat = config.mission("chat").unwrap();
+        assert_eq!(chat.role, MissionRole::Chat);
+        assert_eq!(chat.can_delegate_to, vec!["code".to_string()]);
+        assert_eq!(chat.priority, MissionPriority::High);
+        assert_eq!(config.mission("code").unwrap().role, MissionRole::Coder);
+    }
+
+    #[test]
+    fn mission_delegation_targets_are_validated() {
+        let err = FalconConfig::from_toml(
+            "[missions.chat]\nmodel = \"q\"\ncan_delegate_to = [\"nope\"]\n",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("can_delegate_to"), "{err}");
+        let err = FalconConfig::from_toml(
+            "[missions.chat]\nmodel = \"q\"\ncan_delegate_to = [\"chat\"]\n",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("itself"), "{err}");
+        let err =
+            FalconConfig::from_toml("[missions.chat]\nmodel = \"q\"\nrole = \"boss\"\n", None)
+                .unwrap_err();
+        assert!(matches!(err, FalconError::Config(_)), "{err}");
+    }
+
+    #[test]
+    fn non_loopback_bind_needs_a_configured_token() {
+        let err = FalconConfig::from_toml("[api]\nhost = \"0.0.0.0\"\n", None).unwrap_err();
+        assert!(err.to_string().contains("api.host"), "{err}");
+        assert!(err.to_string().contains("admin_token"), "{err}");
+        FalconConfig::from_toml(
+            "[api]\nhost = \"0.0.0.0\"\nadmin_token = \"secret\"\n",
+            None,
+        )
+        .unwrap();
+        FalconConfig::from_toml("[api]\nhost = \"::1\"\n", None).unwrap();
+        FalconConfig::from_toml("[api]\nhost = \"[::1]\"\n", None).unwrap();
+        FalconConfig::from_toml("[api]\nhost = \"localhost\"\n", None).unwrap();
+        assert!(is_loopback_host("127.0.0.5"));
+        assert!(!is_loopback_host("::"));
+        assert!(!is_loopback_host("192.168.1.10"));
+    }
+
+    #[test]
     fn api_sampling_defaults_parse_and_default_to_unset() {
         let config = FalconConfig::from_toml(
             "[api.sampling]\ntemperature = 0.2\ntop_k = 20\ntop_p = 0.95\nmin_p = 0.05\nrepeat_penalty = 1.05\nseed = 42\nmax_tokens = 64\n",
@@ -816,5 +1349,37 @@ mod tests {
                 FalconConfig::from_toml(&format!("[api.sampling]\n{toml}\n"), None).unwrap_err();
             assert!(err.to_string().contains(key), "{toml}: {err}");
         }
+    }
+
+    #[test]
+    fn tilde_expansion_forms() {
+        let home = Path::new("/tmp/falcon-home");
+        assert_eq!(expand_tilde_with(Path::new("~"), Some(home)), home);
+        assert_eq!(
+            expand_tilde_with(Path::new("~/models"), Some(home)),
+            home.join("models")
+        );
+        // Absolute and relative paths pass through untouched.
+        assert_eq!(
+            expand_tilde_with(Path::new("/srv/models"), Some(home)),
+            PathBuf::from("/srv/models")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("models"), Some(home)),
+            PathBuf::from("models")
+        );
+        // ~user is not guessed, and no home means literal.
+        assert_eq!(
+            expand_tilde_with(Path::new("~someone/models"), Some(home)),
+            PathBuf::from("~someone/models")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("~/models"), None),
+            PathBuf::from("~/models")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("~/models"), Some(Path::new(""))),
+            PathBuf::from("~/models")
+        );
     }
 }
