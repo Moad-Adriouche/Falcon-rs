@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use falcon_core::locking::LockRecover;
 use serde::Serialize;
 
 use crate::performance::GenerationTiming;
@@ -63,6 +64,34 @@ pub struct MetricsSnapshot {
     pub backend_eval_ms: TimingStats,
     pub prompt_eval_ms: TimingStats,
     pub admission_ms: TimingStats,
+    /// Generations where KV prefix reuse could be measured
+    /// (both prompt counts reported). The denominator for
+    /// the reuse counters below: generations without backend
+    /// timings are not counted here and never read as zero
+    /// reuse.
+    pub kv_measured_generations: u64,
+    /// Measured generations that reused at least one prompt
+    /// token from the KV prefix cache.
+    pub kv_reuse_generations: u64,
+    /// Total prompt tokens served from the KV prefix cache
+    /// across measured generations.
+    pub kv_reused_tokens: u64,
+    /// Total full prompt tokens across measured generations,
+    /// the denominator of the reuse fraction.
+    pub kv_prompt_tokens: u64,
+}
+
+impl MetricsSnapshot {
+    /// Reused share of measured prompt tokens, 0.0 to 1.0.
+    /// `None` when no generation has been measured yet, so a
+    /// fresh process reports unknown instead of a fake 0%.
+    pub fn kv_reuse_fraction(&self) -> Option<f64> {
+        if self.kv_prompt_tokens == 0 {
+            None
+        } else {
+            Some(self.kv_reused_tokens as f64 / self.kv_prompt_tokens as f64)
+        }
+    }
 }
 
 /// Process metrics. `Clone` shares the same counters, so the API
@@ -82,6 +111,10 @@ pub struct Metrics {
     backend_eval_ms: Mutex<TimingStats>,
     prompt_eval_ms: Mutex<TimingStats>,
     admission_ms: Mutex<TimingStats>,
+    kv_measured_generations: AtomicU64,
+    kv_reuse_generations: AtomicU64,
+    kv_reused_tokens: AtomicU64,
+    kv_prompt_tokens: AtomicU64,
 }
 
 impl Metrics {
@@ -99,7 +132,7 @@ impl Metrics {
 
     pub fn record_load(&self, duration: Duration) {
         self.loads.fetch_add(1, Ordering::Relaxed);
-        self.load_ms.lock().unwrap().record(duration);
+        self.load_ms.lock_recover().record(duration);
     }
 
     pub fn record_load_error(&self) {
@@ -113,7 +146,7 @@ impl Metrics {
         self.generations.fetch_add(1, Ordering::Relaxed);
         self.tokens_generated
             .fetch_add(u64::from(timing.tokens_generated), Ordering::Relaxed);
-        self.generation_ms.lock().unwrap().record(timing.total);
+        self.generation_ms.lock_recover().record(timing.total);
         self.time_to_first_token_ms
             .lock()
             .unwrap()
@@ -132,13 +165,28 @@ impl Metrics {
                 .unwrap()
                 .record(Duration::from_secs_f64(backend.prompt_eval_ms / 1000.0));
         }
+        // KV prefix reuse, only when it was measurable for
+        // this generation (see
+        // `GenerationTiming::kv_reused_tokens`). Unmeasured
+        // generations move none of these counters, so the
+        // fraction is over measured prompt tokens only.
+        if let (Some(reused), Some(prompt)) = (timing.kv_reused_tokens(), timing.prompt_tokens) {
+            self.kv_measured_generations.fetch_add(1, Ordering::Relaxed);
+            if reused > 0 {
+                self.kv_reuse_generations.fetch_add(1, Ordering::Relaxed);
+            }
+            self.kv_reused_tokens
+                .fetch_add(u64::from(reused), Ordering::Relaxed);
+            self.kv_prompt_tokens
+                .fetch_add(u64::from(prompt), Ordering::Relaxed);
+        }
     }
 
     /// Scheduler admission latency: submit to lease. Near zero in
     /// the API path (admission is immediate or refused); the
     /// scheduler benches measure real queue time.
     pub fn record_admission(&self, duration: Duration) {
-        self.admission_ms.lock().unwrap().record(duration);
+        self.admission_ms.lock_recover().record(duration);
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -149,13 +197,17 @@ impl Metrics {
             errors: self.errors.load(Ordering::Relaxed),
             loads: self.loads.load(Ordering::Relaxed),
             load_errors: self.load_errors.load(Ordering::Relaxed),
-            load_ms: *self.load_ms.lock().unwrap(),
-            generation_ms: *self.generation_ms.lock().unwrap(),
-            time_to_first_token_ms: *self.time_to_first_token_ms.lock().unwrap(),
-            falcon_work_ms: *self.falcon_work_ms.lock().unwrap(),
-            backend_eval_ms: *self.backend_eval_ms.lock().unwrap(),
-            prompt_eval_ms: *self.prompt_eval_ms.lock().unwrap(),
-            admission_ms: *self.admission_ms.lock().unwrap(),
+            load_ms: *self.load_ms.lock_recover(),
+            generation_ms: *self.generation_ms.lock_recover(),
+            time_to_first_token_ms: *self.time_to_first_token_ms.lock_recover(),
+            falcon_work_ms: *self.falcon_work_ms.lock_recover(),
+            backend_eval_ms: *self.backend_eval_ms.lock_recover(),
+            prompt_eval_ms: *self.prompt_eval_ms.lock_recover(),
+            admission_ms: *self.admission_ms.lock_recover(),
+            kv_measured_generations: self.kv_measured_generations.load(Ordering::Relaxed),
+            kv_reuse_generations: self.kv_reuse_generations.load(Ordering::Relaxed),
+            kv_reused_tokens: self.kv_reused_tokens.load(Ordering::Relaxed),
+            kv_prompt_tokens: self.kv_prompt_tokens.load(Ordering::Relaxed),
         }
     }
 }
@@ -222,6 +274,42 @@ mod tests {
         assert_eq!(snap.prompt_eval_ms.count, 0);
     }
 
+    fn generation_with(prompt: Option<u32>, evaluated: Option<u32>) -> GenerationTiming {
+        GenerationTiming {
+            total: Duration::from_millis(100),
+            tokens_generated: 2,
+            prompt_tokens: prompt,
+            backend: evaluated.map(|prompt_tokens| BackendTimings {
+                prompt_tokens,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn kv_reuse_counters_track_measured_generations_only() {
+        let metrics = Metrics::new();
+        // Fresh process: unknown, not 0%.
+        assert_eq!(metrics.snapshot().kv_reuse_fraction(), None);
+        // Reuse hit: 75 of 100 prompt tokens from the cache.
+        metrics.record_generation(&generation_with(Some(100), Some(25)));
+        // Measured miss: the whole prompt was evaluated.
+        metrics.record_generation(&generation_with(Some(50), Some(50)));
+        // Unmeasured: no backend timings. Moves no KV counter,
+        // so it cannot dilute the fraction as a fake miss.
+        metrics.record_generation(&generation_with(Some(1000), None));
+        // Inconsistent counts are unmeasured too.
+        metrics.record_generation(&generation_with(Some(10), Some(11)));
+        let snap = metrics.snapshot();
+        assert_eq!(snap.generations, 4);
+        assert_eq!(snap.kv_measured_generations, 2);
+        assert_eq!(snap.kv_reuse_generations, 1);
+        assert_eq!(snap.kv_reused_tokens, 75);
+        assert_eq!(snap.kv_prompt_tokens, 150);
+        assert_eq!(snap.kv_reuse_fraction(), Some(0.5));
+    }
+
     #[test]
     fn snapshot_serialises_to_json() {
         let metrics = Metrics::new();
@@ -230,5 +318,7 @@ mod tests {
         let text = serde_json::to_string(&snap).unwrap();
         assert!(text.contains("\"loads\":1"));
         assert!(text.contains("\"load_ms\""));
+        assert!(text.contains("\"kv_reused_tokens\":0"));
+        assert!(text.contains("\"kv_measured_generations\":0"));
     }
 }

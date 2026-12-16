@@ -7,6 +7,7 @@ license-file.workspace = true
 description = "FALCON.rs telemetry: lightweight metrics, per-generation timing split, diagnostics"
 
 [dependencies]
+falcon-core = { path = "../falcon-core", version = "0.1.0" }
 serde = { workspace = true }
 
 [dev-dependencies]

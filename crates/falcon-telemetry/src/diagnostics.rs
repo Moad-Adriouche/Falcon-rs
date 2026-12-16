@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use falcon_core::locking::LockRecover;
 use serde::Serialize;
 
 /// One recorded error: the message (truncated) and when it
@@ -101,7 +102,7 @@ impl Diagnostics {
         if message.len() > 256 {
             message.truncate(256);
         }
-        let mut errors = self.errors.lock().unwrap();
+        let mut errors = self.errors.lock_recover();
         if errors.len() >= self.max_records {
             errors.pop_front();
         }
@@ -113,7 +114,7 @@ impl Diagnostics {
 
     /// Record a backend selection for a model.
     pub fn record_selection(&self, backend: &str, model: &str) {
-        let mut selections = self.selections.lock().unwrap();
+        let mut selections = self.selections.lock_recover();
         if selections.len() >= self.max_records {
             selections.pop_front();
         }
@@ -129,8 +130,8 @@ impl Diagnostics {
             uptime_secs: self.uptime_secs(),
             rss_bytes: rss_bytes(),
             open_fds: open_fds(),
-            recent_errors: self.errors.lock().unwrap().iter().cloned().collect(),
-            recent_selections: self.selections.lock().unwrap().iter().cloned().collect(),
+            recent_errors: self.errors.lock_recover().iter().cloned().collect(),
+            recent_selections: self.selections.lock_recover().iter().cloned().collect(),
         }
     }
 }

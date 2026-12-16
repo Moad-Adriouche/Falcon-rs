@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use falcon_core::Result;
+use falcon_core::locking::LockRecover;
 
 use crate::estimator::MemoryEstimate;
 use crate::ram::{MemorySnapshot, RamBudget};
@@ -82,7 +83,7 @@ impl ReservationBook {
     ) -> Result<Reservation> {
         let ram_budget = RamBudget::from_snapshot(snapshot, config);
         let vram_budget = VramBudget::from_snapshot(snapshot, config);
-        let mut reservations = self.reservations.lock().unwrap();
+        let mut reservations = self.reservations.lock_recover();
         let reserved_ram: u64 = reservations.values().map(|r| r.ram_bytes).sum();
         let reserved_vram: u64 = reservations.values().map(|r| r.vram_bytes).sum();
         ram_budget.check(ram_bytes, reserved_ram)?;
@@ -91,7 +92,7 @@ impl ReservationBook {
                 budget.check(vram, reserved_vram)?;
             }
         }
-        let mut next = self.next_id.lock().unwrap();
+        let mut next = self.next_id.lock_recover();
         *next += 1;
         let reservation = Reservation {
             id: ReservationId(*next),
@@ -107,7 +108,7 @@ impl ReservationBook {
     /// releasing an unknown id is a no-op returning `None`, not an
     /// error, so unload paths stay simple.
     pub fn release(&self, id: ReservationId) -> Option<Reservation> {
-        self.reservations.lock().unwrap().remove(&id)
+        self.reservations.lock_recover().remove(&id)
     }
 
     pub fn reserved_ram(&self) -> u64 {
@@ -129,7 +130,7 @@ impl ReservationBook {
     }
 
     pub fn count(&self) -> usize {
-        self.reservations.lock().unwrap().len()
+        self.reservations.lock_recover().len()
     }
 
     /// Whether the VRAM part of `estimate` was actually checked.
@@ -168,6 +169,9 @@ mod tests {
             gpu_layers: None,
             gpu_offload_fraction: None,
             kv_bytes_per_token: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            compute_budget_bytes: None,
         })
     }
 
@@ -246,6 +250,9 @@ mod tests {
             gpu_layers: Some(12),
             gpu_offload_fraction: Some(0.5),
             kv_bytes_per_token: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            compute_budget_bytes: None,
         };
         let est = estimate(&in_);
         assert_eq!(book.vram_check(&est, &snap), VramCheck::UnknownTotal);

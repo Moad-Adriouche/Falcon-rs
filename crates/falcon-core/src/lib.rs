@@ -1,4 +1,5 @@
-//! `falcon-core`: errors, config, lifecycle, events, logging.
+//! `falcon-core`: errors, config, lifecycle, events, logging,
+//! and the shared MCP server registry.
 //!
 //! Shared foundation for the other crates. It depends on no other
 //! workspace crate.
@@ -7,11 +8,15 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod lifecycle;
+pub mod locking;
+pub mod mcp;
+pub mod paths;
 
 pub use config::{ApiConfig, ApiSamplingConfig, FalconConfig, MissionConfig, load as load_config};
 pub use error::{FalconError, Result};
 pub use events::FalconEvent;
 pub use lifecycle::{Runtime, RuntimeState};
+pub use mcp::{McpRegistry, McpServer, McpServerView};
 
 /// Crate version (from `Cargo.toml`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

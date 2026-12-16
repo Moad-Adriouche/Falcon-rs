@@ -2,7 +2,11 @@
 
 The config file is TOML, optional, and validated at startup: a
 bad file is a startup error, never a silent fallback to
-defaults. An example with every key is in
+defaults. Unknown keys are rejected and named with their full
+dotted path (for example `unknown config key 'api.prot'`), so a
+typo cannot silently keep a default. If a config written for an
+older version now fails this way, fix the spelling or remove
+the key it names. An example with every key is in
 `docs/EXAMPLE_CONFIG.toml`; copy it to use it:
 
 ```bash
@@ -19,16 +23,37 @@ falcon doctor
 
 ## Keys
 
-### `model_dir`
+### `model_dir` and `data_dir`
 
-Directory where local GGUF models are discovered. Default:
-`~/.local/share/falcon/models`. The model registry file lives
-next to it at `~/.local/share/falcon/registry.toml` and stores
-metadata only, never model weights.
+`data_dir` is the directory for runtime data (run history and
+API keys). Default: `~/.local/share/falcon`.
+
+`model_dir` is the directory where local GGUF models are
+discovered. When `model_dir` is not set, it is derived as
+`<data_dir>/models`. With neither key set that is the
+historical default `~/.local/share/falcon/models`, so existing
+installs see no change. The model registry file lives in
+`data_dir` (`registry.toml` next to the default `models`
+directory) and stores metadata only, never model weights.
 
 ```toml
-model_dir = "/home/moad/models"
+data_dir = "~/falcon-data"
+# model_dir is derived as ~/falcon-data/models here.
+# Set it explicitly to keep models somewhere else:
+# model_dir = "~/models"
 ```
+
+Path values may start with `~` or `~/`, meaning your home
+directory; this applies to `model_dir`, `data_dir`, and a
+mission `model` that is a path. The `~user` form is not
+expanded. Absolute and relative paths are used as written.
+
+Migration note: before this derivation existed, setting only
+`data_dir` left `model_dir` at
+`~/.local/share/falcon/models`. A config that sets a custom
+`data_dir` and no `model_dir` now looks for models under
+`<data_dir>/models` instead; no files are moved. To keep the
+old location, set `model_dir` explicitly.
 
 ### `[api]`
 
@@ -82,6 +107,8 @@ max_tokens = 128
 - `seed`: sampler seed. A set seed makes runs repeatable for
   the same model and prompt; greedy decoding ignores it.
 - `max_tokens`: greater than 0. Engine default 128.
+- `batch_threads`: threads for prompt processing. Unset keeps
+  the backend default.
 
 An out-of-range value is a startup error naming the key, for
 example `api.sampling.temperature`.
@@ -173,10 +200,15 @@ context = 4096                           # optional, default 4096
 temperature = 0.7                        # optional, default 0.7
 top_p = 0.9                              # optional, default 0.9
 max_tokens = 128                         # optional, default 128
+role = "coder"                           # optional: chat, coder, embeddings, custom
+can_delegate_to = []                     # optional missions this one may delegate to
+priority = "normal"                      # optional: low, normal, high, critical
 ```
 
 `falcon mission list/show/run` and `falcon chat --mission <name>`
-use a mission. The model is resolved at run time: an existing
+use a mission. A mission `model` that starts with `~/` is
+expanded against your home directory. The model is resolved at
+run time: an existing
 path wins, then a registered model name, then
 `<model_dir>/<name>[.gguf]`. An explicit CLI flag wins over the
 mission value, which wins over the built-in default.
@@ -191,7 +223,11 @@ came from. `falcon config get <key>` / `falcon config set <key>
 `gpu.default_layers`, `logging.level`, `telemetry.enabled`).
 `set` validates the key and the value before writing, so a bad
 value never reaches disk; it rewrites the whole file, so
-hand-written comments do not survive a `set`. `set <key> unset`
+hand-written comments do not survive a `set`. The rewrite also
+writes the effective `model_dir` and `data_dir` explicitly
+(with any `~` expanded), so after a `set` the model directory
+no longer follows later `data_dir` edits until you remove the
+`model_dir` line again. `set <key> unset`
 clears an optional key. `falcon config reset` deletes the file
 and restores defaults. `get api.admin_token` prints `<set>` or
 `unset`, never the token value.
@@ -203,7 +239,7 @@ Named API keys (D-21) are not config keys: they live in
 ## Validation errors
 
 `falcon doctor` reports config problems with the file, the key,
-and the reason, for example `api.port must be 1..=65535` or
-`logging.level: unknown log level 'loud'`. Fix the key it
-names; there is no fallback to defaults for a file that exists
-but is invalid.
+and the reason, for example `api.port must be 1..=65535`,
+`logging.level: unknown log level 'loud'`, or
+`unknown config key 'api.prot'`. Fix the key it names; there is
+no fallback to defaults for a file that exists but is invalid.

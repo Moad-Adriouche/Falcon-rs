@@ -4,13 +4,14 @@
 //! one JSON file per conversation in `<data dir>/conversations/`,
 //! and one JSON object per line in `<data dir>/runs.jsonl`.
 
+mod file_lock;
 pub mod projects;
 pub mod runs;
 pub mod store;
 
-pub use projects::{Project, ProjectStore, validate_project_name};
+pub use projects::{Project, ProjectStore, slugify_project_name, validate_project_name};
 pub use runs::{RunRecord, list_runs, record_run};
-pub use store::{Conversation, ConversationStore, Message};
+pub use store::{Conversation, ConversationStore, Message, normalize_tags};
 
 /// Seconds since the Unix epoch, or 0 when the clock is broken.
 pub fn now_unix() -> i64 {
