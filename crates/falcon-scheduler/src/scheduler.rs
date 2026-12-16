@@ -12,8 +12,8 @@
 //! Admission reserves memory first (Phase 7). When the budget
 //! does not fit, the scheduler does not unload anything itself:
 //! it returns the names to evict, the caller unloads them and
-//! tells the scheduler (`note_unloaded`), then calls `admit_next`
-//! again. A workload that cannot fit even after evicting
+//! tells the scheduler (`note_unloaded`), then retries admission.
+//! A workload that cannot fit even after evicting
 //! everything evictable fails with the memory reason instead of
 //! queueing forever.
 //!
@@ -22,8 +22,26 @@
 //! `admit_next` can admit waiting work and the model is
 //! available. Nothing here runs a generation; the engine does
 //! that (Phase 9 wires the two together).
+//!
+//! Lease ownership: `admit_next` admits whichever queued workload
+//! wins, so it is only for a dispatcher that owns every queued
+//! workload. A caller asking for its own workload must use
+//! `admit_specific` (or `submit_and_admit`): it gets its own
+//! lease, an eviction request for its own workload, or `None`,
+//! and another workload is never admitted, failed, or evicted
+//! for on its behalf.
+//!
+//! Retention: finished workloads (Completed, Failed, Cancelled)
+//! are kept only for the most recent 200 finishes, in finish
+//! order, so a long-running scheduler does not grow without
+//! bound. Queued and Running workloads are never evicted. An
+//! evicted workload is forgotten entirely: `workload` and
+//! `workload_state` return `None` for it, the same as an unknown
+//! id, so callers that need a failure reason must read it soon
+//! after the workload finishes. Status counts cover queued and
+//! running work only and are unaffected.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use falcon_backends::BackendId;
@@ -61,19 +79,23 @@ impl Default for SchedulerConfig {
     }
 }
 
-/// What `admit_next` decided.
+/// What an admission call decided.
 #[derive(Debug, Clone)]
 pub enum Admission {
     /// A workload was admitted; the lease holds its reservation.
+    /// With `admit_specific` the lease is always the caller's own
+    /// workload; with `admit_next` it is whichever workload won.
     Admitted(Lease),
     /// Nothing could be admitted right now: the queue is empty,
     /// every queued workload is blocked, or one just failed
-    /// allocation and was marked Failed.
+    /// allocation and was marked Failed. With `admit_specific`
+    /// this also means another workload is ahead and could run
+    /// first, or the caller's workload is unknown or not queued.
     None,
     /// Admit the head workload after evicting these loaded models.
     /// The caller unloads them, calls `note_unloaded` for each,
-    /// then calls `admit_next` again. A Running model is never
-    /// in this list.
+    /// then retries admission. A Running model is never in this
+    /// list.
     Evict(Vec<String>),
 }
 
@@ -96,6 +118,11 @@ pub struct SchedulerStatus {
     pub models_loaded: usize,
 }
 
+/// Finished workloads kept for state and failure-reason reads.
+/// Older finishes are forgotten; queued and running workloads do
+/// not count against this and are never evicted.
+const MAX_TERMINAL_RETAINED: usize = 200;
+
 /// Coordinates workloads against models, backends, and memory.
 pub struct Scheduler {
     memory: MemoryManager,
@@ -103,8 +130,13 @@ pub struct Scheduler {
     config: SchedulerConfig,
     queue: WorkloadQueue,
     leases: LeaseBook,
-    /// Every submitted workload, by id, with its current state.
+    /// Submitted workloads by id, with current state: every queued
+    /// and running workload, plus the most recent finishes.
     workloads: BTreeMap<WorkloadId, Workload>,
+    /// Finished workload ids in finish order, oldest first. The
+    /// front is evicted once more than MAX_TERMINAL_RETAINED
+    /// finishes are retained.
+    terminal_order: VecDeque<WorkloadId>,
     /// Models the scheduler has reserved for, for eviction.
     loaded: BTreeMap<String, LoadedModel>,
     /// Reported concurrency per backend. Unset backends default
@@ -130,6 +162,7 @@ impl Scheduler {
             queue: WorkloadQueue::new(),
             leases: LeaseBook::new(),
             workloads: BTreeMap::new(),
+            terminal_order: VecDeque::new(),
             loaded: BTreeMap::new(),
             backend_limits: BTreeMap::new(),
             next_workload_id: 0,
@@ -168,10 +201,14 @@ impl Scheduler {
         id
     }
 
+    /// Current state, or `None` for an unknown id or a finished
+    /// workload evicted past the retention bound.
     pub fn workload_state(&self, id: WorkloadId) -> Option<WorkloadState> {
         self.workloads.get(&id).map(|w| w.state)
     }
 
+    /// The workload record, or `None` for an unknown id or a
+    /// finished workload evicted past the retention bound.
     pub fn workload(&self, id: WorkloadId) -> Option<&Workload> {
         self.workloads.get(&id)
     }
@@ -196,13 +233,66 @@ impl Scheduler {
     }
 
     /// Admit the next workload, if any can run now.
+    ///
+    /// Dispatcher only: the returned lease belongs to whichever
+    /// queued workload wins admission, which may not be the
+    /// caller's. A caller asking for its own workload must use
+    /// `admit_specific` instead, so it can never be handed
+    /// another request's lease.
     pub fn admit_next(&mut self) -> Admission {
         self.admit_next_at(Instant::now())
     }
 
     /// Admit the next workload, ordering by effective priority at
-    /// `now`. Tests pass a fixed time to control aging.
+    /// `now`. Tests pass a fixed time to control aging. Same
+    /// dispatcher-only warning as `admit_next`.
     pub fn admit_next_at(&mut self, now: Instant) -> Admission {
+        self.admit_at(now, None)
+    }
+
+    /// Admit one specific workload, if it can run now.
+    ///
+    /// The caller gets its own lease, an eviction request for its
+    /// own workload, or `None` (wait or refuse). Another queued
+    /// workload is never admitted, failed, or evicted for by this
+    /// call, so the lease can never belong to another request.
+    ///
+    /// Priority still decides: if another workload ranks ahead in
+    /// effective priority and passes the model and backend caps,
+    /// this returns `None` and touches nothing, even when that
+    /// workload would then need an eviction or fail on memory.
+    /// Its owner drives that outcome by calling `admit_specific`
+    /// for itself. Workloads ahead that are blocked by a busy
+    /// model or backend do not block this one. An unknown or
+    /// no-longer-queued id also returns `None`.
+    pub fn admit_specific(&mut self, id: WorkloadId) -> Admission {
+        self.admit_specific_at(id, Instant::now())
+    }
+
+    /// Admit one specific workload, ordering by effective
+    /// priority at `now`. Tests pass a fixed time to control
+    /// aging. Same ownership rules as `admit_specific`.
+    pub fn admit_specific_at(&mut self, id: WorkloadId, now: Instant) -> Admission {
+        self.admit_at(now, Some(id))
+    }
+
+    /// Submit a workload and try to admit that same workload.
+    /// Returns its id and the decision; an admitted lease always
+    /// belongs to the returned id. This is the per-request entry
+    /// point: submit and admission cannot be split by another
+    /// caller's workload. Reaping expired leases first, when
+    /// wanted, stays with the caller, as with `admit_next`.
+    pub fn submit_and_admit(&mut self, workload: Workload) -> (WorkloadId, Admission) {
+        let id = self.submit(workload);
+        let decision = self.admit_specific(id);
+        (id, decision)
+    }
+
+    /// Shared admission core. `only` restricts admission to one
+    /// workload: the first queued workload that passes the model
+    /// and backend caps decides the outcome, and when that is not
+    /// `only`, the call refuses without touching anything.
+    fn admit_at(&mut self, now: Instant, only: Option<WorkloadId>) -> Admission {
         let aging = self.config.aging;
         for id in self.queue.ordered_ids(now, &aging) {
             let Some(candidate) = self.queue.get(id).cloned() else {
@@ -215,6 +305,14 @@ impl Scheduler {
                 >= self.backend_limit(&candidate.backend)
             {
                 continue;
+            }
+            if let Some(only) = only {
+                if id != only {
+                    // Another workload would win admission. Refuse
+                    // rather than hand its lease (or its eviction
+                    // or memory failure) to this caller.
+                    return Admission::None;
+                }
             }
             // A workload on a model that is already loaded reuses
             // the loaded reservation: only the estimate above what
@@ -441,9 +539,35 @@ impl Scheduler {
     }
 
     fn set_state(&mut self, id: WorkloadId, state: WorkloadState, error: Option<String>) {
+        let finished = matches!(
+            state,
+            WorkloadState::Completed | WorkloadState::Failed | WorkloadState::Cancelled
+        );
         if let Some(workload) = self.workloads.get_mut(&id) {
+            let was_finished = matches!(
+                workload.state,
+                WorkloadState::Completed | WorkloadState::Failed | WorkloadState::Cancelled
+            );
             workload.state = state;
             workload.last_error = error;
+            if finished && !was_finished {
+                self.terminal_order.push_back(id);
+            }
+        }
+        if finished {
+            self.evict_old_terminal();
+        }
+    }
+
+    /// Forget the oldest finishes beyond the retention bound.
+    /// Only ids in `terminal_order` are removed, and an id enters
+    /// that queue only by finishing, so queued and running
+    /// workloads can never be evicted here.
+    fn evict_old_terminal(&mut self) {
+        while self.terminal_order.len() > MAX_TERMINAL_RETAINED {
+            if let Some(oldest) = self.terminal_order.pop_front() {
+                self.workloads.remove(&oldest);
+            }
         }
     }
 
@@ -489,6 +613,9 @@ mod tests {
             gpu_layers: None,
             gpu_offload_fraction: None,
             kv_bytes_per_token: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            compute_budget_bytes: None,
         }
     }
 
@@ -853,5 +980,262 @@ mod tests {
         assert!(s.note_unloaded("a"));
         assert_eq!(s.reserved_ram(), 0);
         assert!(!s.note_unloaded("a"));
+    }
+
+    #[test]
+    fn admit_specific_never_hands_out_another_workloads_lease() {
+        let mut s = scheduler();
+        // Two requests for the same model. The first is still
+        // queued, as it is while its caller evicts or cancels:
+        // admit_next would hand its lease to the second caller.
+        let first = s.submit(workload("a", Priority::Normal, 1024));
+        let second = s.submit(workload("a", Priority::Normal, 1024));
+        assert!(matches!(
+            s.admit_specific_at(second, now()),
+            Admission::None
+        ));
+        // Nothing was admitted or reserved on the second call.
+        assert_eq!(s.workload_state(first), Some(WorkloadState::Queued));
+        assert_eq!(s.workload_state(second), Some(WorkloadState::Queued));
+        assert_eq!(s.running_len(), 0);
+        assert_eq!(s.reserved_ram(), 0);
+        // The owner gets its own lease.
+        let lease = match s.admit_specific_at(first, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, first);
+        // While the model is busy the second caller is refused,
+        // then admitted with its own lease once the model frees.
+        assert!(matches!(
+            s.admit_specific_at(second, now()),
+            Admission::None
+        ));
+        s.complete(lease.id, WorkloadOutcome::Completed).unwrap();
+        let lease = match s.admit_specific_at(second, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, second);
+    }
+
+    #[test]
+    fn admit_specific_keeps_priority_without_stealing() {
+        let mut s = scheduler();
+        let low = s.submit(workload("a", Priority::Low, 1024));
+        let high = s.submit(workload("b", Priority::High, 1024));
+        // Low submitted first, but high ranks ahead: low is
+        // refused instead of jumping the queue, and high is not
+        // admitted by low's call.
+        assert!(matches!(s.admit_specific_at(low, now()), Admission::None));
+        assert_eq!(s.workload_state(low), Some(WorkloadState::Queued));
+        assert_eq!(s.workload_state(high), Some(WorkloadState::Queued));
+        let lease = match s.admit_specific_at(high, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, high);
+    }
+
+    #[test]
+    fn admit_specific_is_not_blocked_by_a_busy_model_ahead_of_it() {
+        let mut s = scheduler();
+        let running = s.submit(workload_on("a", "cpu", Priority::Normal, 1024));
+        assert!(matches!(
+            s.admit_specific_at(running, now()),
+            Admission::Admitted(_)
+        ));
+        // Queued behind a busy model, then a workload for a free
+        // model and backend: no head-of-line blocking, and the
+        // blocked workload stays queued for its owner.
+        let blocked = s.submit(workload_on("a", "cpu", Priority::Normal, 1024));
+        let free = s.submit(workload_on("b", "gpu", Priority::Normal, 1024));
+        let lease = match s.admit_specific_at(free, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, free);
+        assert_eq!(s.workload_state(blocked), Some(WorkloadState::Queued));
+    }
+
+    #[test]
+    fn admit_specific_never_evicts_or_fails_for_another_workload() {
+        // 1 GiB cap, a loaded model holds about 364 MiB. The
+        // first workload needs an eviction; the second caller
+        // must not be handed that eviction decision.
+        let mut s = scheduler_with_cap(1 * 1024 * 1024 * 1024);
+        s.note_loaded("old", &inputs(300 * 1024 * 1024)).unwrap();
+        let first = s.submit(workload("new", Priority::Normal, 600 * 1024 * 1024));
+        let second = s.submit(workload("other", Priority::Normal, 1024));
+        assert!(matches!(
+            s.admit_specific_at(second, now()),
+            Admission::None
+        ));
+        assert_eq!(s.workload_state(first), Some(WorkloadState::Queued));
+        assert_eq!(s.workload_state(second), Some(WorkloadState::Queued));
+        // The owner gets the eviction decision for its workload.
+        let names = match s.admit_specific_at(first, now()) {
+            Admission::Evict(names) => names,
+            other => panic!("expected Evict, got {other:?}"),
+        };
+        assert_eq!(names, vec!["old".to_string()]);
+    }
+
+    #[test]
+    fn admit_specific_memory_failure_only_fails_the_owner() {
+        // 1 GiB cap. The first workload can never fit; the second
+        // caller must not fail it or jump ahead of it. The owner
+        // still fails fast, then the second workload runs.
+        let mut s = scheduler_with_cap(1 * 1024 * 1024 * 1024);
+        let first = s.submit(workload("huge", Priority::Normal, 2 * 1024 * 1024 * 1024));
+        let second = s.submit(workload("small", Priority::Normal, 1024));
+        assert!(matches!(
+            s.admit_specific_at(second, now()),
+            Admission::None
+        ));
+        assert_eq!(s.workload_state(first), Some(WorkloadState::Queued));
+        assert!(s.workload(first).unwrap().last_error.is_none());
+        assert!(matches!(s.admit_specific_at(first, now()), Admission::None));
+        assert_eq!(s.workload_state(first), Some(WorkloadState::Failed));
+        let lease = match s.admit_specific_at(second, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, second);
+    }
+
+    #[test]
+    fn admit_specific_unknown_or_finished_id_admits_nothing() {
+        let mut s = scheduler();
+        let queued = s.submit(workload("a", Priority::Normal, 1024));
+        assert!(matches!(
+            s.admit_specific_at(WorkloadId(99), now()),
+            Admission::None
+        ));
+        assert_eq!(s.workload_state(queued), Some(WorkloadState::Queued));
+        assert_eq!(s.running_len(), 0);
+        let lease = match s.admit_specific_at(queued, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        s.complete(lease.id, WorkloadOutcome::Completed).unwrap();
+        // Already finished: refused, not re-admitted.
+        assert!(matches!(
+            s.admit_specific_at(queued, now()),
+            Admission::None
+        ));
+        assert_eq!(s.running_len(), 0);
+    }
+
+    #[test]
+    fn submit_and_admit_only_admits_the_submitted_workload() {
+        let mut s = scheduler();
+        let first = s.submit(workload("a", Priority::Normal, 1024));
+        // A competing request submitted while the first is queued
+        // is refused, never handed the first workload's lease.
+        let (second, decision) = s.submit_and_admit(workload("a", Priority::Normal, 1024));
+        assert!(matches!(decision, Admission::None));
+        assert_eq!(s.workload_state(first), Some(WorkloadState::Queued));
+        assert_eq!(s.workload_state(second), Some(WorkloadState::Queued));
+        assert_eq!(s.running_len(), 0);
+        // On an empty queue the submitted workload is admitted
+        // with a lease that names its own id.
+        let mut s = scheduler();
+        let (id, decision) = s.submit_and_admit(workload("a", Priority::Normal, 1024));
+        let lease = match decision {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, id);
+    }
+
+    #[test]
+    fn finished_workloads_are_evicted_past_the_retention_bound() {
+        let mut s = scheduler();
+        let total = MAX_TERMINAL_RETAINED + 50;
+        let mut ids = Vec::new();
+        for i in 0..total {
+            // Mix the three terminal states: all count the same.
+            if i % 3 == 2 {
+                let id = s.submit(workload("a", Priority::Normal, 1024));
+                assert!(s.cancel(id));
+                ids.push(id);
+                continue;
+            }
+            let (id, decision) = s.submit_and_admit(workload("a", Priority::Normal, 1024));
+            let lease = match decision {
+                Admission::Admitted(lease) => lease,
+                other => panic!("expected Admitted, got {other:?}"),
+            };
+            let outcome = if i % 3 == 1 {
+                WorkloadOutcome::Failed("boom".to_string())
+            } else {
+                WorkloadOutcome::Completed
+            };
+            s.complete(lease.id, outcome).unwrap();
+            ids.push(id);
+        }
+        // The oldest 50 finishes are forgotten, the newest 200 stay.
+        for id in &ids[..50] {
+            assert_eq!(s.workload_state(*id), None);
+            assert!(s.workload(*id).is_none());
+        }
+        for id in &ids[50..] {
+            assert!(matches!(
+                s.workload_state(*id),
+                Some(WorkloadState::Completed | WorkloadState::Failed | WorkloadState::Cancelled)
+            ));
+        }
+        assert_eq!(s.workloads.len(), MAX_TERMINAL_RETAINED);
+        // Status never counted finishes and still works.
+        assert_eq!(s.status().queued, 0);
+        assert_eq!(s.status().running, 0);
+        // A just-finished failure reason is still readable.
+        let (id, decision) = s.submit_and_admit(workload("a", Priority::Normal, 1024));
+        let lease = match decision {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        s.complete(lease.id, WorkloadOutcome::Failed("late".to_string()))
+            .unwrap();
+        assert_eq!(s.workload(id).unwrap().last_error.as_deref(), Some("late"));
+        assert_eq!(s.workloads.len(), MAX_TERMINAL_RETAINED);
+    }
+
+    #[test]
+    fn retention_never_evicts_queued_or_running_workloads() {
+        let mut s = scheduler();
+        s.set_backend_limit(BackendId::new("cpu"), 4);
+        // One running and one queued behind its busy model. Both
+        // are older than every finish below.
+        let running = s.submit(workload("busy", Priority::Normal, 1024));
+        let running_lease = match s.admit_specific_at(running, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        let queued = s.submit(workload("busy", Priority::Normal, 1024));
+        for i in 0..MAX_TERMINAL_RETAINED + 25 {
+            let model = format!("m{i}");
+            let (id, decision) = s.submit_and_admit(workload(&model, Priority::Normal, 1024));
+            let lease = match decision {
+                Admission::Admitted(lease) => lease,
+                other => panic!("expected Admitted for {id:?}, got {other:?}"),
+            };
+            s.complete(lease.id, WorkloadOutcome::Completed).unwrap();
+        }
+        assert_eq!(s.workload_state(running), Some(WorkloadState::Running));
+        assert_eq!(s.workload_state(queued), Some(WorkloadState::Queued));
+        assert_eq!(s.status().running, 1);
+        assert_eq!(s.status().queued, 1);
+        // Retained finishes plus the two active workloads.
+        assert_eq!(s.workloads.len(), MAX_TERMINAL_RETAINED + 2);
+        // The queued workload still runs once the model frees.
+        s.complete(running_lease.id, WorkloadOutcome::Completed)
+            .unwrap();
+        let lease = match s.admit_specific_at(queued, now()) {
+            Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(lease.workload_id, queued);
     }
 }

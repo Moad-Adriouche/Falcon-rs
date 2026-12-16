@@ -42,10 +42,11 @@ pub fn validate_request(req: &GenerationRequest, _context_tokens: u32) -> Result
             "prompt must not be empty".to_string(),
         ));
     }
-    if req.max_tokens == 0 {
-        return Err(FalconError::Internal(
-            "max_tokens must be at least 1".to_string(),
-        ));
+    if req.max_tokens == 0 || req.max_tokens > 1_048_576 {
+        return Err(FalconError::Internal(format!(
+            "max_tokens {} is out of range (1-1048576)",
+            req.max_tokens
+        )));
     }
     if !(0.0..=2.0).contains(&req.temperature) {
         return Err(FalconError::Internal(format!(
@@ -65,9 +66,9 @@ pub fn validate_request(req: &GenerationRequest, _context_tokens: u32) -> Result
             req.top_p
         )));
     }
-    if !(req.repeat_penalty > 0.0) {
+    if !(req.repeat_penalty > 0.0 && req.repeat_penalty <= 10.0) {
         return Err(FalconError::Internal(format!(
-            "repeat_penalty {} must be greater than 0.0",
+            "repeat_penalty {} is out of range (0.0-10.0]",
             req.repeat_penalty
         )));
     }
@@ -100,9 +101,9 @@ pub fn validate_request(req: &GenerationRequest, _context_tokens: u32) -> Result
         ));
     }
     if let Some(timeout) = req.timeout {
-        if timeout == Duration::ZERO {
+        if timeout == Duration::ZERO || timeout > Duration::from_secs(3600) {
             return Err(FalconError::Internal(
-                "timeout must be greater than zero".to_string(),
+                "timeout is out of range (1 to 3600 seconds)".to_string(),
             ));
         }
     }

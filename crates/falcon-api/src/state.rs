@@ -1,31 +1,82 @@
-//! The server's shared state: the engine, the scheduler, the
-//! model registry, and the counters. Everything behind a plain
-//! `std::sync::Mutex`, held only for short work or inside
-//! `spawn_blocking`, never across an `.await`.
+//! The server's shared state: the model pool, the scheduler,
+//! the model registry, and the counters. Everything behind a
+//! plain `std::sync::Mutex`, held only for short work or
+//! inside `spawn_blocking`, never across an `.await`.
 //!
 //! One rule shapes this file: the scheduler owns memory
-//! reservations. The engine runs without a memory manager here,
+//! reservations. The pool runs without a memory manager here,
 //! so a load reserves exactly once, through the scheduler's
 //! `note_loaded`, and a generation reserves only the estimate
-//! above what the loaded model already holds, so the weights are
-//! not counted twice.
+//! above what the loaded model already holds, so the weights
+//! are not counted twice. Two names sharing one pool entry
+//! (same file, context and GPU layers) share one scheduler
+//! reservation too: the first name owns it, admission for an
+//! alias runs under the owner's name, and ownership moves to
+//! a surviving alias when the owner unloads.
+//!
+//! A second rule guards each loaded model's identity.
+//! Admission pins the model it admitted for; load, unload and
+//! eviction of that model wait for its pins to drain, so an
+//! admitted generation can never run on a different model
+//! than the one it was admitted for. Pins and switches are
+//! per model now: loading a second model does not disturb
+//! work admitted for the first, and different resident models
+//! can generate in parallel within the pool admission budget
+//! (O5); same-model work serialises on the entry gate.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use falcon_backends::{BackendId, BackendRegistry, ModelFormat, ModelSpec};
 use falcon_core::config::FalconConfig;
+use falcon_core::locking::LockRecover;
 use falcon_core::{FalconError, Result};
 use falcon_hardware::{HardwareProfile, detect};
-use falcon_inference::InferenceEngine;
+use falcon_inference::ModelPool;
 use falcon_memory::{EstimateInputs, MemoryManager, MemorySnapshot};
 use falcon_models::ModelRegistry;
 use falcon_scheduler::{Scheduler, SchedulerStatus};
 use falcon_telemetry::{Diagnostics, DiagnosticsSnapshot, Metrics, MetricsSnapshot};
 
-/// A model the engine currently has loaded.
+/// Load-time options a client may request beside context
+/// and GPU layers. `flash_attn` is applied as the model's
+/// generation default (threaded to
+/// `GenerationRequest::flash_attn` per request). The cache
+/// types are validated, stored, and threaded to context
+/// creation on the first generation after load
+/// (`GenerationRequest::cache_type_k/v`); responses echo
+/// them with `cache_type_applied: true`. Changing them
+/// needs a reload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
+    pub flash_attn: Option<bool>,
+}
+
+impl LoadOptions {
+    /// Validate and canonicalise the cache types, so stored
+    /// values are always from the allowed set in lower case,
+    /// whoever the caller was.
+    fn validated(self) -> Result<Self> {
+        let cache_type_k =
+            crate::types::validate_cache_type("cache_type_k", self.cache_type_k.as_deref())
+                .map_err(FalconError::invalid_request)?;
+        let cache_type_v =
+            crate::types::validate_cache_type("cache_type_v", self.cache_type_v.as_deref())
+                .map_err(FalconError::invalid_request)?;
+        Ok(Self {
+            cache_type_k,
+            cache_type_v,
+            flash_attn: self.flash_attn,
+        })
+    }
+}
+
+/// A model the pool currently has loaded, under one name.
 #[derive(Debug, Clone)]
 pub struct LoadedModel {
     pub name: String,
@@ -33,16 +84,105 @@ pub struct LoadedModel {
     pub backend: BackendId,
     pub context_tokens: u32,
     pub gpu_layers: Option<u32>,
+    /// Options requested at load time; see `LoadOptions`
+    /// for what is applied and what is only stored.
+    pub load_options: LoadOptions,
+    /// Measured load time, for honest switch-cost display.
+    pub load_ms: u64,
+    pub loaded_at: Instant,
+    /// When this name shares its pool entry with an earlier
+    /// name, that owner name holds the scheduler reservation.
+    pub shared_with: Option<String>,
+}
+
+impl LoadedModel {
+    /// The name the scheduler knows this entry by.
+    pub fn scheduler_name(&self) -> &str {
+        self.shared_with.as_deref().unwrap_or(&self.name)
+    }
+
+    fn same_entry(
+        &self,
+        path: &std::path::Path,
+        context_tokens: u32,
+        gpu_layers: Option<u32>,
+        load_options: &LoadOptions,
+    ) -> bool {
+        // Load options are part of the identity: reloading
+        // with different requested options must update the
+        // stored record, never report success while keeping
+        // the old values.
+        self.context_tokens == context_tokens
+            && self.gpu_layers == gpu_layers
+            && &self.load_options == load_options
+            && canonical(&self.path) == canonical(path)
+    }
+}
+
+fn canonical(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Lifecycle coordination between model switches and admitted
+/// work, per model. `pins` maps an admitted workload to the
+/// scheduler name of the model it runs on; a switch of that
+/// model waits for its pins to empty and refuses new
+/// admissions for it meanwhile. `refused` tracks workloads
+/// admission turned away until the caller cancels them, so a
+/// stale queued workload can be cleaned up before the next
+/// admission instead of blocking or winning it.
+#[derive(Default)]
+struct Lifecycle {
+    switch_waiting: HashSet<String>,
+    switching: HashSet<String>,
+    pins: HashMap<falcon_scheduler::WorkloadId, String>,
+    refused: HashMap<falcon_scheduler::WorkloadId, Option<String>>,
+}
+
+/// Held for the duration of one model's switch. Dropping it
+/// clears the switching flag and wakes waiters, on success,
+/// error, and panic paths alike.
+struct SwitchGuard<'a> {
+    runtime: &'a Runtime,
+    model: String,
+}
+
+impl Drop for SwitchGuard<'_> {
+    fn drop(&mut self) {
+        let mut lifecycle = self.runtime.lifecycle.lock_recover();
+        lifecycle.switching.remove(&self.model);
+        lifecycle.switch_waiting.remove(&self.model);
+        self.runtime.lifecycle_changed.notify_all();
+    }
+}
+
+/// One mission as the runtime sees it, for `GET /runtime`.
+#[derive(Debug, Clone)]
+pub struct MissionInfo {
+    pub name: String,
+    pub model: String,
+    pub role: String,
+    /// "loaded", "queued" is not tracked per mission, so this
+    /// is "loaded" or "not_loaded"; the queue depth rides
+    /// beside it in the runtime response.
+    pub state: &'static str,
+    pub can_delegate_to: Vec<String>,
+    pub priority: String,
 }
 
 /// The server's shared state.
 pub struct Runtime {
     pub config: FalconConfig,
     pub hardware: HardwareProfile,
-    engine: Mutex<InferenceEngine>,
+    pool: std::sync::Arc<ModelPool>,
     scheduler: Mutex<Scheduler>,
     registry: Mutex<ModelRegistry>,
-    loaded: Mutex<Option<LoadedModel>>,
+    loaded: Mutex<BTreeMap<String, LoadedModel>>,
+    /// Most recently loaded name, for the single-model
+    /// `loaded_model` view older callers still use.
+    last_loaded: Mutex<Option<String>>,
+    lifecycle: Mutex<Lifecycle>,
+    lifecycle_changed: Condvar,
     telemetry: Metrics,
     diagnostics: Diagnostics,
     admin_token: String,
@@ -68,13 +208,32 @@ impl Runtime {
             Some(token) => (token.clone(), false),
             None => (generate_token()?, true),
         };
+        let pool_cores = hardware
+            .cpu
+            .physical_cores
+            .unwrap_or(hardware.cpu.logical_cores)
+            .max(1) as u32;
         Ok(Self {
             config,
             hardware,
-            engine: Mutex::new(InferenceEngine::new(backends)),
+            pool: {
+                let pool = ModelPool::new(backends);
+                // O5: different resident models may generate in
+                // parallel, capped by admission slots and the
+                // physical core budget. Same-model work still
+                // serialises on the pool entry gate.
+                pool.set_concurrency(falcon_inference::PoolConcurrency {
+                    max_parallel_generations: 4,
+                    thread_budget: Some(pool_cores),
+                });
+                std::sync::Arc::new(pool)
+            },
             scheduler: Mutex::new(scheduler),
             registry: Mutex::new(registry),
-            loaded: Mutex::new(None),
+            loaded: Mutex::new(BTreeMap::new()),
+            last_loaded: Mutex::new(None),
+            lifecycle: Mutex::new(Lifecycle::default()),
+            lifecycle_changed: Condvar::new(),
             telemetry: Metrics::new(),
             diagnostics: Diagnostics::default(),
             admin_token,
@@ -99,6 +258,12 @@ impl Runtime {
     /// apply without a server restart.
     pub fn is_admin(&self, presented: &str) -> bool {
         crate::apikeys::verify_admin(&self.admin_token, presented)
+    }
+
+    /// Any valid credential (admin token or a live key of
+    /// either scope), for the info endpoints off loopback.
+    pub fn is_authenticated(&self, presented: &str) -> bool {
+        crate::apikeys::authenticate(&self.admin_token, presented).is_some()
     }
 
     pub fn admin_token_generated(&self) -> bool {
@@ -191,17 +356,16 @@ impl Runtime {
 
     /// Models the registry knows about, with their state. Runs
     /// discovery first, so files added while the server runs show
-    /// up. The loaded model reports `loaded`, the rest
-    /// `registered`.
+    /// up. Loaded models report `loaded`, the rest `registered`.
     pub fn list_models(&self) -> Vec<(String, &'static str)> {
-        let loaded_name = self.loaded.lock().unwrap().as_ref().map(|l| l.name.clone());
-        let mut registry = self.registry.lock().unwrap();
+        let loaded: HashSet<String> = self.loaded.lock_recover().keys().cloned().collect();
+        let mut registry = self.registry.lock_recover();
         let _ = registry.discover(&self.config.model_dir);
         registry
             .names()
             .into_iter()
             .map(|name| {
-                let state = if Some(&name) == loaded_name.as_ref() {
+                let state = if loaded.contains(&name) {
                     "loaded"
                 } else {
                     "registered"
@@ -214,62 +378,309 @@ impl Runtime {
     /// Path for a model name, discovering the directory first.
     /// `None` means the server knows no model by that name.
     pub fn resolve_model(&self, name: &str) -> Option<PathBuf> {
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.registry.lock_recover();
         if registry.get(name).is_none() {
             let _ = registry.discover(&self.config.model_dir);
         }
         registry.get(name).map(|m| m.path.clone())
     }
 
-    /// The loaded model, if the requested name is the one loaded.
+    /// The most recently loaded model, if any. Kept for the
+    /// single-model views; multi-model callers use
+    /// `loaded_models` or `loaded_named`.
     pub fn loaded_model(&self) -> Option<LoadedModel> {
-        self.loaded.lock().unwrap().clone()
+        let loaded = self.loaded.lock_recover();
+        if let Some(name) = self.last_loaded.lock_recover().as_ref() {
+            if let Some(model) = loaded.get(name) {
+                return Some(model.clone());
+            }
+        }
+        loaded.values().next().cloned()
+    }
+
+    /// Every loaded model, by name.
+    pub fn loaded_models(&self) -> Vec<LoadedModel> {
+        self.loaded.lock_recover().values().cloned().collect()
+    }
+
+    pub fn loaded_names(&self) -> Vec<String> {
+        self.loaded.lock_recover().keys().cloned().collect()
+    }
+
+    /// The loaded model under one name, if it is loaded.
+    pub fn loaded_named(&self, name: &str) -> Option<LoadedModel> {
+        self.loaded.lock_recover().get(name).cloned()
     }
 
     pub fn scheduler_status(&self) -> SchedulerStatus {
-        self.scheduler.lock().unwrap().status()
+        self.scheduler.lock_recover().status()
     }
 
     pub fn memory_reserved_bytes(&self) -> u64 {
-        self.scheduler.lock().unwrap().reserved_ram()
+        self.scheduler.lock_recover().reserved_ram()
     }
 
-    /// Load a model. Blocking work: call from `spawn_blocking`.
-    /// Loading the already-loaded model is a no-op success.
-    /// The budget is checked first, through the scheduler, so a
-    /// load that does not fit is refused before the backend sees
-    /// the model; on a backend failure the reservation is released
-    /// again and the old model (if a different one was loaded)
-    /// stays untouched, because the engine unloads it only after
-    /// the new load succeeds. A request without a layer count uses
-    /// the `[gpu] default_layers` from the config.
+    /// Configured missions with role and loaded state, for
+    /// `GET /runtime`. The model named is the registry name
+    /// the mission resolves to.
+    pub fn mission_infos(&self) -> Vec<MissionInfo> {
+        self.config
+            .missions
+            .iter()
+            .map(|(name, mission)| {
+                let (model, _) = self.mission_model(mission);
+                let state = if self.loaded_named(&model).is_some() {
+                    "loaded"
+                } else {
+                    "not_loaded"
+                };
+                MissionInfo {
+                    name: name.clone(),
+                    model,
+                    role: mission.role.as_str().to_string(),
+                    state,
+                    can_delegate_to: mission.can_delegate_to.clone(),
+                    priority: mission.priority.as_str().to_string(),
+                }
+            })
+            .collect()
+    }
+
+    /// Resolve a mission's model to a registry name and, when
+    /// the config named a file path that exists, that path.
+    /// A registered name resolves through the registry at
+    /// load time, as before.
+    pub fn mission_model(
+        &self,
+        mission: &falcon_core::config::MissionConfig,
+    ) -> (String, Option<PathBuf>) {
+        let path = PathBuf::from(&mission.model);
+        if path.is_file() {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| mission.model.clone());
+            (name, Some(path))
+        } else {
+            (mission.model.clone(), None)
+        }
+    }
+
+    /// Start a switch of one model (load, unload, eviction).
+    /// Blocking work: call from `spawn_blocking`. Waits for a
+    /// switch of the same model, then for its admitted work
+    /// to complete, refusing new admissions for it meanwhile
+    /// so the pins can drain. Other models are untouched.
+    fn begin_switch(&self, model: &str) -> SwitchGuard<'_> {
+        let mut lifecycle = self.lifecycle.lock_recover();
+        while lifecycle.switching.contains(model) || lifecycle.switch_waiting.contains(model) {
+            lifecycle = self.lifecycle_changed.wait(lifecycle).unwrap();
+        }
+        lifecycle.switch_waiting.insert(model.to_string());
+        while lifecycle.pins.values().any(|pinned| pinned == model) {
+            lifecycle = self.lifecycle_changed.wait(lifecycle).unwrap();
+        }
+        lifecycle.switch_waiting.remove(model);
+        lifecycle.switching.insert(model.to_string());
+        SwitchGuard {
+            runtime: self,
+            model: model.to_string(),
+        }
+    }
+
+    /// Non-blocking switch for eviction candidates: `None`
+    /// when the model is switching or has admitted work, so
+    /// an eviction never deadlocks against another load.
+    fn try_begin_switch(&self, model: &str) -> Option<SwitchGuard<'_>> {
+        let mut lifecycle = self.lifecycle.lock_recover();
+        if lifecycle.switching.contains(model)
+            || lifecycle.switch_waiting.contains(model)
+            || lifecycle.pins.values().any(|pinned| pinned == model)
+        {
+            return None;
+        }
+        lifecycle.switching.insert(model.to_string());
+        Some(SwitchGuard {
+            runtime: self,
+            model: model.to_string(),
+        })
+    }
+
+    /// Load a model by registry name. Blocking: call from
+    /// `spawn_blocking`. Other loaded models stay loaded; if
+    /// the budget cannot hold this one beside them, idle
+    /// models are evicted (swap) and the load retries once,
+    /// which is the floor-tier behaviour. A request without a
+    /// layer count uses `[gpu] default_layers`.
     pub fn load_model(
         &self,
         name: &str,
         context_tokens: u32,
         gpu_layers: Option<u32>,
     ) -> Result<BackendId> {
-        let gpu_layers = gpu_layers.or(self.config.gpu.default_layers);
-        if let Some(loaded) = self.loaded.lock().unwrap().as_ref() {
-            if loaded.name == name {
-                return Ok(loaded.backend.clone());
-            }
-        }
+        self.load_model_with_options(name, context_tokens, gpu_layers, LoadOptions::default())
+    }
+
+    /// `load_model` with requested load options (cache
+    /// types, flash attention default). See `LoadOptions`
+    /// for what is applied and what is only stored.
+    pub fn load_model_with_options(
+        &self,
+        name: &str,
+        context_tokens: u32,
+        gpu_layers: Option<u32>,
+        load_options: LoadOptions,
+    ) -> Result<BackendId> {
         let path = self
             .resolve_model(name)
             .ok_or_else(|| FalconError::Internal(format!("unknown model '{name}'")))?;
-        let inputs = estimate_inputs(&path, context_tokens, gpu_layers, &self.hardware);
-        self.scheduler.lock().unwrap().note_loaded(name, &inputs)?;
+        self.load_at_with_options(name, &path, context_tokens, gpu_layers, load_options)
+    }
+
+    /// Load a model file under a name. The mission path uses
+    /// this when the config names a path outside the model
+    /// directory.
+    pub fn load_at(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        context_tokens: u32,
+        gpu_layers: Option<u32>,
+    ) -> Result<BackendId> {
+        self.load_at_with_options(
+            name,
+            path,
+            context_tokens,
+            gpu_layers,
+            LoadOptions::default(),
+        )
+    }
+
+    /// `load_at` with requested load options. The options
+    /// are validated before any switch starts, so a bad
+    /// cache type never disturbs a loaded model.
+    pub fn load_at_with_options(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        context_tokens: u32,
+        gpu_layers: Option<u32>,
+        load_options: LoadOptions,
+    ) -> Result<BackendId> {
+        let load_options = load_options.validated()?;
+        let _switch = self.begin_switch(name);
+        let gpu_layers = gpu_layers.or(self.config.gpu.default_layers);
+        let old = self.loaded_named(name);
+        if let Some(old) = &old {
+            if old.same_entry(path, context_tokens, gpu_layers, &load_options)
+                && self.pool_holds(name, path)
+            {
+                // Already loaded as asked: restore the
+                // scheduler reservation if it was lost.
+                if old.shared_with.is_none() {
+                    let inputs = estimate_inputs(
+                        &old.path,
+                        old.context_tokens,
+                        old.gpu_layers,
+                        &self.hardware,
+                    );
+                    let _ = self.scheduler.lock_recover().note_loaded(name, &inputs);
+                }
+                *self.last_loaded.lock_recover() = Some(name.to_string());
+                return Ok(old.backend.clone());
+            }
+        }
+        // An alias of an entry already resident needs no new
+        // reservation and no backend load.
+        let owner = self.loaded_models().into_iter().find(|m| {
+            m.name != name && m.same_entry(path, context_tokens, gpu_layers, &load_options)
+        });
+        let inputs = estimate_inputs(path, context_tokens, gpu_layers, &self.hardware);
+        // Aliases sharing the old entry keep it resident when
+        // this name moves to a new model, so the new entry
+        // must fit beside the old one. The reservation is
+        // then taken under a scratch name and settled after
+        // the load, instead of dropping the old reservation
+        // first and under-counting.
+        let aliases: Vec<LoadedModel> = match &old {
+            Some(old) if old.shared_with.is_none() => self
+                .loaded_models()
+                .into_iter()
+                .filter(|m| {
+                    m.name != name
+                        && m.same_entry(
+                            &old.path,
+                            old.context_tokens,
+                            old.gpu_layers,
+                            &old.load_options,
+                        )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let reservation_name = if aliases.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}#loading-{}", self.next_id("load"))
+        };
+        if owner.is_none() {
+            // Reserve before the backend sees the model. With
+            // no aliases, the old reservation under this name
+            // is cleared first and restored on failure, so a
+            // failed switch is truthful.
+            let had_old_reservation = old
+                .as_ref()
+                .map(|o| o.shared_with.is_none())
+                .unwrap_or(false)
+                && aliases.is_empty();
+            if had_old_reservation {
+                self.scheduler.lock_recover().note_unloaded(name);
+            }
+            let reserved = self
+                .scheduler
+                .lock()
+                .unwrap()
+                .note_loaded(&reservation_name, &inputs);
+            if let Err(e) = reserved {
+                // Swap: evict idle models and retry once.
+                let needed = falcon_memory::estimate(&inputs).ram_bytes;
+                self.evict_idle_for(needed, name);
+                let retry = self
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .note_loaded(&reservation_name, &inputs);
+                if let Err(retry_err) = retry {
+                    if had_old_reservation {
+                        if let Some(old) = &old {
+                            let old_inputs = estimate_inputs(
+                                &old.path,
+                                old.context_tokens,
+                                old.gpu_layers,
+                                &self.hardware,
+                            );
+                            let _ = self
+                                .scheduler
+                                .lock()
+                                .unwrap()
+                                .note_loaded(name, &old_inputs);
+                        }
+                    }
+                    let _ = e;
+                    return Err(retry_err);
+                }
+            }
+        }
         let spec = ModelSpec {
-            path: path.clone(),
+            path: path.to_path_buf(),
             format: ModelFormat::Gguf,
             context_tokens,
             gpu_layers,
         };
         let load_started = Instant::now();
         let backend = {
-            let mut engine = self.engine.lock().unwrap();
-            engine.load(&spec, &self.hardware)
+            let pool = self.pool.clone();
+            pool.load(name, &spec, &self.hardware)
         };
         let backend = match backend {
             Ok(backend) => {
@@ -279,105 +690,394 @@ impl Runtime {
             }
             Err(e) => {
                 self.record_load_error();
-                self.scheduler.lock().unwrap().note_unloaded(name);
+                if owner.is_none() {
+                    self.scheduler
+                        .lock()
+                        .unwrap()
+                        .note_unloaded(&reservation_name);
+                    // Restore the old reservation: the pool
+                    // kept the old entry on a failed switch.
+                    // With aliases it was never dropped.
+                    if let Some(old) = &old {
+                        if old.shared_with.is_none()
+                            && aliases.is_empty()
+                            && self.pool_holds(name, &old.path)
+                        {
+                            let old_inputs = estimate_inputs(
+                                &old.path,
+                                old.context_tokens,
+                                old.gpu_layers,
+                                &self.hardware,
+                            );
+                            let _ = self
+                                .scheduler
+                                .lock()
+                                .unwrap()
+                                .note_loaded(name, &old_inputs);
+                        }
+                    }
+                }
                 return Err(e);
             }
         };
-        // The engine unloaded the previous model, if any, as part
-        // of this load; drop its scheduler reservation too.
-        let old = {
-            let mut loaded = self.loaded.lock().unwrap();
-            let old = loaded.replace(LoadedModel {
+        let load_ms = self
+            .pool
+            .load_ms_of(name)
+            .unwrap_or_else(|| load_started.elapsed().as_millis() as u64);
+        if !aliases.is_empty() {
+            // Settle reservations: drop the scratch and the
+            // old entry's, then note the alias as owner of
+            // the old entry and this name for the new one.
+            // The amounts are the ones already held, so both
+            // re-notes fit.
+            let alias = &aliases[0];
+            let alias_inputs = estimate_inputs(
+                &alias.path,
+                alias.context_tokens,
+                alias.gpu_layers,
+                &self.hardware,
+            );
+            let mut scheduler = self.scheduler.lock_recover();
+            scheduler.note_unloaded(&reservation_name);
+            scheduler.note_unloaded(name);
+            let _ = scheduler.note_loaded(&alias.name, &alias_inputs);
+            if owner.is_none() {
+                let _ = scheduler.note_loaded(name, &inputs);
+            }
+            drop(scheduler);
+            let mut loaded = self.loaded.lock_recover();
+            for model in loaded.values_mut() {
+                if model.name == alias.name {
+                    model.shared_with = None;
+                } else if model.shared_with.as_deref() == Some(name)
+                    && aliases.iter().any(|a| a.name == model.name)
+                {
+                    model.shared_with = Some(alias.name.clone());
+                }
+            }
+        }
+        self.loaded.lock_recover().insert(
+            name.to_string(),
+            LoadedModel {
                 name: name.to_string(),
-                path,
+                path: path.to_path_buf(),
                 backend: backend.clone(),
                 context_tokens,
                 gpu_layers,
-            });
-            old
-        };
-        if let Some(old) = old {
-            if old.name != name {
-                self.scheduler.lock().unwrap().note_unloaded(&old.name);
-            }
-        }
+                load_options,
+                load_ms,
+                loaded_at: Instant::now(),
+                shared_with: owner.map(|o| o.scheduler_name().to_string()),
+            },
+        );
+        *self.last_loaded.lock_recover() = Some(name.to_string());
         Ok(backend)
     }
 
-    /// Unload a model. Blocking work: call from `spawn_blocking`.
-    /// Refuses an unknown model and a model that is not loaded.
-    pub fn unload_model(&self, name: &str) -> Result<()> {
-        let loaded = self.loaded.lock().unwrap().clone();
-        match loaded {
-            Some(current) if current.name == name => {}
-            Some(_) => {
-                return Err(FalconError::Internal(format!(
-                    "model '{name}' is not loaded"
-                )));
+    fn pool_holds(&self, name: &str, path: &std::path::Path) -> bool {
+        let pool = self.pool.clone();
+        pool.path_of(name).as_deref().map(canonical) == Some(canonical(path))
+    }
+
+    /// Evict idle loaded models until `needed` more bytes
+    /// fit, skipping `keep` and anything running, pinned or
+    /// switching. Used by the swap path in `load_at`.
+    fn evict_idle_for(&self, needed: u64, keep: &str) {
+        let candidates = self.scheduler.lock_recover().eviction_for(needed);
+        for candidate in candidates {
+            if candidate == keep {
+                continue;
             }
-            None => {
-                if self.resolve_model(name).is_none() {
-                    return Err(FalconError::Internal(format!("unknown model '{name}'")));
-                }
-                return Err(FalconError::Internal(format!(
-                    "model '{name}' is not loaded"
-                )));
+            self.evict_entry(&candidate);
+        }
+    }
+
+    /// Evict one scheduler entry: every name sharing it
+    /// unloads, so the weights actually leave. Returns false
+    /// when the entry is busy and was left alone.
+    fn evict_entry(&self, scheduler_name: &str) -> bool {
+        let Some(entry) = self.loaded_named(scheduler_name) else {
+            self.scheduler.lock_recover().note_unloaded(scheduler_name);
+            return true;
+        };
+        let names: Vec<String> = self
+            .loaded_models()
+            .into_iter()
+            .filter(|m| {
+                m.same_entry(
+                    &entry.path,
+                    entry.context_tokens,
+                    entry.gpu_layers,
+                    &entry.load_options,
+                )
+            })
+            .map(|m| m.name)
+            .collect();
+        // Take every name's switch without blocking; if any
+        // is busy, leave the whole entry resident.
+        let mut guards = Vec::new();
+        for name in &names {
+            match self.try_begin_switch(name) {
+                Some(guard) => guards.push(guard),
+                None => return false,
             }
         }
         {
-            let mut engine = self.engine.lock().unwrap();
-            engine.unload()?;
+            let pool = self.pool.clone();
+            for name in &names {
+                let _ = pool.unload(name);
+            }
         }
-        self.scheduler.lock().unwrap().note_unloaded(name);
-        *self.loaded.lock().unwrap() = None;
-        Ok(())
+        let mut loaded = self.loaded.lock_recover();
+        for name in &names {
+            loaded.remove(name);
+        }
+        drop(loaded);
+        self.scheduler.lock_recover().note_unloaded(scheduler_name);
+        true
     }
 
-    /// Admit a generation workload. Expired leases are reaped
-    /// first, so a lease whose deadline passed (a generation that
-    /// never returned it) cannot block admission forever: the
-    /// reaping that only existed in tests before Phase 12 now runs
-    /// on the real admission path. Returns the workload id and
-    /// the scheduler's decision: `Admitted` carries the lease,
-    /// `Evict` names loaded models to unload before retrying,
-    /// `None` means it cannot run now (model busy, or it failed
-    /// admission; check `workload_error` for the reason).
+    /// Unload one model by name. Blocking: call from
+    /// `spawn_blocking`. Aliases sharing the entry stay
+    /// loaded and take over the reservation. The record is
+    /// cleared even when the backend unload errors.
+    pub fn unload_model(&self, name: &str) -> Result<()> {
+        let _switch = self.begin_switch(name);
+        let Some(current) = self.loaded_named(name) else {
+            if self.resolve_model(name).is_none() {
+                return Err(FalconError::Internal(format!("unknown model '{name}'")));
+            }
+            return Err(FalconError::Internal(format!(
+                "model '{name}' is not loaded"
+            )));
+        };
+        let result = {
+            let pool = self.pool.clone();
+            pool.unload(name)
+        };
+        self.loaded.lock_recover().remove(name);
+        if current.shared_with.is_none() {
+            // Hand the reservation to a surviving alias, or
+            // release it when the entry is gone.
+            let alias = self.loaded_models().into_iter().find(|m| {
+                m.same_entry(
+                    &current.path,
+                    current.context_tokens,
+                    current.gpu_layers,
+                    &current.load_options,
+                )
+            });
+            match alias {
+                Some(alias) => {
+                    let inputs = estimate_inputs(
+                        &alias.path,
+                        alias.context_tokens,
+                        alias.gpu_layers,
+                        &self.hardware,
+                    );
+                    let mut scheduler = self.scheduler.lock_recover();
+                    scheduler.note_unloaded(name);
+                    let _ = scheduler.note_loaded(&alias.name, &inputs);
+                    drop(scheduler);
+                    let mut loaded = self.loaded.lock_recover();
+                    for model in loaded.values_mut() {
+                        if model.name == alias.name {
+                            model.shared_with = None;
+                        } else if model.shared_with.as_deref() == Some(name) {
+                            model.shared_with = Some(alias.name.clone());
+                        }
+                    }
+                }
+                None => {
+                    self.scheduler.lock_recover().note_unloaded(name);
+                }
+            }
+        }
+        result
+    }
+
+    /// Admit a generation or embedding workload. Expired
+    /// leases are reaped first. The workload's model must be
+    /// loaded and not switching; an admitted workload pins
+    /// its model until `complete_lease`. A workload for an
+    /// alias runs under the entry owner's scheduler name, so
+    /// one entry never runs two generations at once and its
+    /// reservation is credited once.
+    ///
+    /// Returns the workload id and the scheduler's decision.
     pub fn admit_workload(
         &self,
         workload: falcon_scheduler::Workload,
     ) -> (falcon_scheduler::WorkloadId, falcon_scheduler::Admission) {
-        let mut scheduler = self.scheduler.lock().unwrap();
-        scheduler.reap_expired(std::time::Instant::now());
-        let id = scheduler.submit(workload);
-        let decision = scheduler.admit_next();
+        self.admit_inner(workload, false)
+    }
+
+    /// Submit a workload for queued admission: it stays in
+    /// the scheduler queue until `try_admit_queued` admits
+    /// it, instead of being refused when the model is busy.
+    /// Mission work uses this; plain API work keeps the
+    /// immediate answer. A model that is not loaded at all
+    /// is still refused at once, with the reason recorded.
+    pub fn submit_queued(
+        &self,
+        workload: falcon_scheduler::Workload,
+    ) -> (falcon_scheduler::WorkloadId, falcon_scheduler::Admission) {
+        self.admit_inner(workload, true)
+    }
+
+    fn admit_inner(
+        &self,
+        mut workload: falcon_scheduler::Workload,
+        queued: bool,
+    ) -> (falcon_scheduler::WorkloadId, falcon_scheduler::Admission) {
+        let requested = workload.model.clone();
+        let mut lifecycle = self.lifecycle.lock_recover();
+        let (id, decision) = {
+            let mut scheduler = self.scheduler.lock_recover();
+            let reaped = scheduler.reap_expired(std::time::Instant::now());
+            let mut unpinned = false;
+            for reaped_id in reaped {
+                unpinned |= lifecycle.pins.remove(&reaped_id).is_some();
+            }
+            if unpinned {
+                self.lifecycle_changed.notify_all();
+            }
+            for refused_id in lifecycle.refused.keys() {
+                scheduler.cancel(*refused_id);
+            }
+            let loaded = self.loaded_named(&requested);
+            let refusal = match &loaded {
+                None => {
+                    let names = self.loaded_names();
+                    Some(if names.is_empty() {
+                        "no model is loaded; load one first with POST /models/load".to_string()
+                    } else {
+                        format!(
+                            "model '{requested}' is not loaded; loaded models: {}",
+                            names.join(", ")
+                        )
+                    })
+                }
+                Some(model)
+                    if lifecycle.switching.contains(&requested)
+                        || lifecycle.switch_waiting.contains(&requested)
+                        || lifecycle.switching.contains(model.scheduler_name())
+                        || lifecycle.switch_waiting.contains(model.scheduler_name()) =>
+                {
+                    Some(
+                        "model is busy: a model switch is in progress; retry the request"
+                            .to_string(),
+                    )
+                }
+                Some(_) => None,
+            };
+            match refusal {
+                Some(reason) => {
+                    let id = scheduler.submit(workload);
+                    lifecycle.refused.insert(id, Some(reason));
+                    (id, falcon_scheduler::Admission::None)
+                }
+                None => {
+                    let model = loaded.unwrap();
+                    workload.model = model.scheduler_name().to_string();
+                    let (id, decision) = if queued {
+                        let id = scheduler.submit(workload);
+                        let decision = scheduler.admit_specific(id);
+                        (id, decision)
+                    } else {
+                        scheduler.submit_and_admit(workload)
+                    };
+                    match &decision {
+                        falcon_scheduler::Admission::Admitted(lease) => {
+                            debug_assert_eq!(lease.workload_id, id);
+                            lifecycle
+                                .pins
+                                .insert(id, model.scheduler_name().to_string());
+                        }
+                        falcon_scheduler::Admission::Evict(_) => {
+                            // The caller evicts and retries with
+                            // a fresh workload, as before. A
+                            // queued workload stays queued for
+                            // its retry through try_admit_queued
+                            // after the eviction.
+                            if !queued {
+                                lifecycle.refused.insert(id, None);
+                            }
+                        }
+                        falcon_scheduler::Admission::None => {
+                            if !queued {
+                                lifecycle.refused.insert(id, None);
+                            }
+                        }
+                    }
+                    (id, decision)
+                }
+            }
+        };
         (id, decision)
     }
 
+    /// Try again to admit a queued workload. `None` means it
+    /// is still waiting (model busy) or failed; check
+    /// `workload_error`. Pins the model on admission, like
+    /// `admit_workload`.
+    pub fn try_admit_queued(
+        &self,
+        id: falcon_scheduler::WorkloadId,
+    ) -> falcon_scheduler::Admission {
+        let mut lifecycle = self.lifecycle.lock_recover();
+        let mut scheduler = self.scheduler.lock_recover();
+        let reaped = scheduler.reap_expired(std::time::Instant::now());
+        let mut unpinned = false;
+        for reaped_id in reaped {
+            unpinned |= lifecycle.pins.remove(&reaped_id).is_some();
+        }
+        if unpinned {
+            self.lifecycle_changed.notify_all();
+        }
+        let model = scheduler.workload(id).map(|w| w.model.clone());
+        let decision = scheduler.admit_specific(id);
+        if let falcon_scheduler::Admission::Admitted(lease) = &decision {
+            debug_assert_eq!(lease.workload_id, id);
+            if let Some(model) = model {
+                lifecycle.pins.insert(id, model);
+            }
+        }
+        decision
+    }
+
     /// Reap leases past their deadline now, releasing their
-    /// reservations and failing their workloads. Returns the
-    /// failed workload ids. Admission already does this; this
-    /// entry point exists so shutdown and diagnostics can do it
-    /// without submitting a workload.
+    /// reservations and model pins.
     pub fn reap_expired_leases(&self) -> Vec<falcon_scheduler::WorkloadId> {
-        self.scheduler
+        let reaped = self
+            .scheduler
             .lock()
             .unwrap()
-            .reap_expired(std::time::Instant::now())
+            .reap_expired(std::time::Instant::now());
+        if !reaped.is_empty() {
+            let mut lifecycle = self.lifecycle.lock_recover();
+            for id in &reaped {
+                lifecycle.pins.remove(id);
+            }
+            self.lifecycle_changed.notify_all();
+        }
+        reaped
     }
 
     /// Cancel every running workload's token, so in-flight
-    /// generations stop at the next token check. Used on server
-    /// shutdown. The leases are still returned by the generation
-    /// tasks themselves, through `complete_lease`, so cancelling
-    /// here never leaks a reservation. Returns the cancelled ids.
+    /// generations stop at the next token check. Used on
+    /// server shutdown. Leases are still returned by the
+    /// generation tasks through `complete_lease`.
     pub fn cancel_running_workloads(&self) -> Vec<falcon_scheduler::WorkloadId> {
-        self.scheduler.lock().unwrap().cancel_all_running()
+        self.scheduler.lock_recover().cancel_all_running()
     }
 
-    /// The scheduler's decision for a workload that was not
-    /// admitted: the failure reason when it failed, else `None`
-    /// (it is still queued, i.e. the model is busy).
+    /// The reason a workload was not admitted, when there is
+    /// a specific one. `None` means it is still queued.
     pub fn workload_error(&self, id: falcon_scheduler::WorkloadId) -> Option<String> {
+        if let Some(Some(reason)) = self.lifecycle.lock_recover().refused.get(&id) {
+            return Some(reason.clone());
+        }
         self.scheduler
             .lock()
             .unwrap()
@@ -385,59 +1085,43 @@ impl Runtime {
             .and_then(|w| w.last_error.clone())
     }
 
-    /// Cancel a workload that will not run, so it does not sit
-    /// queued forever. The API answers 409/503 at once instead
-    /// of queueing, so a refused workload is cancelled here.
+    /// Cancel a workload that will not run.
     pub fn cancel_workload(&self, id: falcon_scheduler::WorkloadId) {
-        self.scheduler.lock().unwrap().cancel(id);
+        self.scheduler.lock_recover().cancel(id);
+        self.lifecycle.lock_recover().refused.remove(&id);
     }
 
-    /// Evict the named loaded models (unload them through the
-    /// engine) so a waiting workload can be admitted. Blocking
-    /// work: call from `spawn_blocking`. Names that are not
-    /// loaded, or that are Running, are skipped by the caller:
-    /// this only unloads models the scheduler named.
+    /// Evict the named loaded models so a waiting workload
+    /// can be admitted. Blocking: call from
+    /// `spawn_blocking`. Names are scheduler names; every
+    /// alias sharing the entry unloads with it. A busy entry
+    /// is left resident.
     pub fn evict_models(&self, names: &[String]) {
         for name in names {
-            let is_loaded = self
-                .loaded
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|l| l.name == *name)
-                .unwrap_or(false);
-            if is_loaded {
-                let mut engine = self.engine.lock().unwrap();
-                let _ = engine.unload();
-                drop(engine);
-                self.scheduler.lock().unwrap().note_unloaded(name);
-                *self.loaded.lock().unwrap() = None;
-            } else {
-                self.scheduler.lock().unwrap().note_unloaded(name);
-            }
+            self.evict_entry(name);
         }
     }
 
-    /// The models the scheduler would evict to free `bytes`, in
-    /// eviction order. Never includes a Running model.
+    /// The models the scheduler would evict to free `bytes`,
+    /// in eviction order. Never includes a Running model.
     pub fn eviction_for(&self, bytes: u64) -> Vec<String> {
-        self.scheduler.lock().unwrap().eviction_for(bytes)
+        self.scheduler.lock_recover().eviction_for(bytes)
     }
 
-    /// Return a lease: release its reservation and mark the
-    /// workload done. Called from the generation task, on every
-    /// path out, so a lease is never left held.
+    /// Return a lease and drop its model pin.
     pub fn complete_lease(
         &self,
         lease: falcon_scheduler::Lease,
         outcome: falcon_scheduler::WorkloadOutcome,
     ) {
-        self.scheduler.lock().unwrap().complete(lease.id, outcome);
+        self.scheduler.lock_recover().complete(lease.id, outcome);
+        let mut lifecycle = self.lifecycle.lock_recover();
+        if lifecycle.pins.remove(&lease.workload_id).is_some() {
+            self.lifecycle_changed.notify_all();
+        }
     }
 
-    /// The workload's cancellation token, for the generation
-    /// request. Cancelling it stops the generation; the scheduler
-    /// uses the same token if the workload is cancelled.
+    /// The workload's cancellation token.
     pub fn workload_token(
         &self,
         id: falcon_scheduler::WorkloadId,
@@ -449,24 +1133,32 @@ impl Runtime {
             .map(|w| w.cancellation.clone())
     }
 
-    /// Lock the engine for a generation. The caller holds the
-    /// guard for the whole drain and releases it after; no other
-    /// generation or load can start meanwhile.
-    pub fn engine(&self) -> std::sync::MutexGuard<'_, InferenceEngine> {
-        self.engine.lock().unwrap()
+    /// The shared pool. It synchronises internally (O5), so
+    /// callers clone the Arc and never hold a lock across a
+    /// generation drain. The caller holds an admitted lease;
+    /// the pin keeps the model from switching until
+    /// `complete_lease`.
+    pub fn pool(&self) -> std::sync::Arc<ModelPool> {
+        self.pool.clone()
+    }
+
+    /// Scheduler names with admitted work pinned right now.
+    pub fn pinned_models(&self) -> std::collections::HashSet<String> {
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .pins
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// The scheduler, for status reads. Short-lived locks only.
     pub fn scheduler(&self) -> std::sync::MutexGuard<'_, Scheduler> {
-        self.scheduler.lock().unwrap()
+        self.scheduler.lock_recover()
     }
 }
 
-/// Estimate inputs for a model file: file size is exact, the rest
-/// is the Phase 7 estimator's defaults (context, batch 512). The
-/// offload fraction comes from the layer count only when the
-/// machine has a GPU with known dedicated VRAM; a shared-memory
-/// GPU keeps the weights in RAM.
 pub fn estimate_inputs(
     path: &std::path::Path,
     context_tokens: u32,
@@ -502,6 +1194,9 @@ pub fn estimate_inputs(
         // From the GGUF header when it carries the fields; the
         // estimator's flat default only when it does not.
         kv_bytes_per_token,
+        cache_type_k: None,
+        cache_type_v: None,
+        compute_budget_bytes: None,
     }
 }
 
@@ -531,15 +1226,12 @@ pub fn embed_estimate_inputs(
 }
 
 /// A random admin token: 24 bytes from the OS, hex-encoded.
-/// Linux only by design (the whole project targets Linux).
-/// Reads exactly 24 bytes: `/dev/urandom` never ends, so a
-/// plain file read would grow memory without bound.
+/// The bytes come from `falcon_core::paths::os_random_bytes`
+/// (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows),
+/// so token generation works on every OS and never falls
+/// back to a predictable source.
 fn generate_token() -> Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom")
-        .map_err(|e| FalconError::Internal(format!("cannot generate an admin token: {e}")))?;
-    let mut bytes = [0u8; 24];
-    file.read_exact(&mut bytes)
+    let bytes = falcon_core::paths::os_random_bytes(24)
         .map_err(|e| FalconError::Internal(format!("cannot generate an admin token: {e}")))?;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -549,12 +1241,17 @@ fn generate_token() -> Result<String> {
 }
 
 #[cfg(test)]
+
 mod tests {
     use super::*;
     use falcon_backends::{BackendRegistry, MockBackend};
     use std::io::Write;
 
     fn test_runtime() -> Runtime {
+        test_runtime_with(Box::new(MockBackend::cpu()))
+    }
+
+    fn test_runtime_with(backend: Box<dyn falcon_backends::InferenceBackend>) -> Runtime {
         let dir = tempfile::tempdir().unwrap();
         let mut config = FalconConfig::default();
         config.model_dir = dir.path().to_path_buf();
@@ -566,7 +1263,7 @@ mod tests {
         // the test process exits.
         let _ = Box::leak(Box::new(dir));
         let mut registry = BackendRegistry::new();
-        registry.register(Box::new(MockBackend::cpu())).unwrap();
+        registry.register(backend).unwrap();
         Runtime::with_backends(config, registry).unwrap()
     }
 
@@ -587,16 +1284,15 @@ mod tests {
         let embed =
             falcon_memory::estimate(&embed_estimate_inputs(&path, 4096, None, &runtime.hardware));
         // The scheduler credits the loaded reservation and
-        // reserves the difference: one more KV cache, one more
-        // compute scratch, one more backend overhead. The
-        // weights are not counted twice.
+        // reserves the difference: one more KV cache and one
+        // more backend overhead. The weights are not counted
+        // twice, and neither is the compute buffer: the
+        // estimator already prices it at the backend
+        // micro-batch cap for the loaded context, so the
+        // doubled embedding inputs price the same buffer.
         let net = embed.ram_bytes - loaded.ram_bytes;
         let kv = 4096 * falcon_memory::DEFAULT_KV_BYTES_PER_TOKEN;
-        let compute = 512 * falcon_memory::DEFAULT_COMPUTE_BYTES_PER_TOKEN;
-        assert_eq!(
-            net,
-            kv + compute + falcon_memory::DEFAULT_BACKEND_OVERHEAD_BYTES
-        );
+        assert_eq!(net, kv + falcon_memory::DEFAULT_BACKEND_OVERHEAD_BYTES);
     }
 
     #[test]
@@ -758,5 +1454,471 @@ mod tests {
         assert_eq!(runtime.scheduler_status().running, 0);
         assert!(runtime.cancel_running_workloads().is_empty());
         runtime.unload_model("alpha").unwrap();
+    }
+
+    /// Gate that holds one model load open until the test
+    /// releases it, so a switch can be observed mid-flight.
+    #[derive(Default)]
+    struct LoadGate {
+        state: Mutex<(bool, bool)>, // entered, released
+        changed: Condvar,
+    }
+
+    impl LoadGate {
+        fn enter_and_wait(&self) {
+            let mut state = self.state.lock_recover();
+            state.0 = true;
+            self.changed.notify_all();
+            while !state.1 {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+
+        fn wait_entered(&self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut state = self.state.lock_recover();
+            while !state.0 {
+                let (next, _) = self
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .unwrap();
+                state = next;
+                assert!(Instant::now() < deadline, "gated load never started");
+            }
+        }
+
+        fn release(&self) {
+            self.state.lock_recover().1 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Backend whose output names the model it ran on: the
+    /// generation text is the model file stem and the first
+    /// embedding value is the stem length. Loading `bad`
+    /// always fails; loading `beta` waits on the gate when one
+    /// is set. Several handles can be loaded at once, like the
+    /// real backend.
+    struct NamedBackend {
+        loaded: HashMap<falcon_backends::ModelHandle, String>,
+        next_handle: u64,
+        gate: Option<std::sync::Arc<LoadGate>>,
+    }
+
+    impl NamedBackend {
+        fn new(gate: Option<std::sync::Arc<LoadGate>>) -> Self {
+            Self {
+                loaded: HashMap::new(),
+                next_handle: 1,
+                gate,
+            }
+        }
+
+        fn stem(&self, handle: falcon_backends::ModelHandle) -> Result<String> {
+            self.loaded
+                .get(&handle)
+                .cloned()
+                .ok_or_else(|| FalconError::Internal(format!("unknown model handle {}", handle.0)))
+        }
+    }
+
+    impl falcon_backends::InferenceBackend for NamedBackend {
+        fn id(&self) -> BackendId {
+            BackendId::new("cpu")
+        }
+
+        fn kind(&self) -> falcon_backends::BackendKind {
+            falcon_backends::BackendKind::Cpu
+        }
+
+        fn capabilities(&self) -> falcon_backends::BackendCapabilities {
+            falcon_backends::BackendCapabilities {
+                formats: vec![ModelFormat::Gguf],
+                max_context_tokens: Some(8192),
+                streaming: true,
+                cancellation: true,
+                gpu_offload: false,
+                max_concurrent_generations: 1,
+            }
+        }
+
+        fn health(&self) -> falcon_backends::BackendHealth {
+            falcon_backends::BackendHealth::Healthy
+        }
+
+        fn load_model(&mut self, spec: &ModelSpec) -> Result<falcon_backends::ModelHandle> {
+            let stem = spec
+                .path
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if stem == "bad" {
+                return Err(FalconError::Internal("cannot load bad".to_string()));
+            }
+            if !spec.path.exists() {
+                return Err(FalconError::Internal("model file not found".to_string()));
+            }
+            if stem == "beta" {
+                if let Some(gate) = &self.gate {
+                    gate.enter_and_wait();
+                }
+            }
+            let handle = falcon_backends::ModelHandle(self.next_handle);
+            self.next_handle += 1;
+            self.loaded.insert(handle, stem);
+            Ok(handle)
+        }
+
+        fn unload_model(&mut self, handle: falcon_backends::ModelHandle) -> Result<()> {
+            self.loaded
+                .remove(&handle)
+                .map(|_| ())
+                .ok_or_else(|| FalconError::Internal(format!("unknown model handle {}", handle.0)))
+        }
+
+        fn generate(
+            &mut self,
+            handle: falcon_backends::ModelHandle,
+            _req: &falcon_backends::GenerationRequest,
+        ) -> Result<falcon_backends::GenerationStream> {
+            let stem = self.stem(handle)?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(falcon_backends::GenerationEvent::Token(stem));
+            let _ = tx.send(falcon_backends::GenerationEvent::Finished {
+                tokens_generated: 1,
+                reason: falcon_backends::FinishReason::Stop,
+            });
+            Ok(falcon_backends::GenerationStream::new(rx))
+        }
+
+        fn embed(
+            &mut self,
+            handle: falcon_backends::ModelHandle,
+            texts: &[String],
+        ) -> Result<falcon_backends::EmbeddingResult> {
+            let stem = self.stem(handle)?;
+            Ok(falcon_backends::EmbeddingResult {
+                vectors: texts.iter().map(|_| vec![stem.len() as f32, 0.0]).collect(),
+                prompt_tokens: texts.len() as u32,
+            })
+        }
+
+        fn apply_chat_template(
+            &mut self,
+            handle: falcon_backends::ModelHandle,
+            messages: &[falcon_backends::ChatMessage],
+        ) -> Result<String> {
+            self.stem(handle)?;
+            Ok(messages
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+
+        fn tokenize(
+            &mut self,
+            handle: falcon_backends::ModelHandle,
+            text: &str,
+        ) -> Result<Vec<falcon_backends::Token>> {
+            self.stem(handle)?;
+            Ok(text
+                .split_whitespace()
+                .enumerate()
+                .map(|(i, word)| falcon_backends::Token::new(i as i32, word))
+                .collect())
+        }
+
+        fn memory_usage(&self) -> falcon_backends::BackendMemoryReport {
+            falcon_backends::BackendMemoryReport {
+                used_bytes: 0,
+                available_bytes: None,
+            }
+        }
+
+        fn shutdown(&mut self) -> Result<()> {
+            self.loaded.clear();
+            Ok(())
+        }
+    }
+
+    fn admit(
+        runtime: &Runtime,
+        model: &str,
+    ) -> (falcon_scheduler::WorkloadId, falcon_scheduler::Admission) {
+        use falcon_scheduler::{Priority, Workload};
+
+        let path = runtime.config.model_dir.join(format!("{model}.gguf"));
+        let inputs = estimate_inputs(&path, 2048, None, &runtime.hardware);
+        runtime.admit_workload(Workload::new(
+            model,
+            BackendId::new("cpu"),
+            Priority::Normal,
+            inputs,
+        ))
+    }
+
+    fn admitted_lease(
+        runtime: &Runtime,
+        model: &str,
+    ) -> (falcon_scheduler::WorkloadId, falcon_scheduler::Lease) {
+        let (id, decision) = admit(runtime, model);
+        match decision {
+            falcon_scheduler::Admission::Admitted(lease) => (id, lease),
+            other => panic!("expected Admitted for {model}, got {other:?}"),
+        }
+    }
+
+    fn generate_text(runtime: &Runtime, model: &str) -> String {
+        let pool = runtime.pool();
+        pool.generate(
+            model,
+            &falcon_backends::GenerationRequest {
+                prompt: "hi".to_string(),
+                max_tokens: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .text
+    }
+
+    #[test]
+    fn failed_load_keeps_resident_models_and_leaks_no_reservation() {
+        let runtime = test_runtime_with(Box::new(NamedBackend::new(None)));
+        let dir = runtime.config.model_dir.clone();
+        model_file(&dir, "alpha");
+        model_file(&dir, "bad");
+        model_file(&dir, "beta");
+        runtime.load_model("alpha", 2048, None).unwrap();
+        let reserved_before = runtime.memory_reserved_bytes();
+        assert!(reserved_before > 0);
+        assert_eq!(runtime.scheduler_status().models_loaded, 1);
+
+        let err = runtime.load_model("bad", 2048, None).unwrap_err();
+        assert!(err.to_string().contains("cannot load bad"), "{err}");
+        // Alpha is untouched and the failed reservation is gone.
+        assert_eq!(runtime.loaded_names(), vec!["alpha"]);
+        assert_eq!(runtime.scheduler_status().models_loaded, 1);
+        assert_eq!(runtime.memory_reserved_bytes(), reserved_before);
+        assert_eq!(generate_text(&runtime, "alpha"), "alpha");
+
+        // A second model loads beside the first, not instead
+        // of it. Both generate by name.
+        runtime.load_model("beta", 2048, None).unwrap();
+        assert_eq!(runtime.loaded_names(), vec!["alpha", "beta"]);
+        assert_eq!(runtime.scheduler_status().models_loaded, 2);
+        assert_eq!(generate_text(&runtime, "alpha"), "alpha");
+        assert_eq!(generate_text(&runtime, "beta"), "beta");
+        // Unloading one leaves the other and its reservation.
+        runtime.unload_model("beta").unwrap();
+        assert_eq!(runtime.loaded_names(), vec!["alpha"]);
+        assert_eq!(runtime.memory_reserved_bytes(), reserved_before);
+        runtime.unload_model("alpha").unwrap();
+        assert_eq!(runtime.memory_reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_first_load_leaves_nothing_loaded_and_recovers() {
+        let runtime = test_runtime_with(Box::new(NamedBackend::new(None)));
+        let dir = runtime.config.model_dir.clone();
+        model_file(&dir, "alpha");
+        model_file(&dir, "bad");
+        assert!(runtime.load_model("bad", 2048, None).is_err());
+        assert!(runtime.loaded_model().is_none());
+        assert_eq!(runtime.scheduler_status().models_loaded, 0);
+        assert_eq!(runtime.memory_reserved_bytes(), 0);
+        runtime.load_model("alpha", 2048, None).unwrap();
+        assert_eq!(generate_text(&runtime, "alpha"), "alpha");
+        runtime.unload_model("alpha").unwrap();
+    }
+
+    #[test]
+    fn admission_refuses_a_model_that_is_not_loaded() {
+        let runtime = test_runtime_with(Box::new(NamedBackend::new(None)));
+        let dir = runtime.config.model_dir.clone();
+        model_file(&dir, "alpha");
+        model_file(&dir, "beta");
+        runtime.load_model("alpha", 2048, None).unwrap();
+
+        let (id, decision) = admit(&runtime, "beta");
+        assert!(matches!(decision, falcon_scheduler::Admission::None));
+        let reason = runtime.workload_error(id).unwrap();
+        assert!(reason.contains("'beta' is not loaded"), "{reason}");
+        assert!(reason.contains("alpha"), "{reason}");
+        runtime.cancel_workload(id);
+
+        let (_id, lease) = admitted_lease(&runtime, "alpha");
+        assert_eq!(generate_text(&runtime, "alpha"), "alpha");
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+
+        runtime.unload_model("alpha").unwrap();
+        let (id, decision) = admit(&runtime, "alpha");
+        assert!(matches!(decision, falcon_scheduler::Admission::None));
+        assert!(
+            runtime
+                .workload_error(id)
+                .unwrap()
+                .contains("no model is loaded")
+        );
+        runtime.cancel_workload(id);
+    }
+
+    #[test]
+    fn same_file_two_names_share_one_reservation() {
+        // Same weights, two roles: one pool entry, one
+        // scheduler reservation, alias survives owner unload.
+        let runtime = test_runtime_with(Box::new(NamedBackend::new(None)));
+        let dir = runtime.config.model_dir.clone();
+        let path = model_file(&dir, "alpha");
+        runtime.load_at("chat", &path, 2048, None).unwrap();
+        let reserved = runtime.memory_reserved_bytes();
+        runtime.load_at("code", &path, 2048, None).unwrap();
+        assert_eq!(runtime.loaded_names(), vec!["chat", "code"]);
+        assert_eq!(runtime.scheduler_status().models_loaded, 1);
+        assert_eq!(runtime.memory_reserved_bytes(), reserved);
+        assert_eq!(
+            runtime.loaded_named("code").unwrap().shared_with.as_deref(),
+            Some("chat")
+        );
+        // Admission for the alias runs under the owner and
+        // generates on the shared entry.
+        let (_id, lease) = admitted_lease(&runtime, "code");
+        assert_eq!(generate_text(&runtime, "code"), "alpha");
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+        // Owner unloads; the alias keeps the entry and takes
+        // over the reservation.
+        runtime.unload_model("chat").unwrap();
+        assert_eq!(runtime.loaded_names(), vec!["code"]);
+        assert_eq!(runtime.scheduler_status().models_loaded, 1);
+        assert_eq!(runtime.memory_reserved_bytes(), reserved);
+        assert_eq!(runtime.loaded_named("code").unwrap().shared_with, None);
+        let (_id, lease) = admitted_lease(&runtime, "code");
+        assert_eq!(generate_text(&runtime, "code"), "alpha");
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+        runtime.unload_model("code").unwrap();
+        assert_eq!(runtime.memory_reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn queued_workload_waits_instead_of_refusing() {
+        use falcon_scheduler::{Priority, Workload};
+
+        let runtime = test_runtime_with(Box::new(NamedBackend::new(None)));
+        let dir = runtime.config.model_dir.clone();
+        let path = model_file(&dir, "alpha");
+        runtime.load_model("alpha", 2048, None).unwrap();
+        let (_id, lease) = admitted_lease(&runtime, "alpha");
+        // Second workload for the busy model queues.
+        let inputs = estimate_inputs(&path, 2048, None, &runtime.hardware);
+        let (queued_id, decision) = runtime.submit_queued(Workload::new(
+            "alpha",
+            BackendId::new("cpu"),
+            Priority::Normal,
+            inputs,
+        ));
+        assert!(matches!(decision, falcon_scheduler::Admission::None));
+        assert_eq!(runtime.scheduler_status().queued, 1);
+        assert!(runtime.workload_error(queued_id).is_none());
+        assert!(matches!(
+            runtime.try_admit_queued(queued_id),
+            falcon_scheduler::Admission::None
+        ));
+        // When the running lease returns, the queued work is
+        // admitted with its own lease.
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+        let lease = match runtime.try_admit_queued(queued_id) {
+            falcon_scheduler::Admission::Admitted(lease) => lease,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(generate_text(&runtime, "alpha"), "alpha");
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+        runtime.unload_model("alpha").unwrap();
+    }
+
+    #[test]
+    fn load_swaps_out_idle_model_when_budget_is_tight() {
+        // Cap the budget so one model fits and two do not:
+        // loading the second evicts the idle first (swap),
+        // which is the floor-tier flow.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = FalconConfig::default();
+        config.model_dir = dir.path().to_path_buf();
+        config.data_dir = dir.path().to_path_buf();
+        config.memory.max_ram_bytes = Some(1700 * 1024 * 1024);
+        let _ = Box::leak(Box::new(dir));
+        let mut registry = BackendRegistry::new();
+        registry
+            .register(Box::new(NamedBackend::new(None)))
+            .unwrap();
+        let runtime = Runtime::with_backends(config, registry).unwrap();
+        let dir = runtime.config.model_dir.clone();
+        model_file(&dir, "alpha");
+        model_file(&dir, "beta");
+        runtime.load_model("alpha", 2048, None).unwrap();
+        runtime.load_model("beta", 2048, None).unwrap();
+        assert_eq!(runtime.loaded_names(), vec!["beta"]);
+        assert_eq!(generate_text(&runtime, "beta"), "beta");
+        runtime.unload_model("beta").unwrap();
+    }
+
+    #[test]
+    fn loading_second_model_does_not_disturb_admitted_work() {
+        // Per-model pins: beta loads beside alpha while alpha
+        // work is admitted, and the admitted work still runs
+        // on alpha. Unloading alpha itself waits for its pin.
+        let gate = std::sync::Arc::new(LoadGate::default());
+        let runtime = std::sync::Arc::new(test_runtime_with(Box::new(NamedBackend::new(Some(
+            gate.clone(),
+        )))));
+        let dir = runtime.config.model_dir.clone();
+        model_file(&dir, "alpha");
+        model_file(&dir, "beta");
+        runtime.load_model("alpha", 2048, None).unwrap();
+        let (_id, lease) = admitted_lease(&runtime, "alpha");
+
+        let load_runtime = runtime.clone();
+        let load = std::thread::spawn(move || load_runtime.load_model("beta", 2048, None));
+        gate.wait_entered();
+        // Beta is mid-load and not yet resident; admission
+        // for it refuses cleanly. Alpha stays loaded.
+        let (id, decision) = admit(&runtime, "beta");
+        assert!(matches!(decision, falcon_scheduler::Admission::None));
+        runtime.cancel_workload(id);
+        assert_eq!(runtime.loaded_names(), vec!["alpha"]);
+        gate.release();
+        load.join().unwrap().unwrap();
+        assert_eq!(runtime.loaded_names(), vec!["alpha", "beta"]);
+
+        // The work admitted before beta existed runs on alpha.
+        assert_eq!(generate_text(&runtime, "alpha"), "alpha");
+
+        // Unloading alpha waits for the pin to drain.
+        let unload_runtime = runtime.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let unload = std::thread::spawn(move || {
+            let result = unload_runtime.unload_model("alpha");
+            let _ = done_tx.send(result.map(|_| ()));
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(done_rx.try_recv().is_err(), "unload ran under a pin");
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("unload did not finish")
+            .expect("unload alpha failed");
+        unload.join().unwrap();
+        assert_eq!(runtime.loaded_names(), vec!["beta"]);
+
+        let (_id, lease) = admitted_lease(&runtime, "beta");
+        assert_eq!(generate_text(&runtime, "beta"), "beta");
+        let embedded = {
+            let pool = runtime.pool();
+            pool.embed("beta", &["hello".to_string()]).unwrap()
+        };
+        assert_eq!(embedded.vectors[0][0], 4.0, "embedding ran on beta");
+        runtime.complete_lease(lease, falcon_scheduler::WorkloadOutcome::Completed);
+        runtime.unload_model("beta").unwrap();
     }
 }

@@ -68,7 +68,12 @@ impl ModelMetadata {
                 embedding / heads
             }
         };
-        Some(layers as u64 * kv_heads as u64 * head_dim as u64 * 2 * 2)
+        Some(
+            (layers as u64)
+                .saturating_mul(kv_heads as u64)
+                .saturating_mul(head_dim as u64)
+                .saturating_mul(4),
+        )
     }
 }
 

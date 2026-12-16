@@ -27,6 +27,9 @@ fn drain_text(stream: &mut falcon_backends::GenerationStream) -> (String, Option
             GenerationEvent::Finished { .. } => finished = true,
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
             GenerationEvent::Error { message } => panic!("real-model generation failed: {message}"),
+            GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                panic!("unexpected context mismatch: {mismatches:?}")
+            }
             GenerationEvent::BackendTimings {
                 prompt_eval_ms,
                 prompt_tokens,
@@ -254,14 +257,14 @@ fn multi_turn_chat_matches_fresh_load_with_full_history() {
     assert!(backend.shutdown().is_ok());
 }
 
-/// A prompt over the batch limit fails synchronously, before
+/// A prompt over the context window fails synchronously, before
 /// the worker starts, with a clear error: the API maps this to
-/// a 400, and the server stays alive. Before the pre-check, the
-/// error only surfaced on the worker thread and the API answered
-/// 200 with an empty completion.
+/// a 400, and the server stays alive. Prompts past the batch
+/// limit but inside the window are chunked and generate (covered
+/// by the in-crate real-model test).
 #[test]
 #[ignore]
-fn over_batch_prompt_fails_synchronously_with_a_clear_error() {
+fn over_context_prompt_fails_synchronously_with_a_clear_error() {
     let Some(path) = test_model() else {
         eprintln!("FALCON_TEST_MODEL is not set, skipping");
         return;
@@ -275,7 +278,7 @@ fn over_batch_prompt_fails_synchronously_with_a_clear_error() {
             gpu_layers: None,
         })
         .unwrap();
-    let prompt = "The capital of France is Paris. ".repeat(300);
+    let prompt = "The capital of France is Paris. ".repeat(700);
     let req = GenerationRequest {
         prompt,
         max_tokens: 16,
@@ -283,12 +286,12 @@ fn over_batch_prompt_fails_synchronously_with_a_clear_error() {
         ..Default::default()
     };
     let err = match backend.generate(handle, &req) {
-        Ok(_) => panic!("over-batch prompt should fail before the worker starts"),
+        Ok(_) => panic!("over-context prompt should fail before the worker starts"),
         Err(e) => e,
     };
     assert!(
-        err.to_string().contains("batch limit"),
-        "error did not name the batch limit: {err}"
+        err.to_string().contains("exceeds the context window"),
+        "error did not name the context window: {err}"
     );
     // The model is still usable after the refused prompt.
     let (text, _) = generate(&mut backend, handle, "The capital of France is");
@@ -332,6 +335,9 @@ fn load_generate_unload_real_model() {
             GenerationEvent::Cancelled { .. } => panic!("real-model generation was cancelled"),
             GenerationEvent::BackendTimings { .. } => {}
             GenerationEvent::Error { message } => panic!("real-model generation failed: {message}"),
+            GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                panic!("unexpected context mismatch: {mismatches:?}")
+            }
         }
     }
     assert!(finished, "generation did not finish");
@@ -383,6 +389,9 @@ fn gpu_layers_request_falls_back_to_cpu_without_a_gpu() {
             GenerationEvent::PromptTokens { .. } => {}
             GenerationEvent::BackendTimings { .. } => {}
             GenerationEvent::Error { message } => panic!("real-model generation failed: {message}"),
+            GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                panic!("unexpected context mismatch: {mismatches:?}")
+            }
         }
     }
     assert!(finished, "generation did not finish");

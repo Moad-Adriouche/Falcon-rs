@@ -28,11 +28,12 @@ pub fn drain_controlled(
     token: Option<&CancellationToken>,
 ) -> Result<GeneratedText> {
     let started = Instant::now();
-    let deadline = timeout.map(|t| Instant::now() + t);
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     let mut wait = WaitTimer::new();
     let mut text = String::new();
     let mut tokens_generated = 0;
     let mut prompt_tokens = None;
+    let mut context_settings_mismatches = Vec::new();
     let mut backend = None;
     let mut finished = false;
     let mut cancelled = false;
@@ -91,6 +92,9 @@ pub fn drain_controlled(
             GenerationEvent::PromptTokens { count } => {
                 prompt_tokens = Some(count);
             }
+            GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                context_settings_mismatches = mismatches;
+            }
             GenerationEvent::BackendTimings {
                 prompt_eval_ms,
                 prompt_tokens: backend_prompt_tokens,
@@ -140,6 +144,7 @@ pub fn drain_controlled(
         text,
         tokens_generated,
         prompt_tokens,
+        context_settings_mismatches,
         finished,
         cancelled,
         timing: GenerationTiming {

@@ -11,6 +11,7 @@ use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
+use super::utf8_stream::Utf8StreamDecoder;
 use crate::types::{ChatMessage, FinishReason, GenerationEvent, GenerationRequest};
 
 /// JSON grammar for JSON mode, copied from llama.cpp's
@@ -143,6 +144,13 @@ pub fn run(
     let tokenize_started = Instant::now();
     let prompt_tokens = vocab.tokenize(req.prompt.as_bytes(), true, true);
     let tokenize = tokenize_started.elapsed();
+    if prompt_tokens.is_empty() {
+        // Nothing to decode: the sampler would read stale
+        // logits from an earlier generation.
+        return Err(FalconError::Internal(
+            "prompt must not be empty".to_string(),
+        ));
+    }
     let window = ctx.n_ctx() as usize;
     if prompt_tokens.len() + req.max_tokens as usize > window {
         return Err(FalconError::Internal(format!(
@@ -152,22 +160,21 @@ pub fn run(
             window
         )));
     }
-    // Batch limit, same check the embedding path already has:
-    // llama.cpp asserts on every decode that the batch holds at
-    // most n_batch tokens, and aborts the whole process (SIGABRT)
-    // when it does not. The prompt is decoded in one batch, so a
-    // prompt over n_batch must fail here as a clean error, never
-    // reach the decode. n_batch is read off the live context,
-    // because llama.cpp clamps it to n_ctx at creation, and pads
-    // n_ctx up afterwards, so the limit can be lower than the
-    // window FALCON checks above.
-    let batch_limit = ctx.n_batch() as usize;
-    if prompt_tokens.len() > batch_limit {
-        return Err(FalconError::Internal(format!(
-            "prompt ({} tokens) exceeds the batch limit ({} tokens); shorten the prompt or load the model with a larger batch limit",
-            prompt_tokens.len(),
-            batch_limit
-        )));
+    // Chunk limit for prompt decode: llama.cpp asserts on every
+    // decode that the batch holds at most n_batch tokens, and
+    // aborts the whole process (SIGABRT) when it does not. A
+    // prompt past that limit is not an error any more: it is
+    // decoded in chunks of at most this many tokens (see
+    // below), so any prompt that fits the context window works.
+    // The smaller of n_batch and n_ubatch is used, so each chunk
+    // is also one physical batch. Both are read off the live
+    // context, because llama.cpp clamps them to n_ctx at
+    // creation, and pads n_ctx up afterwards.
+    let chunk_limit = (ctx.n_batch().min(ctx.n_ubatch())) as usize;
+    if chunk_limit == 0 {
+        return Err(FalconError::Internal(
+            "llama.cpp reported a zero batch limit".to_string(),
+        ));
     }
     // Report the count the backend itself tokenized, so callers can
     // show real prompt usage instead of leaving it blank. This is
@@ -176,7 +183,7 @@ pub fn run(
     let _ = tx.send(GenerationEvent::PromptTokens {
         count: prompt_tokens.len() as u32,
     });
-    let deadline = req.timeout.map(|t| Instant::now() + t);
+    let deadline = req.timeout.and_then(|t| Instant::now().checked_add(t));
     if stopped(req, deadline) {
         let _ = tx.send(GenerationEvent::Cancelled {
             tokens_generated: 0,
@@ -207,28 +214,70 @@ pub fn run(
         ctx.clear_kv_cache();
     }
     let suffix = &prompt_tokens[suffix_start..];
-    let mut batch = LlamaBatch::new(suffix.len(), 1);
-    if suffix_start == 0 {
-        batch.add_sequence(suffix, 0, false).map_err(|e| {
-            FalconError::Internal(format!("llama.cpp failed to build the prompt batch: {e}"))
-        })?;
-    } else {
-        for (i, token) in suffix.iter().enumerate() {
-            let pos = (suffix_start + i) as i32;
-            let last = i + 1 == suffix.len();
-            batch.add(*token, pos, &[0], last).map_err(|e| {
-                FalconError::Internal(format!("llama.cpp failed to build the prompt batch: {e}"))
+    // Decode the suffix in chunks of at most chunk_limit
+    // tokens. Only the uncached suffix is decoded, so prefix
+    // reuse keeps its meaning: a long prompt whose shared
+    // prefix leaves a short suffix still decodes just that
+    // suffix, and a suffix past the limit chunks on its own.
+    // Positions stay absolute (suffix_start plus the offset in
+    // the suffix), and only the very last token of the suffix
+    // asks for logits, because that is the one the sampler
+    // reads. A suffix that fits in one chunk takes exactly the
+    // old single-batch path, so prompts that already worked
+    // decode bit for bit as before. Cancellation is checked
+    // between chunks: one chunk can take seconds on a long
+    // prompt, and the caller should not wait for all of them.
+    let decode_suffix = |ctx: &mut LlamaContext<'_>| -> Result<bool> {
+        for range in chunk_ranges(suffix.len(), chunk_limit) {
+            if range.start > 0 && stopped(req, deadline) {
+                return Ok(false);
+            }
+            let chunk = &suffix[range.clone()];
+            let mut batch = LlamaBatch::new(chunk.len(), 1);
+            if suffix_start == 0 && range.start == 0 && range.end == suffix.len() {
+                batch.add_sequence(chunk, 0, false).map_err(|e| {
+                    FalconError::Internal(format!(
+                        "llama.cpp failed to build the prompt batch: {e}"
+                    ))
+                })?;
+            } else {
+                for (i, token) in chunk.iter().enumerate() {
+                    let pos = (suffix_start + range.start + i) as i32;
+                    let last = range.start + i + 1 == suffix.len();
+                    batch.add(*token, pos, &[0], last).map_err(|e| {
+                        FalconError::Internal(format!(
+                            "llama.cpp failed to build the prompt batch: {e}"
+                        ))
+                    })?;
+                }
+            }
+            ctx.decode(&mut batch).map_err(|e| {
+                FalconError::Internal(format!("llama.cpp failed to decode the prompt: {e}"))
             })?;
         }
-    }
-    if let Err(e) = ctx.decode(&mut batch) {
-        // A failed decode leaves unknown KV state behind, so the
-        // next generation must start clean, not reuse this cache.
-        ctx.clear_kv_cache();
-        kv.tokens.clear();
-        return Err(FalconError::Internal(format!(
-            "llama.cpp failed to decode the prompt: {e}"
-        )));
+        Ok(true)
+    };
+    match decode_suffix(ctx) {
+        Ok(true) => {}
+        Ok(false) => {
+            // Cancelled part way through the prompt: the cache
+            // holds a partial prompt, so the next generation
+            // must start clean, not reuse it.
+            ctx.clear_kv_cache();
+            kv.tokens.clear();
+            let _ = tx.send(GenerationEvent::Cancelled {
+                tokens_generated: 0,
+            });
+            return Ok(0);
+        }
+        Err(e) => {
+            // A failed decode leaves unknown KV state behind, so
+            // the next generation must start clean, not reuse
+            // this cache.
+            ctx.clear_kv_cache();
+            kv.tokens.clear();
+            return Err(e);
+        }
     }
     // The cache now holds exactly this prompt.
     kv.tokens = prompt_tokens.clone();
@@ -240,9 +289,16 @@ pub fn run(
     // generated reached max_tokens is the cap.
     let mut reason = FinishReason::Length;
     let mut text = String::new();
+    // Token pieces are bytes, and a character can be split across
+    // tokens. The decoder holds an unfinished character until the
+    // next token completes it, so the streamed text and `text`
+    // stay the same string instead of collecting replacement
+    // characters at every split.
+    let mut decoder = Utf8StreamDecoder::new();
     let mut sample_total = Duration::ZERO;
     while generated < req.max_tokens {
         if stopped(req, deadline) {
+            flush_decoder(&mut decoder, &mut text, tx);
             // Flush the last decode into the counters before
             // reporting them, as on the finished path below.
             ctx.synchronize();
@@ -260,8 +316,13 @@ pub fn run(
             break;
         }
         let piece = vocab.token_to_piece(token, true, None);
-        let piece = String::from_utf8_lossy(&piece).into_owned();
+        let piece = decoder.push(&piece);
         text.push_str(&piece);
+        // Sent even when empty: an empty chunk means this token
+        // only started a character, and callers count chunks as
+        // tokens generated. Skipping it would undercount every
+        // split character; the completed character arrives whole
+        // in a later chunk.
         if tx.send(GenerationEvent::Token(piece)).is_err() {
             // The reader went away; stop generating.
             return Ok(generated);
@@ -290,6 +351,10 @@ pub fn run(
         // is not in the KV, so it must not be in `kv` either.
         kv.tokens.push(token);
     }
+    // EOS, a stop sequence, and the token cap all land here with
+    // the same rule: a character left unfinished by the last
+    // token is flushed before the finished event, never dropped.
+    flush_decoder(&mut decoder, &mut text, tx);
     // Flush the last decode into the counters before reading
     // them: without this, the final token's decode is still
     // pending and the reported token count is one short (the
@@ -394,8 +459,229 @@ fn seed() -> u32 {
         .unwrap_or(42)
 }
 
+/// Split `len` tokens into consecutive ranges of at most
+/// `limit` tokens each, in order, covering every token exactly
+/// once. An empty suffix needs no ranges; a limit of zero is
+/// treated as one so this can never loop forever (the caller
+/// rejects a zero limit before decoding anyway).
+fn chunk_ranges(len: usize, limit: usize) -> Vec<std::ops::Range<usize>> {
+    let limit = limit.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < len {
+        let end = (start + limit).min(len);
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+/// Emit whatever the decoder still holds at the end of a
+/// generation: a character the last token left unfinished becomes
+/// one replacement character, so the streamed chunks concatenated
+/// equal the final text. Nothing is sent when no bytes are held,
+/// which is the usual case. The extra chunk is not a token, so a
+/// caller counting chunks instead of reading the finished count
+/// overcounts by one on exactly this truncated-character ending.
+fn flush_decoder(decoder: &mut Utf8StreamDecoder, text: &mut String, tx: &Sender<GenerationEvent>) {
+    let tail = decoder.flush();
+    if !tail.is_empty() {
+        text.push_str(&tail);
+        let _ = tx.send(GenerationEvent::Token(tail));
+    }
+}
+
 fn stop_hit(text: &str, stop_sequences: &[String]) -> bool {
     stop_sequences
         .iter()
         .any(|stop| !stop.is_empty() && text.ends_with(stop.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_ranges;
+    use crate::llama_cpp::LlamaCppBackend;
+
+    #[test]
+    fn chunk_ranges_cover_every_token_once_within_the_limit() {
+        // At and under the limit: one chunk, the old path.
+        assert_eq!(chunk_ranges(0, 2048), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(chunk_ranges(1, 2048), vec![0..1]);
+        assert_eq!(chunk_ranges(2048, 2048), vec![0..2048]);
+        // Past the limit: full chunks, then the remainder.
+        assert_eq!(chunk_ranges(2049, 2048), vec![0..2048, 2048..2049]);
+        assert_eq!(chunk_ranges(4096, 2048), vec![0..2048, 2048..4096]);
+        assert_eq!(
+            chunk_ranges(4097, 2048),
+            vec![0..2048, 2048..4096, 4096..4097]
+        );
+        // A small limit, as on a small context.
+        assert_eq!(chunk_ranges(5, 2), vec![0..2, 2..4, 4..5]);
+        assert_eq!(chunk_ranges(3, 1), vec![0..1, 1..2, 2..3]);
+        // A zero limit must not loop forever.
+        assert_eq!(chunk_ranges(2, 0), vec![0..1, 1..2]);
+    }
+    use crate::traits::InferenceBackend;
+    use crate::types::{GenerationEvent, GenerationRequest, ModelFormat, ModelHandle, ModelSpec};
+
+    /// Drain one greedy generation. Returns the text, the prompt
+    /// token count the backend reported, and its prompt eval
+    /// timings (ms, tokens) when reported.
+    fn greedy(
+        backend: &mut LlamaCppBackend,
+        handle: ModelHandle,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> (String, u32, Option<(f64, u32)>) {
+        let req = GenerationRequest {
+            prompt: prompt.to_string(),
+            max_tokens,
+            temperature: 0.0,
+            seed: Some(42),
+            ..Default::default()
+        };
+        let mut stream = backend.generate(handle, &req).unwrap();
+        let mut text = String::new();
+        let mut prompt_tokens = 0;
+        let mut timings = None;
+        let mut finished = false;
+        while let Some(event) = stream.next() {
+            match event {
+                GenerationEvent::Token(piece) => text.push_str(&piece),
+                GenerationEvent::PromptTokens { count } => prompt_tokens = count,
+                GenerationEvent::BackendTimings {
+                    prompt_eval_ms,
+                    prompt_tokens: eval_tokens,
+                    ..
+                } => timings = Some((prompt_eval_ms, eval_tokens)),
+                GenerationEvent::Finished { .. } => finished = true,
+                GenerationEvent::Cancelled { .. } => panic!("generation was cancelled"),
+                GenerationEvent::Error { message } => panic!("generation failed: {message}"),
+                GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                    panic!("unexpected context mismatch: {mismatches:?}")
+                }
+            }
+        }
+        assert!(finished, "generation did not finish");
+        (text, prompt_tokens, timings)
+    }
+
+    /// A prompt past the 2048 batch limit but inside the 4096
+    /// context must generate: the prompt is decoded in chunks,
+    /// not refused and not truncated. The same long prompt again
+    /// reuses the cached prefix, a long prompt that shares only
+    /// part of the prefix still chunks its suffix, and a prompt
+    /// past the context window still fails synchronously with
+    /// the context window error. Short greedy output must be
+    /// identical before and after the long prompts.
+    #[test]
+    #[ignore]
+    fn prompt_past_batch_limit_generates_at_default_context() {
+        let Some(path) = std::env::var("FALCON_TEST_MODEL").ok() else {
+            eprintln!("FALCON_TEST_MODEL is not set, skipping");
+            return;
+        };
+        let mut backend = LlamaCppBackend::new().unwrap();
+        let handle = backend
+            .load_model(&ModelSpec {
+                path: std::path::PathBuf::from(path),
+                format: ModelFormat::Gguf,
+                context_tokens: 4096,
+                gpu_layers: None,
+            })
+            .unwrap();
+
+        // Short greedy baseline, printed so a before/after run
+        // can be compared byte for byte.
+        let (short_before, short_tokens, _) =
+            greedy(&mut backend, handle, "The capital of France is", 16);
+        eprintln!("short prompt tokens={short_tokens} text={short_before:?}");
+        assert!(
+            short_before.contains("Paris"),
+            "short text was {short_before}"
+        );
+
+        // Build a prompt of about 3000 tokens: past the 2048
+        // batch limit, inside the 4096 window with room for the
+        // 16 generated tokens. Calibrate the repeat count off
+        // the model's own tokenizer instead of guessing.
+        let sentence = "The capital of France is Paris. ";
+        let per_repeat = backend.tokenize(handle, sentence).unwrap().len();
+        let repeats = 3000 / per_repeat;
+        let long_prompt = format!("{}The capital of Italy is", sentence.repeat(repeats));
+        let (long_text, long_tokens, long_timings) = greedy(&mut backend, handle, &long_prompt, 16);
+        eprintln!(
+            "long prompt tokens={long_tokens} repeats={repeats} timings={long_timings:?} text={long_text:?}"
+        );
+        assert!(
+            (2049..=4096 - 16).contains(&(long_tokens as usize)),
+            "long prompt was {long_tokens} tokens, outside the chunked range"
+        );
+        assert!(!long_text.trim().is_empty(), "long prompt produced no text");
+
+        // Same long prompt again: the cached prefix covers all
+        // but the last token, and the output must not change.
+        let (again_text, again_tokens, again_timings) =
+            greedy(&mut backend, handle, &long_prompt, 16);
+        eprintln!("long again tokens={again_tokens} timings={again_timings:?} text={again_text:?}");
+        assert_eq!(again_text, long_text);
+
+        // A long prompt sharing only the first part of the
+        // cached prefix: the uncached suffix alone is past the
+        // batch limit, so it must chunk too.
+        let shared = sentence.repeat(repeats / 3);
+        let other = "The capital of Italy is Rome. ";
+        let other_per = backend.tokenize(handle, other).unwrap().len();
+        let other_repeats = 2600 / other_per;
+        let mixed_prompt = format!(
+            "{}{}The capital of France is",
+            shared,
+            other.repeat(other_repeats)
+        );
+        let (mixed_text, mixed_tokens, mixed_timings) =
+            greedy(&mut backend, handle, &mixed_prompt, 16);
+        eprintln!(
+            "mixed prompt tokens={mixed_tokens} timings={mixed_timings:?} text={mixed_text:?}"
+        );
+        assert!(
+            (2049..=4096 - 16).contains(&(mixed_tokens as usize)),
+            "mixed prompt was {mixed_tokens} tokens, outside the chunked range"
+        );
+        assert!(
+            !mixed_text.trim().is_empty(),
+            "mixed prompt produced no text"
+        );
+
+        // Past the context window: refused synchronously with
+        // the context window error, never truncated or crashed.
+        let over_prompt = sentence.repeat(6000 / per_repeat);
+        let over_tokens = backend.tokenize(handle, &over_prompt).unwrap().len();
+        let req = GenerationRequest {
+            prompt: over_prompt,
+            max_tokens: 16,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let err = match backend.generate(handle, &req) {
+            Ok(_) => panic!("over-context prompt should fail before the worker starts"),
+            Err(e) => e,
+        };
+        eprintln!("over-context prompt tokens={over_tokens} error={err}");
+        assert!(
+            over_tokens > 4096,
+            "over prompt was only {over_tokens} tokens"
+        );
+        assert!(
+            err.to_string().contains("exceeds the context window"),
+            "error did not name the context window: {err}"
+        );
+
+        // The model still works, and short greedy output is
+        // byte-identical to the baseline.
+        let (short_after, _, _) = greedy(&mut backend, handle, "The capital of France is", 16);
+        eprintln!("short after text={short_after:?}");
+        assert_eq!(short_after, short_before);
+        backend.unload_model(handle).unwrap();
+        assert!(backend.shutdown().is_ok());
+    }
 }

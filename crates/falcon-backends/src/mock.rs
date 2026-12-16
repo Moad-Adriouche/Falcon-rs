@@ -202,7 +202,9 @@ impl InferenceBackend for MockBackend {
         } else {
             FinishReason::Stop
         };
-        let deadline = req.timeout.map(|t| std::time::Instant::now() + t);
+        let deadline = req
+            .timeout
+            .and_then(|t| std::time::Instant::now().checked_add(t));
         let token = req.cancellation.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -458,6 +460,9 @@ mod tests {
                     panic!("mock backend sends no timings")
                 }
                 GenerationEvent::Error { message } => panic!("mock generation failed: {message}"),
+                GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                    panic!("mock has no context to mismatch: {mismatches:?}")
+                }
             }
         }
         assert_eq!(tokens, vec!["Hello", " from", " the"]);
@@ -496,6 +501,9 @@ mod tests {
                     panic!("mock backend sends no timings")
                 }
                 GenerationEvent::Error { message } => panic!("mock generation failed: {message}"),
+                GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                    panic!("mock has no context to mismatch: {mismatches:?}")
+                }
             }
         }
         assert!(cancelled, "expected a Cancelled event");
@@ -639,6 +647,9 @@ mod tests {
                     panic!("mock backend sends no timings")
                 }
                 GenerationEvent::Error { message } => panic!("mock generation failed: {message}"),
+                GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                    panic!("mock has no context to mismatch: {mismatches:?}")
+                }
             }
         }
         assert_eq!(tokens, vec!["Hello", " from"]);

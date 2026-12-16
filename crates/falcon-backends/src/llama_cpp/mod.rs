@@ -4,6 +4,7 @@
 
 mod embed;
 mod generate;
+mod utf8_stream;
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -24,8 +25,8 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use crate::traits::InferenceBackend;
 use crate::types::{
     BackendCapabilities, BackendHealth, BackendId, BackendKind, BackendMemoryReport, ChatMessage,
-    EmbeddingResult, GenerationEvent, GenerationRequest, GenerationStream, ModelFormat,
-    ModelHandle, ModelSpec, Token,
+    ContextSettings, ContextSettingsMismatch, EmbeddingResult, GenerationEvent, GenerationRequest,
+    GenerationStream, ModelFormat, ModelHandle, ModelSpec, Token,
 };
 
 /// The process-wide llama.cpp backend. `LlamaBackend::init` succeeds
@@ -61,58 +62,124 @@ pub fn system_info() -> String {
         .into_owned()
 }
 
+/// Map an API cache type name to the binding enum. The API
+/// validates against the same set; unknown names return None
+/// here and leave the backend default, never a guess.
+fn kv_cache_type(name: &str) -> Option<llama_cpp_2::context::params::KvCacheType> {
+    use llama_cpp_2::context::params::KvCacheType as T;
+    Some(match name {
+        "f32" => T::F32,
+        "f16" => T::F16,
+        "bf16" => T::BF16,
+        "q8_0" => T::Q8_0,
+        "q4_0" => T::Q4_0,
+        "q4_1" => T::Q4_1,
+        "iq4_nl" => T::IQ4_NL,
+        "q5_0" => T::Q5_0,
+        "q5_1" => T::Q5_1,
+        _ => return None,
+    })
+}
+
+/// Total RAM of this machine, read once. Only the tier
+/// matters (floor or not), and total RAM does not change
+/// under a running process, so one hardware read at the
+/// first context creation is enough; later generations
+/// never pay for detection again.
+fn total_ram_bytes() -> u64 {
+    static TOTAL_RAM_BYTES: OnceLock<u64> = OnceLock::new();
+    *TOTAL_RAM_BYTES.get_or_init(|| falcon_hardware::memory::detect_memory().total_bytes)
+}
+
+/// Micro-batch width a generation context is created
+/// with. An explicit request budget wins; without one, a
+/// floor-tier machine (under 6 GiB total RAM) gets the
+/// floor compute budget, capping the width at 512, and
+/// every other machine keeps the historical
+/// `min(context, 2048)`. Pure, so the tier and budget
+/// arithmetic is testable without a model. 0 means the
+/// budget fits no micro-batch at all.
+fn context_ubatch(
+    context_tokens: u32,
+    compute_budget_bytes: Option<u64>,
+    total_ram_bytes: u64,
+) -> u32 {
+    let budget = compute_budget_bytes
+        .or_else(|| falcon_memory::compute_budget_for_total_ram(total_ram_bytes));
+    match budget {
+        Some(budget) => falcon_memory::max_ubatch_for_compute_budget(context_tokens, budget),
+        None => context_tokens.min(falcon_memory::MAX_UBATCH),
+    }
+}
+
 /// Create the loaded model's context on first use, and report how
-/// long creation took. Later generations reuse it (`None`): the
-/// KV cache is cleared and the perf counters reset at the start
-/// of each generation, so a reused context behaves like a fresh
-/// one. Creating a context per generation cost 44-53 ms on the
-/// Phase 11 baseline (about a fifth of prompt processing), all of
-/// it allocation; reusing it removes that cost.
+/// long creation took plus any context settings the request
+/// asked for that the context does not have. Later generations
+/// reuse it (`None` duration): the KV cache is cleared and the
+/// perf counters reset at the start of each generation, so a
+/// reused context behaves like a fresh one. Creating a context
+/// per generation cost 44-53 ms on the Phase 11 baseline (about
+/// a fifth of prompt processing), all of it allocation; reusing
+/// it removes that cost.
 ///
-/// Threads and flash attention are context settings, so they apply
-/// at creation only. A later request asking for different values
-/// gets a warning, not a silent pretence that they took effect.
-fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<Option<Duration>> {
+/// Threads, flash attention, KV cache types and the
+/// micro-batch width are context settings, so they apply at
+/// creation only. A later request asking for different values
+/// gets the difference back as structured mismatches (sent on
+/// the generation stream, and logged), not a silent pretence
+/// that they took effect and not a log line nobody can read.
+fn ensure_context(
+    loaded: &mut LoadedModel,
+    req: &GenerationRequest,
+) -> Result<(Option<Duration>, Vec<ContextSettingsMismatch>)> {
+    let ubatch = context_ubatch(
+        loaded.spec.context_tokens,
+        req.compute_budget_bytes,
+        total_ram_bytes(),
+    );
+    let requested = req.requested_context_settings(Some(ubatch));
     if loaded.context.is_some() {
-        if loaded.context_threads != req.threads {
+        let applied = loaded.context_settings.clone().unwrap_or_default();
+        let mismatches = applied.mismatches_against(&requested);
+        for mismatch in &mismatches {
             tracing::warn!(
-                "threads {:?} requested but the context was created with {:?}; ignoring",
-                req.threads,
-                loaded.context_threads
+                "{} {} requested but the context was created with {}; ignoring",
+                mismatch.field,
+                mismatch.requested,
+                mismatch.applied
             );
         }
-        if loaded.context_threads_batch != req.threads_batch {
-            tracing::warn!(
-                "batch threads {:?} requested but the context was created with {:?}; ignoring",
-                req.threads_batch,
-                loaded.context_threads_batch
-            );
-        }
-        if loaded.context_flash_attn != req.flash_attn {
-            tracing::warn!(
-                "flash attention {} requested but the context was created with {}; ignoring",
-                req.flash_attn,
-                loaded.context_flash_attn
-            );
-        }
-        return Ok(None);
+        return Ok((None, mismatches));
     }
     let backend = llama_backend()?;
     let n_ctx = NonZeroU32::new(loaded.spec.context_tokens)
         .ok_or_else(|| FalconError::Internal("context_tokens must be at least 1".to_string()))?;
+    if ubatch == 0 {
+        // Only an explicit budget can land here (the floor
+        // budget buys 512): refuse before allocating, with
+        // the numbers, instead of creating a context whose
+        // compute buffer the budget already said no to.
+        return Err(FalconError::Internal(format!(
+            "compute budget of {} bytes fits no micro-batch (one token of compute reserve is {} bytes); raise the budget or shrink the context",
+            req.compute_budget_bytes.unwrap_or(0),
+            falcon_memory::DEFAULT_COMPUTE_BYTES_PER_TOKEN
+        )));
+    }
     // See the `no_perf` note in D-13: llama.cpp's own default
     // disables perf timings, which would leave the backend timing
     // counters at zero.
-    // n_ubatch is set explicitly to match n_batch (2048), capped
-    // at n_ctx so a small context never asks for a ubatch above
+    // n_ubatch matches n_batch (2048) at full width, capped at
+    // n_ctx so a small context never asks for a ubatch above
     // its batch: the upstream default is 512, so a long prompt
     // paid one graph launch per 512 tokens. A bigger ubatch grows
-    // the compute buffer (309.52 MiB at ubatch 512 for this
-    // model), so watch peak RSS when this changes.
-    let n_ubatch = loaded.spec.context_tokens.min(2048);
+    // the compute buffer (309.52 MiB at ubatch 512 for the anchor
+    // model), so `context_ubatch` caps it at 512 on floor-tier
+    // machines and under an explicit compute budget, where the
+    // narrower prompt chunks are the price of fitting at all.
+    // Single-token generation does not use the width.
     let mut params = LlamaContextParams::default()
         .with_n_ctx(Some(n_ctx))
-        .with_n_ubatch(n_ubatch)
+        .with_n_ubatch(ubatch)
         .with_no_perf(false);
     // Generation threads and batch threads are separate settings:
     // prompt processing is parallel-friendly, single-token
@@ -131,6 +198,23 @@ fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<O
         // architecture has them. The context log reports
         // `flash_attn = enabled` when it took effect.
         params = params.with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED);
+    }
+    // A cache type name the backend does not know leaves the
+    // f16 default; the applied settings below record that, so
+    // the mismatch reaches the caller instead of only a log.
+    let applied_cache_type_k = req
+        .cache_type_k
+        .clone()
+        .filter(|name| kv_cache_type(name).is_some());
+    let applied_cache_type_v = req
+        .cache_type_v
+        .clone()
+        .filter(|name| kv_cache_type(name).is_some());
+    if let Some(k) = applied_cache_type_k.as_deref().and_then(kv_cache_type) {
+        params = params.with_type_k(k);
+    }
+    if let Some(v) = applied_cache_type_v.as_deref().and_then(kv_cache_type) {
+        params = params.with_type_v(v);
     }
     let started = Instant::now();
     let ctx = loaded
@@ -151,34 +235,104 @@ fn ensure_context(loaded: &mut LoadedModel, req: &GenerationRequest) -> Result<O
     // it to `'static` changes no data, only the check.
     let ctx: LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
     loaded.context = Some(ctx);
-    loaded.context_threads = req.threads;
-    loaded.context_threads_batch = req.threads_batch;
-    loaded.context_flash_attn = req.flash_attn;
-    Ok(Some(elapsed))
+    let applied = ContextSettings {
+        cache_type_k: applied_cache_type_k,
+        cache_type_v: applied_cache_type_v,
+        ..requested.clone()
+    };
+    let mismatches = applied.mismatches_against(&requested);
+    for mismatch in &mismatches {
+        tracing::warn!(
+            "{} {} requested but the context was created with {}; ignoring",
+            mismatch.field,
+            mismatch.requested,
+            mismatch.applied
+        );
+    }
+    loaded.context_settings = Some(applied);
+    // Floor-tier evidence hook: the width the context really
+    // got and this process's peak RSS after creating it, at
+    // debug level. Peak RSS is process-wide, so this is a
+    // harness reading, not a per-model price.
+    tracing::debug!(
+        "context created: n_ctx {} n_ubatch {} peak_rss_bytes {:?}",
+        loaded.spec.context_tokens,
+        ubatch,
+        falcon_memory::peak_rss_bytes()
+    );
+    Ok((Some(elapsed), mismatches))
 }
 
-/// Create the embedding context on first use: a second context on
-/// the same model, with embeddings enabled and mean pooling forced.
-/// The generation context cannot serve here: it is built without
-/// embeddings, and a generative model reports pooling none, so
-/// `embeddings_seq_ith` would fail on it. Mean pooling is the
-/// standard choice for sentence vectors from a generative model.
-/// The context is dropped after each `embed` call (see `embed`),
-/// so this creates a fresh one per call. Same lifetime rule as
-/// `ensure_context`: the context and the model live in one
-/// `LoadedModel`, dropped as a whole.
-fn ensure_embed_context(loaded: &mut LoadedModel) -> Result<()> {
-    if loaded.embed_context.is_some() {
-        return Ok(());
-    }
+/// Thread settings for an embedding context, derived from the
+/// generation context's the same way `ensure_context` derives
+/// them from a request: generation threads as stated, batch
+/// threads falling back to the generation count. The embed
+/// trait carries no thread settings of its own, so the stored
+/// generation pair is the only stated preference there is;
+/// before the first generation both are `None` and llama.cpp
+/// defaults apply, exactly as a first generation with no
+/// stated threads. Embedding decode is all batch work, so
+/// the batch count is the one that matters here.
+fn embed_threads(
+    context_threads: Option<u32>,
+    context_threads_batch: Option<u32>,
+) -> (Option<u32>, Option<u32>) {
+    (context_threads, context_threads_batch.or(context_threads))
+}
+
+/// Create the embedding context for one call: a second context
+/// on the same model, with embeddings enabled and mean pooling
+/// forced. The generation context cannot serve here: it is
+/// built without embeddings, and a generative model reports
+/// pooling none, so `embeddings_seq_ith` would fail on it.
+/// Mean pooling is the standard choice for sentence vectors
+/// from a generative model.
+///
+/// The context is sized by `embed::plan_context` to the
+/// longest text in the call (context, batch and ubatch all
+/// that size), not to the full spec context, and it honours
+/// the generation thread settings via `embed_threads`. It is
+/// dropped after each `embed` call (see `embed` for why it is
+/// not retained), so this creates a fresh one per call, sized
+/// for that call. Same lifetime rule as `ensure_context`: the
+/// context and the model live in one `LoadedModel`, dropped
+/// as a whole.
+fn ensure_embed_context(loaded: &mut LoadedModel, plan: embed::EmbedContextPlan) -> Result<()> {
+    // A context left over from an earlier call would be sized
+    // for that call's longest text, not this one's; never
+    // reuse it. (`embed` drops it after every call, so this
+    // is only a guard.)
+    loaded.embed_context = None;
     let backend = llama_backend()?;
-    let n_ctx = NonZeroU32::new(loaded.spec.context_tokens)
+    let n_ctx = NonZeroU32::new(plan.n_ctx)
         .ok_or_else(|| FalconError::Internal("context_tokens must be at least 1".to_string()))?;
-    let params = LlamaContextParams::default()
+    let (context_threads, context_threads_batch) = match &loaded.context_settings {
+        Some(settings) => (settings.threads, settings.threads_batch),
+        None => (None, None),
+    };
+    let (threads, threads_batch) = embed_threads(context_threads, context_threads_batch);
+    let mut params = LlamaContextParams::default()
         .with_n_ctx(Some(n_ctx))
+        .with_n_batch(plan.n_batch)
+        .with_n_ubatch(plan.n_ubatch)
         .with_no_perf(false)
         .with_embeddings(true)
         .with_pooling_type(LlamaPoolingType::Mean);
+    if let Some(threads) = threads {
+        params = params.with_n_threads(threads as i32);
+    }
+    if let Some(batch_threads) = threads_batch {
+        params = params.with_n_threads_batch(batch_threads as i32);
+    }
+    tracing::debug!(
+        "embedding context: n_ctx {} n_batch {} n_ubatch {} threads {:?} batch threads {:?} (spec context {})",
+        plan.n_ctx,
+        plan.n_batch,
+        plan.n_ubatch,
+        threads,
+        threads_batch,
+        loaded.spec.context_tokens
+    );
     let ctx = loaded.model.new_context(backend, params).map_err(|e| {
         FalconError::Internal(format!(
             "llama.cpp failed to create an embedding context: {e}"
@@ -195,25 +349,39 @@ fn ensure_embed_context(loaded: &mut LoadedModel) -> Result<()> {
 /// model adds them, special tokens in the text parsed.
 fn tokenize_with(model: &LlamaModel, text: &str) -> Vec<Token> {
     let vocab = model.vocab();
-    vocab
+    // Pieces go through the streaming decoder, not a lossy decode
+    // each: a character split across tokens would otherwise come
+    // back as replacement characters. A token whose bytes only
+    // start a character gets an empty piece, and the token that
+    // completes it carries the whole character, so the pieces
+    // concatenated are the text again.
+    let mut decoder = utf8_stream::Utf8StreamDecoder::new();
+    let mut tokens: Vec<Token> = vocab
         .tokenize(text.as_bytes(), true, true)
         .iter()
         .map(|token| {
             let piece = vocab.token_to_piece(*token, true, None);
-            Token::new(token.0, String::from_utf8_lossy(&piece))
+            Token::new(token.0, decoder.push(&piece))
         })
-        .collect()
+        .collect();
+    // A character still unfinished after the last token belongs
+    // to that token's piece, as one replacement character.
+    let tail = decoder.flush();
+    if !tail.is_empty() {
+        if let Some(last) = tokens.last_mut() {
+            last.piece.push_str(&tail);
+        }
+    }
+    tokens
 }
 
-/// Prompt fit against the context window and the batch limit,
-/// checked synchronously before a generation worker starts.
-/// Same limits `generate::run` enforces inside the worker: the
-/// prompt plus `max_tokens` must fit the window, and the prompt
-/// alone must fit one batch, because llama.cpp decodes it in a
-/// single batch and aborts the process past `n_batch`. The batch
-/// limit is `min(context_tokens, 2048)`: FALCON never sets
-/// `n_batch`, so llama.cpp's default 2048 applies, clamped to
-/// the context at creation.
+/// Prompt fit against the context window, checked
+/// synchronously before a generation worker starts. Same limit
+/// `generate::run` enforces inside the worker: the prompt plus
+/// `max_tokens` must fit the window. There is no batch limit
+/// check any more: a prompt past `n_batch` (2048 by default)
+/// is decoded in chunks by the worker, so it is admitted here
+/// as long as it fits the window.
 fn check_prompt_fit(
     model: &LlamaModel,
     req: &GenerationRequest,
@@ -229,14 +397,6 @@ fn check_prompt_fit(
             window
         )));
     }
-    let batch_limit = window.min(2048);
-    if prompt_tokens.len() > batch_limit {
-        return Err(FalconError::Internal(format!(
-            "prompt ({} tokens) exceeds the batch limit ({} tokens); shorten the prompt or load the model with a larger batch limit",
-            prompt_tokens.len(),
-            batch_limit
-        )));
-    }
     Ok(())
 }
 
@@ -248,7 +408,12 @@ fn generate_with_context(
     req: &GenerationRequest,
     tx: &Sender<GenerationEvent>,
 ) -> Result<u32> {
-    let context_init = ensure_context(loaded, req)?;
+    let (context_init, mismatches) = ensure_context(loaded, req)?;
+    if !mismatches.is_empty() {
+        // Before PromptTokens and any token, so a collector
+        // can attach it to the response it is building.
+        let _ = tx.send(GenerationEvent::ContextSettingsMismatch { mismatches });
+    }
     let ctx = loaded.context.as_mut().unwrap();
     generate::run(
         &mut loaded.model,
@@ -268,15 +433,15 @@ struct LoadedModel {
     /// model: the context points at the model and must never
     /// outlive it. See `ensure_context` for the full invariant.
     context: Option<LlamaContext<'static>>,
-    /// The embedding context, created on first `embed` and reused
-    /// after that. Declared next to `context` so it also drops
-    /// before the model. Never used for generation.
+    /// The embedding context, created per `embed` call sized to
+    /// that call's longest text and dropped when the call ends
+    /// (see `embed`). Declared next to `context` so it also
+    /// drops before the model. Never used for generation.
     embed_context: Option<LlamaContext<'static>>,
-    /// Threads and flash attention the generation context was
-    /// created with, for the reuse warning in `ensure_context`.
-    context_threads: Option<u32>,
-    context_threads_batch: Option<u32>,
-    context_flash_attn: bool,
+    /// Settings the generation context was created with, for
+    /// the mismatch report in `ensure_context`. `None` until
+    /// the first generation creates the context.
+    context_settings: Option<ContextSettings>,
     /// Tokens the generation context's KV cache holds, for
     /// prefix reuse across generations (see `generate::KvPrefix`).
     kv_prefix: generate::KvPrefix,
@@ -450,9 +615,7 @@ impl InferenceBackend for LlamaCppBackend {
             LoadedModel {
                 context: None,
                 embed_context: None,
-                context_threads: None,
-                context_threads_batch: None,
-                context_flash_attn: false,
+                context_settings: None,
                 kv_prefix: generate::KvPrefix::default(),
                 model,
                 spec: spec.clone(),
@@ -610,15 +773,29 @@ impl InferenceBackend for LlamaCppBackend {
             }
         };
         let result = (|| {
-            ensure_embed_context(&mut loaded)?;
+            // Tokenize and validate first, so the context is
+            // sized to this call's longest text and an invalid
+            // text allocates nothing.
+            let (tokenized, plan) =
+                embed::prepare(&loaded.model, texts, loaded.spec.context_tokens)?;
+            ensure_embed_context(&mut loaded, plan)?;
             let ctx = loaded.embed_context.as_mut().unwrap();
-            embed::run(&loaded.model, ctx, texts)
+            embed::run(ctx, &tokenized)
         })();
-        // The embedding context is dropped between calls, not held
-        // for the loaded model's lifetime: a second full-n_ctx
-        // context costs about 310 MiB of compute buffer at 4096,
-        // and holding it after one embedding leaves that memory
-        // committed until unload. Creating it again costs one
+        // The embedding context is dropped between calls, not
+        // retained for the loaded model's lifetime. It is far
+        // cheaper than the old full-spec context now (sized to
+        // the longest text), but retaining it still cannot be
+        // accounted honestly from here: the scheduler reserves
+        // the second context only for the call's duration and
+        // releases that reservation when the call returns, so a
+        // retained context would hold memory no planner charge
+        // covers, until unload. Charging for it needs the
+        // planner and estimator to know about a standing
+        // embedding context, which lives outside this module.
+        // A retained context would also be sized for the last
+        // call's longest text, so the next call would often
+        // recreate it anyway. Creating it again costs one
         // context allocation on the next embedding call.
         loaded.embed_context = None;
         self.lock_models().insert(handle, loaded);
@@ -725,6 +902,72 @@ mod tests {
         // must still work.
         assert!(LlamaCppBackend::new().is_ok());
         assert!(LlamaCppBackend::new().is_ok());
+    }
+
+    #[test]
+    fn embed_threads_mirror_the_generation_derivation() {
+        // Nothing stated yet (embed before any generation):
+        // llama.cpp defaults, same as a first generation.
+        assert_eq!(embed_threads(None, None), (None, None));
+        // Generation threads only: batch work falls back to
+        // the same count, as in `ensure_context`.
+        assert_eq!(embed_threads(Some(4), None), (Some(4), Some(4)));
+        // Both stated: each honoured as stated. Embedding is
+        // batch work, so the batch count is the effective one.
+        assert_eq!(embed_threads(Some(2), Some(6)), (Some(2), Some(6)));
+        // Batch threads only (a server batch setting with no
+        // per-request generation count): honoured for the
+        // batch, generation count left at the default.
+        assert_eq!(embed_threads(None, Some(6)), (None, Some(6)));
+    }
+
+    #[test]
+    fn context_ubatch_preserves_full_width_off_floor_tier() {
+        let gib = 1024 * 1024 * 1024;
+        // 16 GiB machine, no budget: the historical width.
+        assert_eq!(context_ubatch(4096, None, 16 * gib), 2048);
+        assert_eq!(context_ubatch(1024, None, 16 * gib), 1024);
+        assert_eq!(context_ubatch(256, None, 16 * gib), 256);
+        // Unknown total (0) is not floor tier: no cap on a
+        // guess.
+        assert_eq!(context_ubatch(4096, None, 0), 2048);
+    }
+
+    #[test]
+    fn context_ubatch_caps_at_512_on_floor_tier() {
+        let gib = 1024 * 1024 * 1024;
+        // 4 GiB floor machine, no explicit budget: the
+        // floor compute budget caps the width at the
+        // measured anchor's 512.
+        assert_eq!(context_ubatch(4096, None, 4 * gib), 512);
+        assert_eq!(context_ubatch(2048, None, 4 * gib), 512);
+        // A context under the cap keeps its own width.
+        assert_eq!(context_ubatch(256, None, 4 * gib), 256);
+        // Just under the 6 GiB boundary is still floor;
+        // at it, full width returns.
+        assert_eq!(context_ubatch(4096, None, 6 * gib - 1), 512);
+        assert_eq!(context_ubatch(4096, None, 6 * gib), 2048);
+    }
+
+    #[test]
+    fn context_ubatch_honours_an_explicit_budget_anywhere() {
+        let gib = 1024 * 1024 * 1024;
+        // Explicit budget beats the tier, both ways: a
+        // tight budget caps a big machine, a generous one
+        // uncaps a floor machine (the caller stated it, so
+        // the caller owns the memory consequence).
+        assert_eq!(
+            context_ubatch(
+                4096,
+                Some(falcon_memory::compute_reserve_bytes(256)),
+                16 * gib
+            ),
+            256
+        );
+        assert_eq!(context_ubatch(4096, Some(u64::MAX), 4 * gib), 2048);
+        // A budget fitting nothing is 0, which context
+        // creation refuses with the numbers named.
+        assert_eq!(context_ubatch(4096, Some(1024), 16 * gib), 0);
     }
 
     #[test]
