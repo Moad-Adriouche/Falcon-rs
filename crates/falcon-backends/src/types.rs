@@ -291,6 +291,37 @@ pub struct GenerationRequest {
     /// backend default. The backend warns and continues without it
     /// when it cannot honour the request.
     pub flash_attn: bool,
+    /// KV cache element type for K (llama.cpp ggml type name,
+    /// e.g. "q8_0"). `None` leaves the backend default (f16).
+    /// Context-creation setting like `flash_attn`: the first
+    /// generation after a load decides, and a later mismatch
+    /// is reported on the stream as a
+    /// `ContextSettingsMismatch` event (and logged), never
+    /// silently pretended away. Smaller types shrink the KV cache at
+    /// some quality cost; the API validates the allowed set.
+    pub cache_type_k: Option<String>,
+    /// KV cache element type for V. Same rules as
+    /// `cache_type_k`. Note llama.cpp needs flash attention
+    /// for quantized V on some paths; the backend logs what
+    /// actually took effect.
+    pub cache_type_v: Option<String>,
+    /// Budget for the context compute buffer, in bytes.
+    /// `None` keeps the backend micro-batch at
+    /// `min(context, 2048)`, except on a floor-tier machine
+    /// (under 6 GiB total RAM), where the backend applies
+    /// the floor budget itself and caps the micro-batch at
+    /// 512. `Some(budget)` caps the micro-batch at the
+    /// widest width whose estimated compute reserve fits
+    /// the budget (the estimator's
+    /// `max_ubatch_for_compute_budget`), trading prompt
+    /// width for a smaller buffer; a budget that fits no
+    /// micro-batch at all fails context creation with the
+    /// numbers named, instead of allocating anyway.
+    /// Context-creation setting like the cache types: a
+    /// later request whose budget implies a different
+    /// micro-batch than the live context reports a
+    /// `ContextSettingsMismatch` and reuses the context.
+    pub compute_budget_bytes: Option<u64>,
     pub stop_sequences: Vec<String>,
     /// Wall-clock limit for the generation. The backend stops and
     /// reports cancellation when it runs out; `None` means no limit.
@@ -324,10 +355,125 @@ impl Default for GenerationRequest {
             threads: None,
             threads_batch: None,
             flash_attn: false,
+            cache_type_k: None,
+            cache_type_v: None,
+            compute_budget_bytes: None,
             stop_sequences: Vec::new(),
             timeout: None,
             cancellation: None,
             json_mode: false,
+        }
+    }
+}
+
+/// The context-creation settings one generation asks for,
+/// or the ones a live context was actually created with.
+/// Threads, flash attention, KV cache types and the
+/// micro-batch width are fixed when llama.cpp creates the
+/// context; they cannot change on a reused context, so a
+/// later request asking for different values gets the
+/// difference reported, not applied.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContextSettings {
+    pub threads: Option<u32>,
+    pub threads_batch: Option<u32>,
+    pub flash_attn: bool,
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
+    /// Micro-batch width (`n_ubatch`). On a request this is
+    /// the width its compute budget (or the floor-tier
+    /// budget) implies for the model's context; on a live
+    /// context it is the width it was created with. `None`
+    /// only where no width was ever decided.
+    pub ubatch: Option<u32>,
+}
+
+/// One context setting a request asked for that the live
+/// context does not have. Values are rendered the way the
+/// request stated them (`"none"` for unset), so a response
+/// can carry them verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextSettingsMismatch {
+    /// Setting name: `threads`, `threads_batch`,
+    /// `flash_attn`, `cache_type_k`, `cache_type_v` or
+    /// `ubatch`.
+    pub field: &'static str,
+    /// What the request asked for.
+    pub requested: String,
+    /// What the live context was created with, and what
+    /// this generation therefore ran with.
+    pub applied: String,
+}
+
+fn render_option<T: fmt::Display>(value: &Option<T>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => "none".to_string(),
+    }
+}
+
+impl ContextSettings {
+    /// Every setting in `requested` that differs from this
+    /// (the applied) set, in a stable field order. Empty
+    /// means the request ran exactly as asked.
+    pub fn mismatches_against(&self, requested: &ContextSettings) -> Vec<ContextSettingsMismatch> {
+        let mut mismatches = Vec::new();
+        let mut check = |field: &'static str, requested: String, applied: String| {
+            if requested != applied {
+                mismatches.push(ContextSettingsMismatch {
+                    field,
+                    requested,
+                    applied,
+                });
+            }
+        };
+        check(
+            "threads",
+            render_option(&requested.threads),
+            render_option(&self.threads),
+        );
+        check(
+            "threads_batch",
+            render_option(&requested.threads_batch),
+            render_option(&self.threads_batch),
+        );
+        check(
+            "flash_attn",
+            requested.flash_attn.to_string(),
+            self.flash_attn.to_string(),
+        );
+        check(
+            "cache_type_k",
+            render_option(&requested.cache_type_k),
+            render_option(&self.cache_type_k),
+        );
+        check(
+            "cache_type_v",
+            render_option(&requested.cache_type_v),
+            render_option(&self.cache_type_v),
+        );
+        check(
+            "ubatch",
+            render_option(&requested.ubatch),
+            render_option(&self.ubatch),
+        );
+        mismatches
+    }
+}
+
+impl GenerationRequest {
+    /// The context settings this request asks for, with
+    /// `ubatch` the micro-batch width its compute budget
+    /// implies (resolved by the backend, which knows the
+    /// context size and the machine tier).
+    pub fn requested_context_settings(&self, ubatch: Option<u32>) -> ContextSettings {
+        ContextSettings {
+            threads: self.threads,
+            threads_batch: self.threads_batch,
+            flash_attn: self.flash_attn,
+            cache_type_k: self.cache_type_k.clone(),
+            cache_type_v: self.cache_type_v.clone(),
+            ubatch,
         }
     }
 }
@@ -364,6 +510,21 @@ pub enum GenerationEvent {
     /// prompt, not the raw messages.
     PromptTokens {
         count: u32,
+    },
+    /// Context-creation settings this request asked for
+    /// that the reused context does not have, so the
+    /// generation ran with the applied values instead.
+    /// Sent once, before `PromptTokens` and any token, and
+    /// only when the list is non-empty: no event means the
+    /// request ran exactly as asked. This is the
+    /// response-accessible form of what used to be a log
+    /// warning only; stream collectors carry it into the
+    /// response (for example a
+    /// `context_settings_mismatches` field) so the client
+    /// that asked for q8_0 KV can see it ran f16 and that
+    /// a reload is what changes it.
+    ContextSettingsMismatch {
+        mismatches: Vec<ContextSettingsMismatch>,
     },
     Finished {
         tokens_generated: u32,
@@ -511,6 +672,73 @@ mod tests {
         assert!(req.timeout.is_none());
         assert!(req.cancellation.is_none());
         assert!(req.chat_messages.is_empty());
+    }
+
+    #[test]
+    fn context_mismatches_name_requested_and_applied() {
+        let applied = ContextSettings {
+            threads: Some(2),
+            threads_batch: None,
+            flash_attn: false,
+            cache_type_k: None,
+            cache_type_v: None,
+            ubatch: Some(512),
+        };
+        // Identical request: nothing to report.
+        assert!(applied.mismatches_against(&applied.clone()).is_empty());
+        let requested = ContextSettings {
+            threads: Some(4),
+            cache_type_k: Some("q8_0".to_string()),
+            cache_type_v: Some("q8_0".to_string()),
+            ubatch: Some(2048),
+            ..applied.clone()
+        };
+        let mismatches = applied.mismatches_against(&requested);
+        assert_eq!(
+            mismatches,
+            vec![
+                ContextSettingsMismatch {
+                    field: "threads",
+                    requested: "4".to_string(),
+                    applied: "2".to_string(),
+                },
+                ContextSettingsMismatch {
+                    field: "cache_type_k",
+                    requested: "q8_0".to_string(),
+                    applied: "none".to_string(),
+                },
+                ContextSettingsMismatch {
+                    field: "cache_type_v",
+                    requested: "q8_0".to_string(),
+                    applied: "none".to_string(),
+                },
+                ContextSettingsMismatch {
+                    field: "ubatch",
+                    requested: "2048".to_string(),
+                    applied: "512".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn requested_context_settings_mirror_the_request() {
+        let req = GenerationRequest {
+            threads: Some(2),
+            flash_attn: true,
+            cache_type_k: Some("q8_0".to_string()),
+            compute_budget_bytes: Some(1024),
+            ..GenerationRequest::default()
+        };
+        let settings = req.requested_context_settings(Some(512));
+        assert_eq!(settings.threads, Some(2));
+        assert_eq!(settings.threads_batch, None);
+        assert!(settings.flash_attn);
+        assert_eq!(settings.cache_type_k.as_deref(), Some("q8_0"));
+        assert_eq!(settings.ubatch, Some(512));
+        // The budget itself defaults to unset, which keeps
+        // the historical micro-batch off floor tier.
+        assert_eq!(GenerationRequest::default().compute_budget_bytes, None);
     }
 
     #[test]

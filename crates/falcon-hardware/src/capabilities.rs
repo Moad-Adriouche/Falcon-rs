@@ -4,8 +4,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// CPU instruction-set features. All `false` by default; on
-/// non-x86_64 everything stays `false`.
+use crate::cpu::ArmFeatures;
+
+/// CPU instruction-set features. All `false` by default; the x86
+/// fields stay `false` off x86_64 and `arm` stays `false` off
+/// aarch64.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuFeatures {
     pub sse: bool,
@@ -26,6 +29,10 @@ pub struct CpuFeatures {
     pub bmi2: bool,
     pub aes: bool,
     pub popcnt: bool,
+    /// aarch64 features (NEON and friends). All false off aarch64;
+    /// old JSON without the field parses as all false.
+    #[serde(default)]
+    pub arm: ArmFeatures,
 }
 
 impl CpuFeatures {

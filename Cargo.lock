@@ -601,6 +601,7 @@ version = "0.1.0"
 dependencies = [
  "falcon-core",
  "falcon-hardware",
+ "falcon-memory",
  "llama-cpp-2",
  "llama-cpp-sys-2",
  "tempfile",
@@ -643,6 +644,16 @@ dependencies = [
  "toml",
  "tracing",
  "ureq",
+]
+
+[[package]]
+name = "falcon-control"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -716,6 +727,7 @@ dependencies = [
  "falcon-memory",
  "gguf-rs-lib",
  "serde",
+ "sysinfo",
  "tempfile",
  "toml",
  "tracing",
@@ -735,6 +747,7 @@ dependencies = [
 name = "falcon-telemetry"
 version = "0.1.0"
 dependencies = [
+ "falcon-core",
  "serde",
  "serde_json",
 ]

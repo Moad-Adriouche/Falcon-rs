@@ -1,0 +1,13 @@
+[package]
+name = "falcon-control"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "FALCON.rs screen and mouse control policy core: action schema, allowlist, approval tokens, budgets, coordinate mapping, capture and vision observe groundwork. Pure logic, no OS calls."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

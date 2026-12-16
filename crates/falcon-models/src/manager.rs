@@ -28,7 +28,7 @@ use falcon_memory::{EstimateInputs, MemoryManager, ReservationId};
 use crate::formats::identify;
 use crate::loader::ModelLoader;
 use crate::metadata::{ModelMetadata, read_metadata};
-use crate::registry::ModelRegistry;
+use crate::registry::{ModelOrigin, ModelRegistry, PullSource};
 
 /// Lifecycle state of one model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,21 +61,53 @@ pub struct ModelRecord {
     /// Pull source (`owner/repo/file.gguf`) when known; mirrors
     /// the registry entry. `None` for local files.
     pub source: Option<String>,
+    /// How the model file got here; mirrors the registry
+    /// entry. `Unknown` for hand-placed files and entries from
+    /// before origins were recorded.
+    pub origin: ModelOrigin,
+    /// Vision projector (mmproj GGUF) paired with this model;
+    /// mirrors the registry entry. `None` for text-only models.
+    /// The projector is never a record of its own.
+    pub projector_path: Option<PathBuf>,
+    /// Projector pull source in legacy form; mirrors the
+    /// registry entry.
+    pub projector_source: Option<String>,
+    /// How the projector file got here; `None` exactly when
+    /// there is no projector. Mirrors the registry entry.
+    pub projector_origin: Option<ModelOrigin>,
     /// The error that put the record in `Failed`, if any.
     pub last_error: Option<String>,
 }
 
-/// What a removal deleted: the file and its registry entry.
+/// What a removal deleted: the file and its registry entry,
+/// plus the vision projector file when the model was a pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedModel {
     pub name: String,
     pub path: PathBuf,
-    /// Bytes freed by deleting the file. Zero when the file was
-    /// already gone.
+    /// Bytes freed by deleting the model file. Zero when the
+    /// file was already gone. Projector bytes are separate;
+    /// see `total_bytes_freed`.
     pub bytes_freed: u64,
-    /// True when the file was already gone and only the registry
-    /// entry was left to clean up.
+    /// True when the model file was already gone and only the
+    /// registry entry was left to clean up.
     pub file_was_missing: bool,
+    /// The paired vision projector removed with the model,
+    /// when there was one.
+    pub projector_path: Option<PathBuf>,
+    /// Bytes freed by deleting the projector file. Zero with
+    /// no projector or an already-missing projector file.
+    pub projector_bytes_freed: u64,
+    /// True when a projector was paired but its file was
+    /// already gone.
+    pub projector_file_was_missing: bool,
+}
+
+impl RemovedModel {
+    /// Model plus projector bytes freed by the removal.
+    pub fn total_bytes_freed(&self) -> u64 {
+        self.bytes_freed.saturating_add(self.projector_bytes_freed)
+    }
 }
 
 struct LoadedModel {
@@ -98,6 +130,21 @@ pub struct ModelManager {
     memory: Option<MemoryManager>,
 }
 
+/// Live record mirroring a registry entry, in `state`.
+fn record_from_stored(stored: &crate::registry::RegisteredModel, state: ModelState) -> ModelRecord {
+    ModelRecord {
+        name: stored.name.clone(),
+        path: stored.path.clone(),
+        state,
+        source: stored.source.clone(),
+        origin: stored.origin.clone(),
+        projector_path: stored.projector_path.clone(),
+        projector_source: stored.projector_source.clone(),
+        projector_origin: stored.projector_origin.clone(),
+        last_error: None,
+    }
+}
+
 impl ModelManager {
     pub fn new(registry: ModelRegistry, backends: BackendRegistry) -> Self {
         let records = registry
@@ -107,13 +154,7 @@ impl ModelManager {
                 let stored = registry.get(&name).unwrap();
                 (
                     name.clone(),
-                    ModelRecord {
-                        name,
-                        path: stored.path.clone(),
-                        state: ModelState::Registered,
-                        source: stored.source.clone(),
-                        last_error: None,
-                    },
+                    record_from_stored(stored, ModelState::Registered),
                 )
             })
             .collect();
@@ -154,13 +195,7 @@ impl ModelManager {
                 let stored = self.registry.get(name).unwrap();
                 self.records.insert(
                     name.clone(),
-                    ModelRecord {
-                        name: name.clone(),
-                        path: stored.path.clone(),
-                        state: ModelState::Discovered,
-                        source: stored.source.clone(),
-                        last_error: None,
-                    },
+                    record_from_stored(stored, ModelState::Discovered),
                 );
             }
         }
@@ -189,7 +224,13 @@ impl ModelManager {
             }
             match record.state {
                 ModelState::Discovered => {
+                    // Explicitly registering a discovered file
+                    // is a local import, not an unknown origin.
+                    // A pull that registers its download records
+                    // the pull source over this right after.
+                    self.registry.mark_local_import(&name)?;
                     self.set_state(&name, ModelState::Registered);
+                    self.sync_origin(&name);
                 }
                 ModelState::Registered | ModelState::Failed | ModelState::Unloaded => {}
                 _ => {
@@ -204,13 +245,7 @@ impl ModelManager {
         let stored = self.registry.get(&name).unwrap();
         self.records.insert(
             name.clone(),
-            ModelRecord {
-                name: name.clone(),
-                path: stored.path.clone(),
-                state: ModelState::Registered,
-                source: stored.source.clone(),
-                last_error: None,
-            },
+            record_from_stored(stored, ModelState::Registered),
         );
         Ok(name)
     }
@@ -220,10 +255,131 @@ impl ModelManager {
     /// caller only has to save the registry afterwards.
     pub fn set_source(&mut self, name: &str, source: &str) -> Result<()> {
         self.registry.set_source(name, source)?;
-        if let Some(record) = self.records.get_mut(name) {
-            record.source = Some(source.to_string());
-        }
+        self.sync_origin(name);
         Ok(())
+    }
+
+    /// Record the full pull source of a model. Updates the
+    /// registry entry and the live record together.
+    pub fn set_pull_source(&mut self, name: &str, source: PullSource) -> Result<()> {
+        self.registry.set_pull_source(name, source)?;
+        self.sync_origin(name);
+        Ok(())
+    }
+
+    /// Record the full pull source of a model's projector.
+    pub fn set_projector_pull_source(&mut self, name: &str, source: PullSource) -> Result<()> {
+        self.registry.set_projector_pull_source(name, source)?;
+        self.sync_origin(name);
+        Ok(())
+    }
+
+    /// Mark a model and its projector as local imports.
+    pub fn mark_local_import(&mut self, name: &str) -> Result<()> {
+        self.registry.mark_local_import(name)?;
+        self.sync_origin(name);
+        Ok(())
+    }
+
+    /// Copy source and origin fields from the registry entry
+    /// onto the live record, so the two never drift.
+    fn sync_origin(&mut self, name: &str) {
+        let Some(stored) = self.registry.get(name) else {
+            return;
+        };
+        let (source, origin, projector_source, projector_origin) = (
+            stored.source.clone(),
+            stored.origin.clone(),
+            stored.projector_source.clone(),
+            stored.projector_origin.clone(),
+        );
+        if let Some(record) = self.records.get_mut(name) {
+            record.source = source;
+            record.origin = origin;
+            record.projector_source = projector_source;
+            record.projector_origin = projector_origin;
+        }
+    }
+
+    /// Register a vision pair: language model plus mmproj
+    /// projector as one record. A model already known at the
+    /// same path keeps its state and gains the projector, the
+    /// same no-op rule as `register`; a loaded model refuses,
+    /// because its pairing is part of what was loaded.
+    pub fn register_pair(&mut self, path: &Path, projector: &Path) -> Result<String> {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                FalconError::Internal(format!("file '{}' has no usable name", path.display()))
+            })?
+            .to_string();
+        if self.records.contains_key(&name) {
+            // Reuse register for its state and path checks,
+            // then attach. attach re-checks the state.
+            self.register(path)?;
+            self.attach_projector(&name, projector)?;
+            return Ok(name);
+        }
+        let name = self.registry.register_pair(path, projector)?;
+        let stored = self.registry.get(&name).unwrap();
+        self.records.insert(
+            name.clone(),
+            record_from_stored(stored, ModelState::Registered),
+        );
+        Ok(name)
+    }
+
+    /// Attach (or replace) the vision projector paired with a
+    /// model. Refused while the model is loaded or in flight:
+    /// unload it, change the pair, load again. The replaced
+    /// projector file is left on disk.
+    pub fn attach_projector(&mut self, name: &str, projector: &Path) -> Result<()> {
+        let record = self.require_record(name)?;
+        match record.state {
+            ModelState::Discovered
+            | ModelState::Registered
+            | ModelState::Unloaded
+            | ModelState::Failed => {}
+            _ => {
+                return Err(FalconError::Lifecycle(format!(
+                    "cannot change the projector of model '{name}': it is {:?}; unload it first",
+                    record.state
+                )));
+            }
+        }
+        self.registry.attach_projector(name, projector)?;
+        if let Some(record) = self.records.get_mut(name) {
+            record.projector_path = Some(projector.to_path_buf());
+        }
+        self.sync_origin(name);
+        Ok(())
+    }
+
+    /// Drop a model's projector pairing without deleting the
+    /// projector file. Same state rule as `attach_projector`.
+    /// Returns the projector path, or `None` when there was no
+    /// pairing.
+    pub fn detach_projector(&mut self, name: &str) -> Result<Option<PathBuf>> {
+        let record = self.require_record(name)?;
+        match record.state {
+            ModelState::Discovered
+            | ModelState::Registered
+            | ModelState::Unloaded
+            | ModelState::Failed => {}
+            _ => {
+                return Err(FalconError::Lifecycle(format!(
+                    "cannot change the projector of model '{name}': it is {:?}; unload it first",
+                    record.state
+                )));
+            }
+        }
+        let detached = self.registry.detach_projector(name);
+        if let Some(record) = self.records.get_mut(name) {
+            record.projector_path = None;
+        }
+        self.sync_origin(name);
+        Ok(detached)
     }
 
     /// Remove a record. Refused while the model is loaded or in
@@ -246,7 +402,8 @@ impl ModelManager {
         Ok(self.records.remove(name).unwrap())
     }
 
-    /// Remove a registered model: delete its file and drop its
+    /// Remove a registered model: delete its file (and its
+    /// vision projector file, when paired) and drop its
     /// registry entry. Refused while the model is loaded or in
     /// flight; unload it first. A file that is already gone is a
     /// stale entry, not an error: plain `rm` cleans it up and says
@@ -271,11 +428,51 @@ impl ModelManager {
             }
         }
         let path = record.path.clone();
+        let projector_path = record.projector_path.clone();
+        // A hand-edited registry could point the projector at
+        // this model itself or at another model's file.
+        // Deleting through that pointer would take a file that
+        // is not this pair's to delete, so refuse before
+        // touching anything.
+        if let Some(projector) = &projector_path {
+            let shared = projector == &path
+                || self.records.values().any(|other| {
+                    other.name != name
+                        && (&other.path == projector
+                            || other.projector_path.as_ref() == Some(projector))
+                });
+            if shared {
+                return Err(FalconError::Internal(format!(
+                    "cannot remove model '{name}': its projector '{}' is shared                      with another model; detach it first",
+                    projector.display()
+                )));
+            }
+        }
         let bytes_freed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        // Delete the file first, then drop the entry: a failure
-        // here leaves the registry intact, so the model stays
-        // listed instead of vanishing from the record while the
-        // file is still on disk.
+        let projector_bytes_freed = projector_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        // Delete the projector first, then the model file, then
+        // drop the entry: a failure leaves the registry intact
+        // and the model listed, and a retry treats an already
+        // deleted projector as the stale half it is.
+        let mut projector_file_was_missing = false;
+        if let Some(projector) = &projector_path {
+            match std::fs::remove_file(projector) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    projector_file_was_missing = true;
+                }
+                Err(e) => {
+                    return Err(FalconError::Io {
+                        path: Some(projector.clone()),
+                        source: e,
+                    });
+                }
+            }
+        }
         let file_was_missing = match std::fs::remove_file(&path) {
             Ok(()) => false,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -293,6 +490,9 @@ impl ModelManager {
             path,
             bytes_freed,
             file_was_missing,
+            projector_path,
+            projector_bytes_freed,
+            projector_file_was_missing,
         })
     }
 
@@ -328,6 +528,23 @@ impl ModelManager {
         ) {
             return Err(invalid_transition(&record, "Loading"));
         }
+        if let Some(projector) = &record.projector_path {
+            // Pair plumbing only, so far: the backend load
+            // below is text-only and does not open the
+            // projector. Say so in the log instead of letting
+            // a paired model look vision-capable.
+            if projector.exists() {
+                tracing::warn!(
+                    "model '{name}' has a vision projector ('{}') but vision                      inference is not wired yet; loading as text-only",
+                    projector.display()
+                );
+            } else {
+                tracing::warn!(
+                    "model '{name}' is paired with a missing vision projector                      ('{}'); loading as text-only",
+                    projector.display()
+                );
+            }
+        }
         self.set_state(name, ModelState::Loading);
         // Any failure from here on lands the record in Failed,
         // including a file that vanished after registration.
@@ -337,7 +554,7 @@ impl ModelManager {
         let result: Result<(BackendId, ModelHandle, Option<ReservationId>)> = (|| {
             let mut reservation = None;
             if let Some(memory) = &self.memory {
-                let inputs = estimate_inputs(&record.path, context_tokens, gpu_layers, hardware);
+                let inputs = estimate_inputs(&record, context_tokens, gpu_layers, hardware);
                 let snapshot = MemoryManager::snapshot(hardware);
                 reservation = Some(memory.reserve(&record.name, &inputs, &snapshot)?);
             }
@@ -485,12 +702,29 @@ fn invalid_transition(record: &ModelRecord, to: &str) -> FalconError {
 /// machine has a GPU with known dedicated VRAM; a shared-memory
 /// GPU keeps the weights in RAM.
 fn estimate_inputs(
-    path: &Path,
+    record: &ModelRecord,
     context_tokens: u32,
     gpu_layers: Option<u32>,
     hardware: &HardwareProfile,
 ) -> EstimateInputs {
-    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let path = &record.path;
+    // A vision pair prices both files. The projector weights
+    // sit resident beside the language model, so the estimator
+    // sees their combined size as the file size; pricing the
+    // language model alone would under-reserve by the whole
+    // projector and the planner could admit a pair that does
+    // not fit. A missing projector file contributes 0, which
+    // matches what can actually be loaded from disk.
+    let projector_bytes = record
+        .projector_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let file_size_bytes = std::fs::metadata(path)
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .saturating_add(projector_bytes);
     let (architecture, quantization, layer_count, kv_bytes_per_token) = match read_metadata(path) {
         Ok(meta) => {
             let kv = meta.kv_bytes_per_token();
@@ -517,6 +751,9 @@ fn estimate_inputs(
         gpu_layers,
         gpu_offload_fraction,
         kv_bytes_per_token,
+        cache_type_k: None,
+        cache_type_v: None,
+        compute_budget_bytes: None,
     }
 }
 
@@ -869,5 +1106,161 @@ mod tests {
         // The model loads again after the reservation is freed.
         manager.load("one", 2048, None, &hardware).unwrap();
         manager.unload("one").unwrap();
+    }
+
+    fn sized_gguf(dir: &Path, name: &str, bytes: usize) -> PathBuf {
+        let path = dir.join(name);
+        let mut data = b"GGUF".to_vec();
+        data.resize(bytes, 0);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn pair_registers_loads_and_removes_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = sized_gguf(dir.path(), "vision-1b.gguf", 100);
+        let projector = sized_gguf(dir.path(), "mmproj-vision-1b.gguf", 40);
+        let (mut manager, hardware) = manager_with_mock(dir.path());
+        // Discovery found the model only, never the projector.
+        assert_eq!(manager.records().len(), 1);
+        assert!(manager.records().contains_key("vision-1b"));
+        assert_eq!(
+            manager.register_pair(&model, &projector).unwrap(),
+            "vision-1b"
+        );
+        let record = manager.records().get("vision-1b").unwrap();
+        assert_eq!(record.state, ModelState::Registered);
+        assert_eq!(record.projector_path.as_deref(), Some(projector.as_path()));
+        // The estimator prices both files of the pair.
+        let inputs = estimate_inputs(record, 2048, None, &hardware);
+        assert_eq!(inputs.file_size_bytes, 140);
+        // Loading works (text-only until vision is wired) and
+        // the pairing cannot change under a loaded model.
+        manager.load("vision-1b", 2048, None, &hardware).unwrap();
+        assert!(manager.attach_projector("vision-1b", &projector).is_err());
+        assert!(manager.detach_projector("vision-1b").is_err());
+        assert!(manager.remove("vision-1b").is_err());
+        assert!(model.exists() && projector.exists());
+        manager.unload("vision-1b").unwrap();
+        // Remove deletes both files and reports both halves.
+        let removed = manager.remove("vision-1b").unwrap();
+        assert_eq!(removed.bytes_freed, 100);
+        assert_eq!(removed.projector_bytes_freed, 40);
+        assert_eq!(removed.total_bytes_freed(), 140);
+        assert_eq!(removed.projector_path.as_deref(), Some(projector.as_path()));
+        assert!(!removed.file_was_missing);
+        assert!(!removed.projector_file_was_missing);
+        assert!(!model.exists(), "model file left behind");
+        assert!(!projector.exists(), "projector file left behind");
+        assert!(manager.records().is_empty());
+        assert!(manager.registry().is_empty());
+    }
+
+    #[test]
+    fn remove_of_a_pair_with_a_missing_projector_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = sized_gguf(dir.path(), "vision-1b.gguf", 100);
+        let projector = sized_gguf(dir.path(), "mmproj-vision-1b.gguf", 40);
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        manager.register_pair(&model, &projector).unwrap();
+        std::fs::remove_file(&projector).unwrap();
+        let removed = manager.remove("vision-1b").unwrap();
+        assert!(removed.projector_file_was_missing);
+        assert_eq!(removed.projector_bytes_freed, 0);
+        assert_eq!(removed.total_bytes_freed(), 100);
+        assert!(!model.exists());
+        assert!(manager.records().is_empty());
+    }
+
+    #[test]
+    fn attach_and_detach_mirror_into_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = gguf_file(dir.path(), "vision-1b.gguf");
+        let projector = gguf_file(dir.path(), "mmproj-vision-1b.gguf");
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        manager.register(&model).unwrap();
+        manager.attach_projector("vision-1b", &projector).unwrap();
+        assert_eq!(
+            manager
+                .records()
+                .get("vision-1b")
+                .unwrap()
+                .projector_path
+                .as_deref(),
+            Some(projector.as_path())
+        );
+        assert_eq!(
+            manager
+                .registry()
+                .get("vision-1b")
+                .unwrap()
+                .projector_path
+                .as_deref(),
+            Some(projector.as_path())
+        );
+        let detached = manager.detach_projector("vision-1b").unwrap();
+        assert_eq!(detached.as_deref(), Some(projector.as_path()));
+        assert!(projector.exists(), "detach must not delete the file");
+        assert!(
+            manager
+                .records()
+                .get("vision-1b")
+                .unwrap()
+                .projector_path
+                .is_none()
+        );
+        assert!(manager.attach_projector("nope", &projector).is_err());
+    }
+
+    #[test]
+    fn origin_mirrors_registry_through_register_and_pull_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = gguf_file(dir.path(), "one.gguf");
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        // Discovered hand-placed file: unknown origin.
+        assert_eq!(
+            manager.records().get("one").unwrap().origin,
+            ModelOrigin::Unknown
+        );
+        // Explicit registration: local import.
+        manager.register(&path).unwrap();
+        assert_eq!(
+            manager.records().get("one").unwrap().origin,
+            ModelOrigin::LocalImport
+        );
+        // Recording a pull source updates record and registry.
+        let source = PullSource {
+            repo: "owner/repo".to_string(),
+            file: "one.gguf".to_string(),
+            revision: Some("v1".to_string()),
+            etag: None,
+            sha256: Some("c".repeat(64)),
+            size_bytes: Some(4),
+        };
+        manager.set_pull_source("one", source.clone()).unwrap();
+        assert_eq!(
+            manager.records().get("one").unwrap().origin.pull_source(),
+            Some(&source)
+        );
+        assert_eq!(
+            manager.registry().get("one").unwrap().origin.pull_source(),
+            Some(&source)
+        );
+        assert_eq!(
+            manager.records().get("one").unwrap().source.as_deref(),
+            Some("owner/repo/one.gguf")
+        );
+    }
+
+    #[test]
+    fn registering_a_projector_as_a_model_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let projector = gguf_file(dir.path(), "mmproj-vision-1b.gguf");
+        let (mut manager, _hardware) = manager_with_mock(dir.path());
+        // Not discovered, and explicit registration refuses too.
+        assert!(manager.records().is_empty());
+        let err = manager.register(&projector).unwrap_err();
+        assert!(err.to_string().contains("vision projector"), "{err}");
     }
 }
