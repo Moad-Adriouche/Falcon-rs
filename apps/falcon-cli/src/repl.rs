@@ -255,7 +255,7 @@ impl ReplSession {
     /// saves append only the turns that are not stored yet.
     /// A name given here overrides the session's save name.
     pub fn save(&mut self, name: Option<&str>) -> Result<falcon_history::Conversation> {
-        self.save_to(&falcon_core::config::default_data_dir(), name)
+        self.save_to(&falcon_core::config::resolved_data_dir(), name)
     }
 
     /// `save`, rooted at the given data dir. The test seam: unit
@@ -384,6 +384,7 @@ fn drain_printing(
     let mut text = String::new();
     let mut tokens_generated = 0;
     let mut prompt_tokens = None;
+    let mut context_settings_mismatches = Vec::new();
     let mut backend = None;
     let mut finished = false;
     let mut cancelled = false;
@@ -462,6 +463,9 @@ fn drain_printing(
             GenerationEvent::PromptTokens { count } => {
                 prompt_tokens = Some(count);
             }
+            GenerationEvent::ContextSettingsMismatch { mismatches } => {
+                context_settings_mismatches = mismatches;
+            }
             GenerationEvent::BackendTimings {
                 prompt_eval_ms,
                 prompt_tokens: backend_prompt_tokens,
@@ -510,6 +514,7 @@ fn drain_printing(
         text,
         tokens_generated,
         prompt_tokens,
+        context_settings_mismatches,
         finished,
         cancelled,
         timing: GenerationTiming {
@@ -564,7 +569,7 @@ fn generate_turn(
 /// check before the model loads, so a typo fails fast instead
 /// of after a session.
 fn check_project_exists(name: &str) -> Result<()> {
-    let data_dir = falcon_core::config::default_data_dir();
+    let data_dir = falcon_core::config::resolved_data_dir();
     let store = falcon_history::ProjectStore::open(&data_dir)?;
     if store.get(name)?.is_none() {
         let known = store.names()?;
