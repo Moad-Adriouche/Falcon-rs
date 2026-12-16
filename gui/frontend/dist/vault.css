@@ -1,0 +1,94 @@
+/* FALCON v0.0.6 additions: password vault page, mission runtime
+   strip, memory budget bar, chat delegation card and mission
+   picker. Everything here builds on the variables and glass
+   surfaces in index.html, so Light, Tokyo Night Dark and the
+   Liquid, Blurry and Minimal glass modes all keep working. */
+
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+
+/* ---------- vault ---------- */
+.vault-head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.vault-status{margin-top:14px}
+.vault-status:empty{display:none}
+.vault-panel{max-width:560px;margin-top:18px}
+.vault-panel.wide{max-width:none}
+.vault-field{margin-top:14px}
+.vault-field label{display:block;font-size:12px;font-weight:700;margin-bottom:6px}
+.vault-field .hint{color:var(--muted);font-size:12px;line-height:1.5;margin-top:5px}
+.vault-field .glass-input{width:100%}
+.vault-field textarea.field,.vault-field select.field{width:100%}
+.vault-error{display:flex;gap:9px;align-items:flex-start;margin-top:14px;padding:10px 12px;border-radius:6px;font-size:12.5px;line-height:1.5;background:rgba(217,45,32,0.08);border:1px solid rgba(217,45,32,0.35);color:var(--danger)}
+.vault-error .ms{color:var(--danger);font-size:18px;flex:0 0 auto}
+html[data-theme="dark"] .vault-error{background:rgba(247,118,142,0.10);border-color:rgba(247,118,142,0.40)}
+.vault-note{display:flex;gap:9px;align-items:flex-start;margin-top:14px;font-size:12.5px;line-height:1.55}
+.vault-note .ms{font-size:18px;flex:0 0 auto;color:var(--amber)}
+.vault-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:18px}
+.vault-toolbar .input{flex:1;min-width:220px}
+.vault-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px;margin-top:14px}
+.vault-entry .vault-url{word-break:break-all}
+.vault-entry .vault-tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:8px}
+.vault-secret{margin-top:12px}
+.vault-secret code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all}
+.vault-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:14px}
+.vault-actions .sp{flex:1}
+.vault-empty{margin-top:14px}
+.vault-settings{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-top:18px}
+.vault-checks{display:flex;gap:6px 16px;flex-wrap:wrap;margin-top:8px}
+.vault-gen-out{display:flex;align-items:center;gap:8px;margin-top:12px}
+.vault-gen-out code{flex:1;min-width:0;font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all}
+.vault-range-row{display:flex;align-items:center;gap:12px;margin-top:6px}
+.vault-range-row input[type="range"]{flex:1;accent-color:var(--deep)}
+.vault-range-row .mono{min-width:64px;text-align:right}
+.vault-dialog .modal-card{max-width:600px}
+.vault-dialog .vault-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+@media (max-width:640px){.vault-dialog .vault-form-grid{grid-template-columns:1fr}}
+.vault-dialog .vault-field:first-child{margin-top:4px}
+.vault-file-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.vault-file-row input[type="file"]{max-width:100%;font-size:12.5px;color:var(--muted)}
+
+/* ---------- agents: mission runtime ---------- */
+.mission-runtime{margin-top:14px}
+.mission-runtime:empty{display:none}
+.mission-meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.mission-detail{margin-top:10px;line-height:1.6}
+.mission-detail b{color:var(--text)}
+
+/* ---------- models: memory budget ---------- */
+.budget-bar{display:flex;height:20px;border-radius:5px;overflow:hidden;border:1px solid var(--line);background:rgba(234,241,249,0.7);margin-top:12px}
+html[data-theme="dark"] .budget-bar{background:#1f2335}
+.budget-seg{display:block;height:100%;min-width:2px}
+.budget-seg.s0{background:linear-gradient(90deg,#83B5EB,#5f9fdd)}
+.budget-seg.s1{background:linear-gradient(90deg,#9ece6a,#6fae4e)}
+.budget-seg.s2{background:linear-gradient(90deg,#e0af68,#c98f3d)}
+.budget-seg.s3{background:linear-gradient(90deg,#bb9af7,#8f6fd8)}
+.budget-seg.s4{background:linear-gradient(90deg,#7dcfff,#4aa8d8)}
+.budget-seg.rest{background:repeating-linear-gradient(45deg,rgba(113,131,153,0.25) 0 6px,rgba(113,131,153,0.12) 6px 12px)}
+.budget-legend{display:flex;gap:6px 16px;flex-wrap:wrap;margin-top:10px}
+.budget-legend .sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.budget-legend .sw.s0{background:#6ea8e2}.budget-legend .sw.s1{background:#82bd58}
+.budget-legend .sw.s2{background:#d29c4e}.budget-legend .sw.s3{background:#a37fe0}
+.budget-legend .sw.s4{background:#5fb6e4}.budget-legend .sw.rest{background:rgba(113,131,153,0.35)}
+
+/* ---------- chat: mission picker + delegation card ---------- */
+.mission-picker{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 8px 0 12px;border-radius:999px;border:1px solid rgba(255,255,255,.68);background:linear-gradient(160deg,rgba(255,255,255,.42),rgba(255,255,255,.14) 55%,rgba(255,255,255,.28));backdrop-filter:blur(var(--glass-blur,1px)) saturate(165%);-webkit-backdrop-filter:blur(var(--glass-blur,1px)) saturate(165%);box-shadow:inset 0 1.5px 0 rgba(255,255,255,.95),inset 0 -5px 9px -5px rgba(28,64,104,.35),0 3px 8px -2px rgba(28,43,58,.18);font-size:12.5px;font-weight:600;color:var(--text)}
+.mission-picker .ms{font-size:17px;color:var(--muted)}
+.mission-picker select{border:none;outline:none;background:transparent;font:inherit;color:inherit;max-width:170px;cursor:pointer}
+.mission-picker:focus-within{box-shadow:0 0 0 2px rgba(131,181,235,0.35),inset 0 1.5px 0 rgba(255,255,255,.95)}
+html[data-theme="dark"] .mission-picker{background:linear-gradient(160deg,rgba(65,72,104,.62),rgba(36,40,59,.32) 55%,rgba(65,72,104,.5));border-color:rgba(192,202,245,.42);color:#c0caf5;box-shadow:inset 0 1.5px 0 rgba(192,202,245,.55),inset 0 -5px 9px -5px rgba(0,0,0,.55),0 3px 8px -2px rgba(0,0,0,.45)}
+html[data-theme="dark"] .mission-picker select option{background:#24283b;color:#eef0ff}
+html[data-glass="minimal"] .mission-picker{background:var(--surface);backdrop-filter:none;-webkit-backdrop-filter:none}
+.delegate-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:var(--muted);cursor:pointer;padding:6px 4px;min-height:36px}
+.delegate-toggle input{width:16px;height:16px;accent-color:var(--deep);cursor:pointer}
+.delegate-toggle:has(input:checked){color:var(--text)}
+
+.delegation-card{margin-top:12px;padding:12px 14px;border-radius:8px;border:1px solid var(--line);background:var(--glass);box-shadow:inset 0 1px 0 rgba(255,255,255,.7)}
+html[data-theme="dark"] .delegation-card{box-shadow:inset 0 1px 0 rgba(192,202,245,.18)}
+html[data-glass="minimal"] .delegation-card{background:var(--surface)}
+.delegation-card .dc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.delegation-card .dc-head .ms{color:var(--deep);font-size:18px}
+.delegation-card .dc-title{font-weight:600;font-size:12.5px}
+.delegation-card .dc-meta{color:var(--muted);font-size:12px}
+.delegation-card .dc-body{margin-top:10px;border-top:1px solid var(--line);padding-top:10px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;font-size:13px}
+.delegation-card .dc-body[hidden]{display:none}
+.delegation-status{display:flex;align-items:center;gap:8px;margin-top:12px;color:var(--muted);font-size:12.5px}
+.delegation-status .ms{color:var(--deep);font-size:18px}
