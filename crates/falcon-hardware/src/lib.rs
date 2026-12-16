@@ -9,12 +9,14 @@ pub mod cpu;
 pub mod detection;
 pub mod gpu;
 pub mod memory;
+pub mod suggest;
 
 pub use capabilities::{
     AccelApi, CpuCapabilities, CpuFeatures, GpuCapabilities, GpuVendor, HardwareProfile,
     MemoryCapabilities,
 };
 pub use detection::detect;
+pub use suggest::{ModelRecommendation, ModelSuggestion, SuggestionInput, Tier, suggest};
 
 /// Format a byte count for humans, e.g. `16.00 GiB`.
 pub fn format_bytes(bytes: u64) -> String {
