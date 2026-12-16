@@ -1,0 +1,29 @@
+[package]
+name = "talisman"
+version = "0.0.8"
+edition = "2021"
+rust-version = "1.85"
+description = "Talisman: standalone installer for FALCON (Linux per-user, portable and custom installs)"
+
+# Empty workspace table: Talisman is its own crate, not a member of
+# the falcon CLI workspace, mirroring gui/src-tauri. The path
+# dependency below still resolves falcon-hardware inside its own
+# workspace, so the scan and the model suggestion are the real
+# shared code, not a copy.
+[workspace]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Real hardware scan and model suggestion, shared with the CLI.
+falcon-hardware = { path = "../../crates/falcon-hardware" }
+# Only for free disk space, which falcon-hardware does not report.
+# Keep this version in step with the root workspace pin.
+sysinfo = "0.39"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+strip = "symbols"

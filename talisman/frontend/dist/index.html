@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Talisman</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="backdrop" aria-hidden="true">
+  <span class="blob blob-a"></span>
+  <span class="blob blob-b"></span>
+  <span class="blob blob-c"></span>
+</div>
+
+<main class="shell">
+  <header class="topbar glass">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+        <path d="M4 24 L16 6 L28 24 L21 24 L16 15 L11 24 Z" fill="currentColor"></path>
+      </svg>
+      <div>
+        <p class="brand-name">Talisman</p>
+        <p class="brand-tag" id="tagline"></p>
+      </div>
+    </div>
+    <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch light or dark">
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" fill="currentColor"></path>
+      </svg>
+    </button>
+  </header>
+
+  <p class="preview-banner glass" id="preview-banner" hidden></p>
+
+  <section class="card glass" aria-labelledby="step-title">
+    <div class="progress-row">
+      <p class="step-count" id="step-count"></p>
+      <div class="progress" role="progressbar" id="progress"
+           aria-valuemin="1" aria-valuemax="7" aria-valuenow="1">
+        <span class="progress-fill" id="progress-fill"></span>
+      </div>
+    </div>
+    <h1 id="step-title" tabindex="-1"></h1>
+    <p class="lede" id="step-body"></p>
+    <div id="step-content"></div>
+    <p class="error" id="step-error" role="alert" hidden></p>
+  </section>
+
+  <footer class="nav glass">
+    <button type="button" class="btn ghost" id="back-btn"></button>
+    <p class="close-note" id="close-note"></p>
+    <div class="nav-end">
+      <button type="button" class="btn ghost" id="skip-btn" hidden></button>
+      <button type="button" class="btn primary" id="next-btn"></button>
+    </div>
+  </footer>
+</main>
+
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
