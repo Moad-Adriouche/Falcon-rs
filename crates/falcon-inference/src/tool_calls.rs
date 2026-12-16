@@ -143,7 +143,40 @@ pub fn inject_tools(
 /// have written prose around a broken call. Returns the calls in
 /// the order they appear, and the text with the call markup
 /// removed.
+///
+/// This form accepts a call to any name. Callers that offered
+/// the model a specific tool list should use
+/// [`parse_tool_calls_offered`] instead, so a hallucinated
+/// tool name never reaches the client as a call it can run.
 pub fn parse_tool_calls(text: &str) -> (Vec<ToolCall>, String) {
+    parse_tool_calls_inner(text, None)
+}
+
+/// Parse tool calls, keeping only calls to a tool in `offered`.
+///
+/// A call naming a tool that was not offered is dropped, not
+/// returned and not an error: the model invented it, and the
+/// client has no such function to run. Its markup is removed
+/// from the returned text like a kept call's, so the text is
+/// the prose around the calls either way. When every call is
+/// dropped the result is an empty list, and the caller reports
+/// the generation's own finish reason (`stop` or `length`),
+/// never `tool_calls`: from the client's side the model simply
+/// answered without calling anything it was offered.
+pub fn parse_tool_calls_offered(text: &str, offered: &[&str]) -> (Vec<ToolCall>, String) {
+    parse_tool_calls_inner(text, Some(offered))
+}
+
+/// True when `call` may be returned: always, when no offered
+/// list is given; only for an offered name otherwise.
+fn call_is_offered(call: &ToolCall, offered: Option<&[&str]>) -> bool {
+    match offered {
+        None => true,
+        Some(names) => names.contains(&call.name.as_str()),
+    }
+}
+
+fn parse_tool_calls_inner(text: &str, offered: Option<&[&str]>) -> (Vec<ToolCall>, String) {
     let mut calls = Vec::new();
     let mut remaining = text.to_string();
     // Tagged blocks first: each one is removed from the text as
@@ -163,7 +196,9 @@ pub fn parse_tool_calls(text: &str) -> (Vec<ToolCall>, String) {
             let tail = remaining[tag_end..].to_string();
             match find_bare_call(&tail) {
                 Some((call, cs, ce)) => {
-                    calls.push(call);
+                    if call_is_offered(&call, offered) {
+                        calls.push(call);
+                    }
                     let mut kept = remaining[..start].to_string();
                     kept.push_str(&tail[..cs]);
                     kept.push_str(&tail[ce..]);
@@ -178,16 +213,28 @@ pub fn parse_tool_calls(text: &str) -> (Vec<ToolCall>, String) {
         let end = start + end + "</tool_call>".len();
         let inner = &remaining[start + "<tool_call>".len()..end - "</tool_call>".len()];
         if let Some(call) = parse_call_json(inner.trim()) {
-            calls.push(call);
+            if call_is_offered(&call, offered) {
+                calls.push(call);
+            }
         }
         remaining.replace_range(start..end, "");
     }
-    // A bare JSON object with a "name" key. Only the first one
-    // counts: a reply holds at most one bare call, and anything
-    // after it is prose, not a second call.
-    if let Some(call) = find_bare_call(&remaining) {
-        calls.push(call.0);
+    // A bare JSON object with a "name" key. Only the first kept
+    // one counts: a reply holds at most one bare call, and
+    // anything after it is prose, not a second call. A dropped
+    // call (a name that was not offered) is removed and the
+    // search continues, so a hallucinated call in front of a
+    // real one does not hide the real one. Each pass removes
+    // the object it found, so the loop always makes progress.
+    while let Some(call) = find_bare_call(&remaining) {
+        let kept = call_is_offered(&call.0, offered);
+        if kept {
+            calls.push(call.0);
+        }
         remaining.replace_range(call.1..call.2, "");
+        if kept {
+            break;
+        }
     }
     (calls, remaining.trim().to_string())
 }
@@ -449,6 +496,58 @@ mod tests {
             serde_json::from_str(r#"{"type": "function", "function": {"name": "get_weather"}}"#)
                 .unwrap();
         assert_eq!(choice.named(), Some("get_weather"));
+    }
+
+    #[test]
+    fn offered_parse_keeps_only_offered_tools() {
+        let text = "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call> \
+                    <tool_call>{\"name\": \"delete_everything\", \"arguments\": {}}</tool_call>";
+        let (calls, rest) = parse_tool_calls_offered(text, &["get_weather", "get_time"]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        // The dropped call's markup is gone from the text too.
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn offered_parse_drops_a_hallucinated_bare_call() {
+        let (calls, rest) = parse_tool_calls_offered(
+            "Sure. {\"name\": \"send_email\", \"arguments\": {\"to\": \"x\"}}",
+            &["get_weather"],
+        );
+        assert!(calls.is_empty());
+        assert_eq!(rest, "Sure.");
+    }
+
+    #[test]
+    fn offered_parse_finds_a_real_call_after_a_hallucinated_one() {
+        let (calls, _) = parse_tool_calls_offered(
+            "{\"name\": \"send_email\", \"arguments\": {}} \
+             {\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}",
+            &["get_weather"],
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+    }
+
+    #[test]
+    fn offered_parse_with_no_offered_tools_drops_everything() {
+        let (calls, rest) = parse_tool_calls_offered(
+            "<tool_call>{\"name\": \"get_weather\", \"arguments\": {}}</tool_call>",
+            &[],
+        );
+        assert!(calls.is_empty());
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn plain_parse_still_accepts_any_name() {
+        // The unvalidated wrapper keeps its old behaviour for
+        // callers with no offered list to check against.
+        let (calls, _) =
+            parse_tool_calls("<tool_call>{\"name\": \"anything\", \"arguments\": {}}</tool_call>");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "anything");
     }
 
     #[test]
