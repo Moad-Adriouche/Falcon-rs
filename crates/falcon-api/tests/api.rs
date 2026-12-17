@@ -1650,13 +1650,7 @@ async fn common_openai_fields_and_seed_min_p_are_accepted() {
         req.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let (status, body) = call(
-            router.clone(),
-            Method::POST,
-            "/v1/chat/completions",
-            req,
-        )
-        .await;
+        let (status, body) = call(router.clone(), Method::POST, "/v1/chat/completions", req).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(
             body["error"]["message"]
