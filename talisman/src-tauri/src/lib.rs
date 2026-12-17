@@ -1,10 +1,10 @@
-//! Talisman, the standalone FALCON installer.
+//! Astrolabe, the standalone FALCON installer.
 //!
 //! Language first (English, Arabic with RTL, French), a real
 //! hardware scan, engine and model choices, install location,
 //! privacy note, and a summary with the exact install plan. On
 //! Linux the per-user, portable and custom modes really install:
-//! install.rs copies a payload bundled next to Talisman (or lays
+//! install.rs copies a payload bundled next to Astrolabe (or lays
 //! down a labelled placeholder when none is bundled), writes the
 //! install config with the language choice, creates the data
 //! folder and a desktop entry, and generates an uninstall script
@@ -28,7 +28,7 @@ use tauri::Emitter;
 
 /// Progress events for the install step. The frontend listens
 /// before invoking execute_install.
-pub const INSTALL_PROGRESS_EVENT: &str = "talisman://install-progress";
+pub const INSTALL_PROGRESS_EVENT: &str = "astrolabe://install-progress";
 
 /// Scan this machine. Runs on a blocking thread because detection
 /// reads sysfs and CPUID; the window stays responsive meanwhile.
@@ -96,5 +96,5 @@ pub fn run() {
             launch_installed
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Talisman");
+        .expect("error while running Astrolabe");
 }

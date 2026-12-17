@@ -1,8 +1,8 @@
 //! Hardware scan for the wizard.
 //!
 //! The profile and the model suggestion come from falcon-hardware,
-//! the same code the CLI uses, so Talisman can never disagree with
-//! `falcon suggest` about a machine. Talisman only adds free disk
+//! the same code the CLI uses, so Astrolabe can never disagree with
+//! `falcon suggest` about a machine. Astrolabe only adds free disk
 //! space, which falcon-hardware does not report.
 //!
 //! Honesty rules, same as the rest of FALCON: unknown values stay

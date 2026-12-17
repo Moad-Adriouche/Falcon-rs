@@ -1,1 +1,72 @@
-{"$schema":"../gen/schemas/config-schema.json","app":{"security":{"csp":"default-src 'self' asset: https://asset.localhost; script-src 'self' asset: https://asset.localhost; style-src 'self' 'unsafe-inline' asset: https://asset.localhost; img-src 'self' asset: https://asset.localhost data:; font-src 'self' asset: https://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost"},"windows":[{"center":true,"height":640,"label":"main","minHeight":540,"minWidth":760,"resizable":true,"title":"Talisman","width":960}],"withGlobalTauri":true},"build":{"beforeBuildCommand":"","beforeDevCommand":"","frontendDist":"../frontend/dist"},"bundle":{"active":true,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.png"],"linux":{"appimage":{"bundleMediaFramework":false}},"macOS":{"minimumSystemVersion":"10.13"},"targets":["appimage","deb","nsis","dmg","app"],"windows":{"nsis":{"installMode":"currentUser"}}},"identifier":"rs.falcon.talisman","productName":"Talisman","version":"0.0.8"}
+{
+  "$schema": "../gen/schemas/config-schema.json",
+  "app": {
+    "security": {
+      "csp": "default-src 'self' asset: https://asset.localhost; script-src 'self' asset: https://asset.localhost; style-src 'self' 'unsafe-inline' asset: https://asset.localhost; img-src 'self' asset: https://asset.localhost data:; font-src 'self' asset: https://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost"
+    },
+    "windows": [
+      {
+        "center": true,
+        "height": 640,
+        "label": "main",
+        "minHeight": 540,
+        "minWidth": 760,
+        "resizable": true,
+        "title": "Astrolabe",
+        "width": 960
+      }
+    ],
+    "withGlobalTauri": true
+  },
+  "build": {
+    "beforeBuildCommand": "",
+    "beforeDevCommand": "",
+    "frontendDist": "../frontend/dist"
+  },
+  "bundle": {
+    "active": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0t64 | libgtk-3-0"
+        ],
+        "section": "utils"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.13"
+    },
+    "targets": [
+      "appimage",
+      "deb",
+      "nsis",
+      "dmg",
+      "app"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "resources": [
+      "resources/payload/*"
+    ],
+    "shortDescription": "Installer for FALCON, the local AI model runner",
+    "longDescription": "Astrolabe installs FALCON on this machine. It reads your hardware, suggests a model that fits, and installs the FALCON app together with its backend. Everything stays local.",
+    "category": "DeveloperTool",
+    "license": "LicenseRef-FALCON-Community-1.0"
+  },
+  "identifier": "rs.falcon.astrolabe",
+  "productName": "Astrolabe",
+  "version": "0.0.9"
+}

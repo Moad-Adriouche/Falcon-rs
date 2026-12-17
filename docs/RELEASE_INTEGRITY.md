@@ -31,7 +31,7 @@ Rules the script enforces:
 - Format is the standard one: 64 hex digits, two spaces, filename.
 
 Cover every bundle format the release ships (deb, rpm, pacman,
-AppImage, Flatpak, aarch64 builds, Talisman) in one file when they
+AppImage, Flatpak, aarch64 builds, Astrolabe) in one file when they
 are published together, so a downloader checks one file.
 
 ## Verifying checksums
@@ -124,7 +124,7 @@ next to `SHA256SUMS` and run `verify` there.
 ## CI artifacts
 
 `.github/workflows/falcon-build.yml` and
-`.github/workflows/talisman-build.yml` each gained a checksum
+`.github/workflows/astrolabe-build.yml` each gained a checksum
 step before the artifact upload: it collects the bundles the job
 produced, fails if there are none, generates `SHA256SUMS` with
 this script, prints it to the job log, and uploads it with the

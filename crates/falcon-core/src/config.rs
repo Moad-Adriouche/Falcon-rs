@@ -244,7 +244,7 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// Env var that overrides the data dir for one process. A
-/// portable install (Talisman) sets this so every store lands
+/// portable install (Astrolabe) sets this so every store lands
 /// next to the binary instead of in the home directory. Same
 /// shape as the GUI's `FALCON_GUI_DATA_DIR` hook.
 pub const DATA_DIR_ENV_VAR: &str = "FALCON_DATA_DIR";

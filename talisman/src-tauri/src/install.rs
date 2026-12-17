@@ -6,15 +6,15 @@
 //! and nothing is written outside the chosen install folder plus
 //! one per-user desktop entry (portable mode keeps even that
 //! inside its folder). This build downloads nothing: it copies a
-//! payload folder bundled next to Talisman when one is present,
+//! payload folder bundled next to Astrolabe when one is present,
 //! and otherwise lays down a clearly labelled placeholder
 //! structure. A chosen model is recorded in the install config
-//! for FALCON to download on first run; Talisman does not fetch
+//! for FALCON to download on first run; Astrolabe does not fetch
 //! it and the wizard says so.
 //!
 //! Safety shape: the whole tree is built in a staging folder
 //! next to the target and renamed into place only after the copy
-//! is verified. A previous Talisman install is swapped out to a
+//! is verified. A previous Astrolabe install is swapped out to a
 //! backup folder and only deleted after the desktop entry lands,
 //! so any failure rolls back to the exact previous state: a
 //! partial install is removed, a previous install is restored,
@@ -117,7 +117,7 @@ pub struct InstallReport {
     pub engine: String,
     pub model_name: Option<String>,
     /// True when a model choice was recorded for FALCON to
-    /// download on first run. Talisman downloads nothing.
+    /// download on first run. Astrolabe downloads nothing.
     pub model_pending: bool,
     pub warnings: Vec<String>,
 }
@@ -201,7 +201,7 @@ pub fn validate_target(target: &Path, home: Option<&Path>) -> Result<PathBuf, St
 }
 
 /// Resolve the concrete install folder for a mode. Portable is
-/// the FALCON folder next to the Talisman executable, exactly
+/// the FALCON folder next to the Astrolabe executable, exactly
 /// what the wizard promised.
 fn resolve_target(req: &PlanRequest, env: &InstallEnv) -> Result<PathBuf, String> {
     let raw = match req.location_mode.as_str() {
@@ -216,7 +216,7 @@ fn resolve_target(req: &PlanRequest, env: &InstallEnv) -> Result<PathBuf, String
         "portable" => env
             .exe_dir
             .as_deref()
-            .ok_or("could not find the Talisman folder for portable mode")?
+            .ok_or("could not find the Astrolabe folder for portable mode")?
             .join("FALCON"),
         "custom" => match req.custom_path.as_deref().map(str::trim) {
             Some(path) if !path.is_empty() => PathBuf::from(path),
@@ -270,27 +270,27 @@ fn classify_existing(target: &Path) -> Result<Existing, String> {
     if names.is_empty() {
         return Ok(Existing::EmptyDir);
     }
-    if is_talisman_install(target) {
+    if is_astrolabe_install(target) {
         return Ok(Existing::PreviousInstall);
     }
     if names == ["data"] && target.join("data").is_dir() {
         return Ok(Existing::DataOnly);
     }
     Err(format!(
-        "{} already contains files that are not a Talisman install; \
+        "{} already contains files that are not a Astrolabe install; \
          refusing to overwrite them. Pick an empty or new folder.",
         target.display()
     ))
 }
 
 /// A folder counts as ours only when its install.json parses and
-/// carries the Talisman marker. Anything else is user files.
-fn is_talisman_install(dir: &Path) -> bool {
+/// carries the Astrolabe marker. Anything else is user files.
+fn is_astrolabe_install(dir: &Path) -> bool {
     let Ok(text) = fs::read_to_string(dir.join("install.json")) else {
         return false;
     };
     serde_json::from_str::<serde_json::Value>(&text)
-        .map(|v| v.get("installed_by").and_then(|m| m.as_str()) == Some("talisman"))
+        .map(|v| v.get("installed_by").and_then(|m| m.as_str()) == Some("astrolabe"))
         .unwrap_or(false)
 }
 
@@ -300,7 +300,7 @@ fn unique_sibling(parent: &Path, label: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     parent.join(format!(
-        ".falcon-talisman-{label}-{}-{stamp}",
+        ".falcon-astrolabe-{label}-{}-{stamp}",
         std::process::id()
     ))
 }
@@ -475,19 +475,19 @@ fn write_placeholder(app_dir: &Path) -> Result<(u64, u64), String> {
     let stub = bin.join("falcon");
     let stub_text = "#!/bin/sh\n\
         echo \"FALCON is not inside this install yet.\" >&2\n\
-        echo \"Talisman laid down a placeholder because no FALCON payload was bundled with it.\" >&2\n\
-        echo \"Install a Talisman build that carries the payload, or place the FALCON files in the app folder.\" >&2\n\
+        echo \"Astrolabe laid down a placeholder because no FALCON payload was bundled with it.\" >&2\n\
+        echo \"Install a Astrolabe build that carries the payload, or place the FALCON files in the app folder.\" >&2\n\
         exit 1\n";
     fs::write(&stub, stub_text).map_err(|e| format!("cannot write {}: {e}", stub.display()))?;
     set_executable(&stub)?;
     let readme = app_dir.join("README-PLACEHOLDER.txt");
     let readme_text = "Placeholder install\n\
         ===================\n\n\
-        Talisman created this folder structure, your data folder, the\n\
+        Astrolabe created this folder structure, your data folder, the\n\
         install config, a desktop entry and an uninstall script, but no\n\
-        FALCON payload was bundled with this Talisman build, so FALCON\n\
+        FALCON payload was bundled with this Astrolabe build, so FALCON\n\
         itself is not here yet. Nothing was downloaded.\n\n\
-        A Talisman build that carries the payload, or a manual copy of\n\
+        A Astrolabe build that carries the payload, or a manual copy of\n\
         the FALCON files into the app folder, completes the install.\n";
     fs::write(&readme, readme_text)
         .map_err(|e| format!("cannot write {}: {e}", readme.display()))?;
@@ -510,7 +510,7 @@ fn uninstall_script(install_dir: &Path, desktop_entry: Option<&Path>) -> String 
         .unwrap_or_default();
     format!(
         "#!/bin/sh\n\
-         # Uninstall FALCON (installed by Talisman).\n\
+         # Uninstall FALCON (installed by Astrolabe).\n\
          # Default: remove the app, keep your data folder.\n\
          # --remove-data or --purge: remove everything, data included.\n\
          set -eu\n\
@@ -526,11 +526,11 @@ fn uninstall_script(install_dir: &Path, desktop_entry: Option<&Path>) -> String 
          \"\"|\"/\"|\"$HOME\") echo \"refusing: unsafe install folder\" >&2; exit 1 ;;\n\
          esac\n\
          if [ ! -f \"$INSTALL_DIR/install.json\" ]; then\n\
-         echo \"refusing: $INSTALL_DIR does not look like a Talisman install\" >&2\n\
+         echo \"refusing: $INSTALL_DIR does not look like a Astrolabe install\" >&2\n\
          exit 1\n\
          fi\n\
          if [ -n \"$DESKTOP_ENTRY\" ] && [ -f \"$DESKTOP_ENTRY\" ]; then\n\
-         if grep -Fqx \"X-Talisman-InstallDir=$INSTALL_DIR\" \"$DESKTOP_ENTRY\"; then\n\
+         if grep -Fqx \"X-Astrolabe-InstallDir=$INSTALL_DIR\" \"$DESKTOP_ENTRY\"; then\n\
          rm -f \"$DESKTOP_ENTRY\"\n\
          fi\n\
          fi\n\
@@ -581,7 +581,7 @@ fn desktop_entry_text(
          Icon={icon}\n\
          Terminal={terminal}\n\
          Categories=Utility;\n\
-         X-Talisman-InstallDir={dir}\n",
+         X-Astrolabe-InstallDir={dir}\n",
         exec = desktop_exec(exec_path),
         terminal = if terminal { "true" } else { "false" },
         dir = install_dir.display(),
@@ -881,7 +881,7 @@ fn build_staging(
     }
 
     // Install config. The language choice travels here so FALCON
-    // opens in the language the user picked in Talisman.
+    // opens in the language the user picked in Astrolabe.
     emit(progress, "write_config", "running", &req.language, 55);
     let desktop_final: Option<PathBuf> = if req.location_mode == "portable" {
         Some(target.join("falcon.desktop"))
@@ -892,8 +892,8 @@ fn build_staging(
     };
     let config = serde_json::json!({
         "schema_version": 1,
-        "installed_by": "talisman",
-        "talisman_version": env!("CARGO_PKG_VERSION"),
+        "installed_by": "astrolabe",
+        "astrolabe_version": env!("CARGO_PKG_VERSION"),
         "language": req.language,
         "engine": plan.engine,
         "engine_was_auto": plan.engine_was_auto,
@@ -913,7 +913,7 @@ fn build_staging(
     fs::write(staging.join("install.json"), config_text + "\n")
         .map_err(|e| format!("cannot write install config: {e}"))?;
     let readme = format!(
-        "FALCON, installed by Talisman\n\
+        "FALCON, installed by Astrolabe\n\
          =============================\n\n\
          Language: {}\n\
          Engine: {}\n\
@@ -974,7 +974,7 @@ fn build_staging(
              expected {payload_files} files / {payload_bytes} bytes"
         ));
     }
-    if !is_talisman_install(staging) {
+    if !is_astrolabe_install(staging) {
         return Err("copy verification failed: install config is unreadable".to_string());
     }
     if !is_executable(&script_path) {
@@ -1109,9 +1109,9 @@ fn write_desktop_entry(
 /// The finish screen launches only through here.
 pub fn resolve_launch(install_dir: &Path) -> Result<PathBuf, String> {
     let install_dir = normalize(install_dir);
-    if !is_talisman_install(&install_dir) {
+    if !is_astrolabe_install(&install_dir) {
         return Err(format!(
-            "{} is not a Talisman install",
+            "{} is not a Astrolabe install",
             install_dir.display()
         ));
     }
@@ -1164,7 +1164,7 @@ mod tests {
         fn new(label: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::SeqCst);
             let root = std::env::temp_dir()
-                .join(format!("talisman-test-{label}-{}-{n}", std::process::id()));
+                .join(format!("astrolabe-test-{label}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
             Sandbox { root }
@@ -1173,7 +1173,7 @@ mod tests {
         fn env(&self) -> InstallEnv {
             InstallEnv {
                 home: Some(self.root.join("home")),
-                exe_dir: Some(self.root.join("talisman")),
+                exe_dir: Some(self.root.join("astrolabe")),
                 payload_dir: None,
                 applications_dir: Some(
                     self.root
@@ -1253,7 +1253,7 @@ mod tests {
         let text = fs::read_to_string(&desktop).unwrap();
         assert!(text.contains("Name=FALCON"));
         assert!(text.contains("placeholder"));
-        assert!(text.contains(&format!("X-Talisman-InstallDir={}", install.display())));
+        assert!(text.contains(&format!("X-Astrolabe-InstallDir={}", install.display())));
         // Progress moved forward and finished at 100.
         assert!(events.windows(2).all(|w| w[1].percent >= w[0].percent));
         assert_eq!(events.last().unwrap().step, "done");
@@ -1262,7 +1262,7 @@ mod tests {
         let litter: Vec<_> = fs::read_dir(install.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("talisman-"))
+            .filter(|e| e.file_name().to_string_lossy().contains("astrolabe-"))
             .collect();
         assert!(litter.is_empty());
     }
@@ -1308,7 +1308,7 @@ mod tests {
         fs::create_dir_all(env.exe_dir.as_ref().unwrap()).unwrap();
         let (result, _) = run(&request("portable"), &env, &InstallOptions::default());
         let report = result.unwrap();
-        let install = sandbox.root.join("talisman/FALCON");
+        let install = sandbox.root.join("astrolabe/FALCON");
         assert_eq!(PathBuf::from(&report.install_dir), install);
         // Desktop entry inside the folder, applications untouched.
         assert_eq!(
@@ -1355,7 +1355,7 @@ mod tests {
         let mut req = request("custom");
         req.custom_path = Some(target.display().to_string());
         let (result, _) = run(&req, &env, &InstallOptions::default());
-        assert!(result.unwrap_err().contains("not a Talisman install"));
+        assert!(result.unwrap_err().contains("not a Astrolabe install"));
         assert_eq!(
             fs::read_to_string(target.join("precious.txt")).unwrap(),
             "keep me"
@@ -1375,7 +1375,7 @@ mod tests {
         let (result, events) = run(&req, &env, &options);
         assert!(result.is_err());
         assert!(!target.exists());
-        // Parents Talisman created are gone again.
+        // Parents Astrolabe created are gone again.
         assert!(!sandbox.root.join("deep").exists());
         assert_eq!(events.last().unwrap().step, "rollback");
     }

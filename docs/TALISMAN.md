@@ -1,17 +1,26 @@
-# Talisman, the FALCON installer
+# Astrolabe, the FALCON installer
 
-Talisman is the standalone installer for FALCON. It is a separate
-Tauri 2 app under `talisman/`, with blurry (frosted) glass. The
+Renamed from Talisman in v0.0.9. The astrolabe is the guiding
+instrument of the astronomers: it reads the stars and shows the
+way, which is what this installer does with your hardware.
+
+Astrolabe is the standalone installer for FALCON. It is a separate
+Tauri 2 app under `talisman/` (directory name kept from before the rename), with blurry (frosted) glass. The
 main FALCON GUI keeps liquid glass; the installer is deliberately
 simpler so it stays smooth on the weakest target machine (4 GB
 RAM, dual-core, no GPU, HDD).
 
-Status: T1 shell (v0.0.6). The wizard is complete as screens and
-choices, the hardware scan is real, and the summary shows an exact
-dry-run plan. There is no install action yet: Talisman writes
-nothing, downloads nothing, and launches nothing. The Install
-button is disabled with that reason written next to it, in all
-three languages. T2 adds the real Linux install flow.
+Status: real Linux install flow since v0.0.7, renamed Astrolabe
+in v0.0.9. The wizard scans the hardware, builds an exact plan,
+then installs the bundled payload (the FALCON app together with
+its backend) per-user, portable, or into a custom folder, with
+staging, verification, atomic rename and rollback. It writes an
+install.json and an uninstall script. When no payload is bundled
+it lays down a clearly labelled placeholder instead of pretending
+FALCON is inside. The interface adapts to the machine: floor
+tier machines get the minimal flat logo, opaque panels and no
+blur or animation; standard 8 GB keeps a light blur; stronger
+machines get the full blurry glass.
 
 ## Wizard steps
 
@@ -40,11 +49,10 @@ three languages. T2 adds the real Linux install flow.
    (the RAM figure is labelled an estimate). Downloading needs an
    explicit consent tick; a chosen model without consent is
    refused by the plan builder, not silently downloaded. Skip is a
-   first-class button. In T1 nothing downloads either way, and the
-   screen says so.
+   first-class button. Downloading still needs that consent tick every time.
 5. Install location or portable mode. Per-user is the default and
    needs no administrator password on any OS. Portable keeps
-   everything in one FALCON folder next to Talisman. A custom
+   everything in one FALCON folder next to Astrolabe. A custom
    folder can be typed. If the home directory cannot be read, the
    per-user option is disabled with the reason, not guessed.
 6. Privacy note. All local, no account, no telemetry, and the
@@ -54,9 +62,8 @@ three languages. T2 adds the real Linux install flow.
    location, then the exact ordered steps an install would take:
    create folder, download payload, verify checksum, place files,
    download the model or skip it, create shortcuts and an
-   uninstall entry where the OS allows, offer to launch. Install
-   is disabled with the T1 reason. A finish screen exists as a
-   labelled preview; its Launch button is disabled too.
+   uninstall entry where the OS allows, offer to launch. The
+   Install button runs the plan for real on Linux.
 
 Back and Next on every step, progress always visible, everything
 reachable by keyboard (Tab through native radios and buttons,
@@ -68,8 +75,8 @@ opaque when backdrop blur is unavailable.
 ## How it is built
 
 - `talisman/src-tauri/` is its own crate (empty workspace table,
-  mirroring `gui/src-tauri`), identifier `rs.falcon.talisman`,
-  version 0.0.6, window 960x640.
+  mirroring `gui/src-tauri`), identifier `rs.falcon.astrolabe`,
+  version 0.0.9, window 960x640.
 - Path dependency on `../../crates/falcon-hardware`, so scan and
   suggestion are the real shared code, never a copy. One extra
   dependency, `sysinfo`, only for free disk space, pinned to the
@@ -84,7 +91,7 @@ opaque when backdrop blur is unavailable.
   including the refusal cases (model without consent, own engine,
   custom location without a path, unknown values).
 - Known gap: bundle icons are not set yet (`"icon": []` in
-  `tauri.conf.json`). A real Talisman icon set (png, ico, icns)
+  `tauri.conf.json`). A real Astrolabe icon set (png, ico, icns)
   must land before any bundle is shipped; Windows and macOS
   bundling will not be correct without it.
 
@@ -96,11 +103,11 @@ crate text itself is future work if the CLI ever needs it.
 
 ## Payload strategy
 
-Recommendation, from the v0.0.6 design: small Talisman plus a
+Recommendation, from the v0.0.6 design: small Astrolabe plus a
 verified download, with an offline full variant later if users
 ask.
 
-- Talisman itself stays small and downloads the FALCON bundle for
+- Astrolabe itself stays small and downloads the FALCON bundle for
   the OS and chosen engine. Embedded payloads would make one
   large installer per OS and go stale between releases.
 - Every download is verified (checksum, and signature once
@@ -110,7 +117,7 @@ ask.
 - The model download stays separate and optional, with its own
   consent and size, and reuses the pull resume and integrity work
   from v0.0.5.
-- Downloading needs network. If the machine is offline, Talisman
+- Downloading needs network. If the machine is offline, Astrolabe
   must say so plainly and offer the portable or offline path
   instead of failing halfway.
 
@@ -119,7 +126,7 @@ checksum verification so T2 implements exactly what the user saw.
 
 ## Per-OS packaging plan
 
-- Linux: Talisman as AppImage (and deb). It installs a per-user
+- Linux: Astrolabe as AppImage (and deb). It installs a per-user
   or portable payload; rpm and pacman payloads join as the
   packaging matrix lands. Honest limit: Tauri needs WebKitGTK on
   Linux, which a minimal or old distro may lack. The AppImage
@@ -138,7 +145,7 @@ checksum verification so T2 implements exactly what the user saw.
   models and account data, defaulting to keep both.
 
 Windows and macOS builds come from CI workflows prepared in this
-repo (`.github/workflows/talisman-build.yml` for Talisman,
+repo (`.github/workflows/astrolabe-build.yml` for Astrolabe,
 `.github/workflows/falcon-build.yml` for the main GUI). They are
 manual only (`workflow_dispatch`), they need the project owner's
 approval to run, and every target they produce is unverified
@@ -147,9 +154,9 @@ claims a Windows or macOS result.
 
 ## Unsigned builds: SmartScreen and Gatekeeper
 
-Until code signing and notarization exist, Talisman and FALCON
+Until code signing and notarization exist, Astrolabe and FALCON
 builds are unsigned, and the operating systems will warn. That
-warning is the OS doing its job. Talisman and the download page
+warning is the OS doing its job. Astrolabe and the download page
 must explain the per-app steps below, and must never tell users
 to disable security features globally.
 
@@ -157,7 +164,7 @@ Windows SmartScreen:
 
 1. Run the downloaded installer.
 2. If "Windows protected your PC" appears, click "More info".
-3. Check the app name is Talisman (or FALCON), then click
+3. Check the app name is Astrolabe (or FALCON), then click
    "Run anyway".
 4. Do not turn SmartScreen off for the whole system. The
    per-app step above is enough, and it keeps protection for
@@ -186,7 +193,7 @@ the file.
   and an error screen that says what failed and what was left
   behind. VM-verified, with throwaway folders in tests, never a
   real home directory.
-- Talisman icon set, then Linux bundle proof (AppImage and deb).
+- Astrolabe icon set, then Linux bundle proof (AppImage and deb).
 - Model download wired to the consent already collected here,
   with resume and integrity checks.
 - Shortcuts and uninstall entry per OS, uninstall keeping models

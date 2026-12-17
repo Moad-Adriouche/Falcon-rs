@@ -1,4 +1,4 @@
-// Talisman wizard. Static SPA, no build step, no external
+// Astrolabe wizard. Static SPA, no build step, no external
 // requests. Inside Tauri it calls the real Rust commands
 // (scan_hardware, install_defaults, build_install_plan,
 // execute_install, launch_installed) and listens for install
@@ -10,7 +10,7 @@
 // says executable (Linux per-user, portable or custom mode).
 // System-wide mode is shown disabled with its reason, the
 // browser preview never installs, a placeholder payload is
-// named as one before and after installing, and Talisman
+// named as one before and after installing, and Astrolabe
 // downloads nothing; a chosen model is recorded for FALCON
 // first run.
 (function () {
@@ -44,8 +44,8 @@
   };
 
   function t(key, vars) {
-    var table = window.TALISMAN_I18N[state.lang] || window.TALISMAN_I18N.en;
-    var text = table[key] || window.TALISMAN_I18N.en[key] || key;
+    var table = window.ASTROLABE_I18N[state.lang] || window.ASTROLABE_I18N.en;
+    var text = table[key] || window.ASTROLABE_I18N.en[key] || key;
     if (vars) {
       Object.keys(vars).forEach(function (name) {
         text = text.replace("{" + name + "}", String(vars[name]));
@@ -167,6 +167,40 @@
     });
   }
 
+  // Adaptive UI by hardware tier. Floor machines (4 GB class,
+  // dual-core, no GPU) get the minimal flat logo, opaque panels
+  // and no blur or animation. Standard 8 GB keeps a light blur.
+  // Anything stronger gets the full blurry glass logo and panels.
+  function applyPerfTier(report) {
+    var root = document.documentElement;
+    var logo = document.getElementById("brand-logo");
+    var weak = !report || report.tier_key === "floor" ||
+      (report.ram_total_bytes && report.ram_total_bytes < 6 * 1024 * 1024 * 1024) ||
+      (report.physical_cores && report.physical_cores <= 2);
+    if (weak) {
+      root.dataset.perf = "weak";
+      if (logo) logo.src = "astrolabe-logo-minimal.png";
+    } else if (report.tier_key === "standard8") {
+      root.dataset.perf = "mid";
+      if (logo) logo.src = "astrolabe-logo.png";
+    } else {
+      root.dataset.perf = "full";
+      if (logo) logo.src = "astrolabe-logo.png";
+    }
+  }
+
+  // Before the scan runs, guess from what the webview exposes so
+  // a weak machine never paints the heavy version first.
+  function guessPerfTier() {
+    var cores = navigator.hardwareConcurrency || 4;
+    var mem = navigator.deviceMemory || 8;
+    if (cores <= 2 || mem <= 4) {
+      document.documentElement.dataset.perf = "weak";
+      var logo = document.getElementById("brand-logo");
+      if (logo) logo.src = "astrolabe-logo-minimal.png";
+    }
+  }
+
   function runScan() {
     state.scanState = "running";
     state.scanError = "";
@@ -179,6 +213,7 @@
     return work.then(function (report) {
       state.scan = report;
       state.scanState = "done";
+      applyPerfTier(report);
     }).catch(function (err) {
       state.scan = null;
       state.scanState = "error";
@@ -197,7 +232,7 @@
     var dir = req.location_mode === "per_user"
       ? (state.defaults && state.defaults.per_user_dir) || ""
       : req.location_mode === "portable"
-        ? "FALCON folder next to Talisman (portable)"
+        ? "FALCON folder next to Astrolabe (portable)"
         : req.location_mode === "system"
           ? "/usr/local/share/falcon (system-wide)"
           : (req.custom_path || "").trim();
@@ -268,7 +303,7 @@
   // ignored. In the browser preview there is no listener and
   // Install stays disabled.
   if (!isPreview && window.__TAURI__.event && window.__TAURI__.event.listen) {
-    window.__TAURI__.event.listen("talisman://install-progress", function (event) {
+    window.__TAURI__.event.listen("astrolabe://install-progress", function (event) {
       if (!state.installing) return;
       state.installEvents.push(event.payload);
       if (state.step === 7) render();
@@ -834,6 +869,7 @@
     document.documentElement.dataset.theme = "dark";
   }
 
+  guessPerfTier();
   loadDefaults().then(function () { render(false); });
   render(false);
 })();

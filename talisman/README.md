@@ -1,4 +1,4 @@
-# Talisman
+# Astrolabe
 
 Standalone installer for FALCON. Tauri 2 app, blurry (frosted)
 glass, language first (English, Arabic with RTL, French), real
@@ -15,8 +15,8 @@ are not executable yet and the plan says so.
 
 What an install does, and does not do:
 
-- Copies a `payload/` folder bundled next to the Talisman
-  executable (or pointed to by `FALCON_TALISMAN_PAYLOAD`) into
+- Copies a `payload/` folder bundled next to the Astrolabe
+  executable (or pointed to by `FALCON_ASTROLABE_PAYLOAD`) into
   `<install>/app/`, preserving executable bits. Symlinks and
   special files in the payload are refused.
 - When no payload is bundled, lays down a clearly labelled
@@ -30,7 +30,7 @@ What an install does, and does not do:
   applications folder, or inside the folder in portable mode),
   and generates `<install>/uninstall.sh`. The script keeps
   `data/` by default (`--keep-data`); `--remove-data` removes
-  everything. It refuses to run without the Talisman marker in
+  everything. It refuses to run without the Astrolabe marker in
   `install.json`.
 - Downloads nothing. A chosen model is recorded in the config
   (`model_download: "pending"`) for FALCON to download on first
@@ -38,7 +38,7 @@ What an install does, and does not do:
 - Builds the whole tree in a staging folder next to the target,
   verifies the copy (file and byte counts, readable config,
   executable uninstall script), then renames it into place. A
-  previous Talisman install is held in a backup folder until
+  previous Astrolabe install is held in a backup folder until
   the desktop entry lands, its `data/` is preserved across the
   reinstall, and any failure rolls back to the previous state.
   A folder holding someone else's files is refused untouched.
@@ -49,7 +49,7 @@ Layout:
 
 - `src-tauri/` Rust shell. Commands: `scan_hardware`,
   `install_defaults`, `build_install_plan`, `execute_install`
-  (emits `talisman://install-progress`), `launch_installed`.
+  (emits `astrolabe://install-progress`), `launch_installed`.
   Scan logic in `src/scan.rs`, plan validation in `src/plan.rs`,
   execution in `src/install.rs`. Unit tests plus
   `tests/install_flow.rs` run entirely in throwaway folders with
@@ -68,6 +68,6 @@ Not yet proven on a real distro: desktop entry pickup by real
 desktop environments, a real bundled GUI payload end to end, and
 launching FALCON from the finish screen on target hardware.
 
-See `../docs/TALISMAN.md` for the original design and per-OS
+See `../docs/ASTROLABE.md` for the original design and per-OS
 packaging plan; its T1 status section predates this install
 execution.

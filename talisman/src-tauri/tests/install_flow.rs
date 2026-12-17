@@ -5,11 +5,11 @@
 use std::fs;
 use std::path::PathBuf;
 
-use talisman::install::{execute, InstallEnv, InstallOptions};
-use talisman::plan::PlanRequest;
+use astrolabe::install::{execute, InstallEnv, InstallOptions};
+use astrolabe::plan::PlanRequest;
 
 fn sandbox(label: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("talisman-flow-{label}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("astrolabe-flow-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     root
@@ -32,7 +32,7 @@ fn full_flow_installs_then_uninstall_keeps_data() {
 
     let env = InstallEnv {
         home: Some(root.join("home")),
-        exe_dir: Some(root.join("talisman")),
+        exe_dir: Some(root.join("astrolabe")),
         payload_dir: Some(payload),
         applications_dir: Some(root.join("home/.local/share/applications")),
     };

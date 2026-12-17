@@ -1,11 +1,11 @@
 [package]
-name = "talisman"
-version = "0.0.8"
+name = "astrolabe"
+version = "0.0.9"
 edition = "2021"
 rust-version = "1.85"
-description = "Talisman: standalone installer for FALCON (Linux per-user, portable and custom installs)"
+description = "Astrolabe: standalone installer for FALCON (Linux per-user, portable and custom installs)"
 
-# Empty workspace table: Talisman is its own crate, not a member of
+# Empty workspace table: Astrolabe is its own crate, not a member of
 # the falcon CLI workspace, mirroring gui/src-tauri. The path
 # dependency below still resolves falcon-hardware inside its own
 # workspace, so the scan and the model suggestion are the real

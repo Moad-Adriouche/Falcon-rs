@@ -30,7 +30,7 @@ pub struct PlanRequest {
     /// Chosen model name, or None when the user skipped the model.
     pub model_name: Option<String>,
     /// Download size in GB when a model was chosen, for the plan
-    /// text. Talisman records the choice; FALCON downloads it.
+    /// text. Astrolabe records the choice; FALCON downloads it.
     pub model_size_gb: Option<f64>,
     /// Explicit consent to download the model. Required when a
     /// model is chosen; a model without consent is an error, not
@@ -63,7 +63,7 @@ pub struct InstallPlan {
     pub location_mode: String,
     /// Folder the install would go to. For portable mode this is a
     /// description, because the real folder depends on where the
-    /// user keeps Talisman; install.rs resolves it next to the
+    /// user keeps Astrolabe; install.rs resolves it next to the
     /// executable at execution time.
     pub install_dir: String,
     pub steps: Vec<PlanStep>,
@@ -110,20 +110,46 @@ pub fn per_user_dir_for_home(home: &PathBuf) -> Option<PathBuf> {
     }
 }
 
-/// Local payload folder bundled next to Talisman, if any. The
-/// packaging step places a `payload/` folder beside the Talisman
-/// executable; FALCON_TALISMAN_PAYLOAD overrides it for packaging
+/// Local payload folder bundled next to Astrolabe, if any. The
+/// packaging step places a `payload/` folder beside the Astrolabe
+/// executable; FALCON_ASTROLABE_PAYLOAD overrides it for packaging
 /// and tests. None means the install lays down a clearly labelled
 /// placeholder structure instead of pretending FALCON is inside.
 pub fn discover_payload_dir(exe_dir: Option<&std::path::Path>) -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("FALCON_TALISMAN_PAYLOAD") {
-        let dir = PathBuf::from(dir);
-        if dir.is_dir() {
-            return Some(dir);
+    // The old env name stays readable so scripts written before
+    // the Astrolabe rename keep working.
+    for var in ["FALCON_ASTROLABE_PAYLOAD", "FALCON_TALISMAN_PAYLOAD"] {
+        if let Some(dir) = std::env::var_os(var) {
+            let dir = PathBuf::from(dir);
+            if dir.is_dir() {
+                return Some(dir);
+            }
         }
     }
     let exe_dir = exe_dir?;
-    for candidate in [exe_dir.join("payload"), exe_dir.join("..").join("payload")] {
+    // Beside the executable (portable layout), one level up, and
+    // the Tauri resource spots: deb/rpm/pacman put resources in
+    // ../lib/Astrolabe/resources, AppImage under ../lib too, and
+    // macOS bundles use ../Resources.
+    let candidates = [
+        exe_dir.join("payload"),
+        exe_dir.join("..").join("payload"),
+        exe_dir
+            .join("..")
+            .join("lib")
+            .join("Astrolabe")
+            .join("resources")
+            .join("payload"),
+        exe_dir
+            .join("..")
+            .join("lib")
+            .join("astrolabe")
+            .join("resources")
+            .join("payload"),
+        exe_dir.join("..").join("Resources").join("payload"),
+        exe_dir.join("resources").join("payload"),
+    ];
+    for candidate in candidates {
         if candidate.is_dir() {
             return Some(candidate);
         }
@@ -188,7 +214,7 @@ pub fn build_plan(req: &PlanRequest) -> Result<InstallPlan, String> {
             .ok_or_else(|| {
                 "home directory is unknown on this machine, pick a custom folder".to_string()
             })?,
-        "portable" => "FALCON folder next to Talisman (portable)".to_string(),
+        "portable" => "FALCON folder next to Astrolabe (portable)".to_string(),
         "custom" => match req.custom_path.as_deref().map(str::trim) {
             Some(path) if !path.is_empty() => path.to_string(),
             _ => return Err("custom location needs a folder path".to_string()),
@@ -201,7 +227,7 @@ pub fn build_plan(req: &PlanRequest) -> Result<InstallPlan, String> {
     };
 
     // The steps install.rs really runs, in order. No download
-    // step: this build copies a payload bundled next to Talisman
+    // step: this build copies a payload bundled next to Astrolabe
     // or lays down a labelled placeholder, and a chosen model is
     // recorded for FALCON to download on first run, with the
     // consent already given here. The plan says exactly that.
@@ -268,7 +294,7 @@ pub struct InstallDefaults {
     /// Per-user folder, or None when home is unknown.
     pub per_user_dir: Option<String>,
     /// True when a real payload folder is bundled next to
-    /// Talisman. False means an install lays down a labelled
+    /// Astrolabe. False means an install lays down a labelled
     /// placeholder, and the summary must say so before Install.
     pub payload_present: bool,
 }
