@@ -67,7 +67,7 @@
         "release": "1"
       }
     },
-    "longDescription": "FALCON runs GGUF language models locally on your own machine. No account with a cloud provider, no model traffic leaving the computer. The desktop app is a shell around the falcon command line backend, which it starts and stops for you.",
+    "longDescription": "FALCON runs GGUF language models locally on your own machine. No account with a cloud provider, no model traffic leaving the computer. The desktop app ships with the falcon backend and command line tool inside the same package, and starts and stops it for you.",
     "resources": [
       "resources/brand-svg/*.svg",
       "resources/brand-png/*.png"
@@ -78,9 +78,12 @@
       "rpm",
       "pacman",
       "appimage"
+    ],
+    "externalBin": [
+      "binaries/falcon"
     ]
   },
   "identifier": "rs.falcon.desktop",
   "productName": "FALCON",
-  "version": "0.0.8"
+  "version": "0.0.9"
 }

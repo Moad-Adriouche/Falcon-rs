@@ -56,6 +56,9 @@
       setStatus('settings.iconCurrent', { iconId: state.current });
       report('info', 'desktop icon picker ready: ' + state.styles.length + ' styles, current ' + state.current);
     }).catch(function(err){
+      /* Signed out at the lock screen is expected, not an error:
+         the picker reads again when Settings is first opened. */
+      if(String(err).indexOf('signed out') !== -1) return;
       setStatus('settings.iconReadFailed', { error: String(err) });
       report('error', 'get_desktop_icon failed: ' + err);
     });
@@ -82,6 +85,8 @@
       report('error', 'set_desktop_icon failed: ' + err);
     });
   });
+  var settingsNav = document.querySelector('[data-page="settings"]');
+  if(settingsNav) settingsNav.addEventListener('click', init);
   if(window.FalconI18n) window.FalconI18n.onChange(paintStatus);
   if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();

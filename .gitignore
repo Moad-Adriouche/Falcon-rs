@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 spike/
+# Bundled binaries are built locally, never committed.
+gui/src-tauri/binaries/
+talisman/src-tauri/resources/payload/

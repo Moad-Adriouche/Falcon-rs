@@ -245,6 +245,20 @@ fn port_accepts_tcp(host: &str, port: u16) -> bool {
 }
 
 fn find_falcon_binary() -> Option<PathBuf> {
+    // Bundled sidecar first: the deb/AppImage ship the backend
+    // next to the GUI binary, so a fresh install works with no
+    // falcon on PATH. A stale ~/.local/bin copy must not shadow
+    // the version that matches this GUI.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["falcon", "falcon.exe"] {
+                let sidecar = dir.join(name);
+                if sidecar.is_file() {
+                    return Some(sidecar);
+                }
+            }
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         let local = PathBuf::from(&home).join(".local/bin/falcon");
         if local.is_file() {

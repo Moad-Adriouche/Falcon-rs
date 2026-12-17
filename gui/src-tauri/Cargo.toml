@@ -1,6 +1,6 @@
 [package]
 name = "falcon-gui"
-version = "0.0.8"
+version = "0.0.9"
 edition = "2021"
 rust-version = "1.85"
 description = "FALCON desktop GUI v0.0.4: Tauri app shell around the liquid-glass prototype"

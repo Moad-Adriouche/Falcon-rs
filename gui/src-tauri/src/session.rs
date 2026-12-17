@@ -300,7 +300,7 @@ mod tests {
         assert!(open.is_disjoint(&guarded), "command in both lists");
         assert_eq!(&open | &guarded, all, "lists must cover every command");
         assert_eq!(OPEN_COMMANDS.len(), 9);
-        assert_eq!(GUARDED_COMMANDS.len(), 59);
+        assert_eq!(GUARDED_COMMANDS.len(), 82);
     }
 
     #[test]

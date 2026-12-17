@@ -13,12 +13,13 @@
 #                                          existing AppImage only,
 #                                          change nothing
 #
-# Size ceiling: FALCON_APPIMAGE_MAX_BYTES, default 88 MiB. The
-# v0.0.6 AppImage was 83,487,224 bytes (79.6 MiB) before slimming,
-# so 88 MiB leaves headroom for a version of growth and still
-# catches accidents like a bundled media framework or an unstripped
-# binary. Raise it on purpose, in the same commit that needs it,
-# never just to make a red build green.
+# Size ceiling: FALCON_APPIMAGE_MAX_BYTES, default 100 MiB. The
+# v0.0.8 AppImage was 83,700,216 bytes after slimming, GUI only.
+# From v0.0.9 the falcon backend ships inside as a sidecar, so
+# the ceiling rose on purpose in the same change. It still
+# catches accidents like a bundled media framework or an
+# unstripped binary. Raise it on purpose, in the same commit
+# that needs it, never just to make a red build green.
 #
 # Exit codes: 0 ok, 1 over the ceiling or slimming failed,
 # 2 usage or missing build output.
@@ -28,7 +29,7 @@ set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 bundle_dir="$root/src-tauri/target/release/bundle/appimage"
 appdir="$bundle_dir/FALCON.AppDir"
-max_bytes=${FALCON_APPIMAGE_MAX_BYTES:-92274688} # 88 MiB
+max_bytes=${FALCON_APPIMAGE_MAX_BYTES:-104857600} # 100 MiB
 mode=build
 
 case "${1:-}" in
