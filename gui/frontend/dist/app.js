@@ -53,11 +53,10 @@
   /* Snapshot of the static controls as shipped in the markup (search
      boxes, selects, segs, tabs, drawer picks). clearAccountState()
      restores them, so typed text and picked options from the old
-     account do not carry over. Theme seg and glass slider are
-     appearance, per-install, and are left alone. */
+     account do not carry over. The theme seg is appearance,
+     per-install, and is left alone. */
   var initialControls = [];
   document.querySelectorAll('#app input, #app textarea, #app select, .backdrop input, .backdrop textarea, .backdrop select, .drawer-wrap input, .drawer-wrap textarea, .drawer-wrap select').forEach(function(el){
-    if(el.id === 'glassSlider') return;
     initialControls.push({ el: el, value: el.value, checked: el.checked, index: el.selectedIndex });
   });
   var initialActive = [];
@@ -105,62 +104,10 @@
     });
     document.getElementById('pages').scrollTop = 0;
     loadPageData(id);
-    glideNavLens(false);
   }
 
-  /* Nav lens glide: a real glass element springs from the old nav item
-     to the new one (easeOutBack, ~540ms), and the canvas engine
-     re-renders its refraction on every animation frame, so the warp is
-     live mid-slide like the reference video - not a jump cut. Under
-     prefers-reduced-motion (or outside Liquid mode, where CSS hides
-     the element) the switch is instant via the ::after bubble. */
   var reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   var sbNavEl = document.getElementById('sbNav');
-  var navGlide = document.createElement('span');
-  navGlide.className = 'nav-glide'; navGlide.setAttribute('aria-hidden', 'true');
-  if(sbNavEl) sbNavEl.appendChild(navGlide);
-  var glidePos = null, glideRaf = null;
-  function glideGeom(item){
-    /* the sidebar lens is a FULL-ROW glass bar: exactly the option's
-       own size (full row width and height), not a compact bubble */
-    return { left: item.offsetLeft, top: item.offsetTop, width: item.offsetWidth, height: item.offsetHeight };
-  }
-  function setGlide(g){
-    navGlide.style.left = g.left + 'px';
-    navGlide.style.top = g.top + 'px';
-    navGlide.style.width = g.width + 'px';
-    navGlide.style.height = g.height + 'px';
-    glidePos = { left: g.left, top: g.top, width: g.width, height: g.height };
-  }
-  function glideNavLens(instant){
-    var item = document.querySelector('.nav-item.active');
-    if(!item || !sbNavEl) return;
-    var to = glideGeom(item);
-    if(instant || reduceMotion || !glidePos || document.documentElement.getAttribute('data-glass') !== 'liquid'){
-      if(glideRaf) cancelAnimationFrame(glideRaf);
-      glideRaf = null;
-      setGlide(to);
-      if(window.__lg && window.__lg.renderAll) window.__lg.renderAll();
-      return;
-    }
-    if(Math.abs(to.left - glidePos.left) < 0.5 && Math.abs(to.top - glidePos.top) < 0.5 && Math.abs(to.width - glidePos.width) < 0.5) return;
-    if(glideRaf) cancelAnimationFrame(glideRaf);
-    var from = { left: glidePos.left, top: glidePos.top, width: glidePos.width, height: glidePos.height };
-    var start = null, DUR = 540;
-    function frame(now){
-      if(!start) start = now;
-      var t = Math.min(1, (now - start) / DUR);
-      var c1 = 1.15, c3 = c1 + 1; /* easeOutBack: slight overshoot = spring settle */
-      var e = 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-      setGlide({ left: from.left + (to.left - from.left) * e, top: from.top + (to.top - from.top) * e, width: from.width + (to.width - from.width) * e, height: from.height + (to.height - from.height) * e });
-      if(window.__lg && window.__lg.renderAll) window.__lg.renderAll(); /* live refraction mid-slide */
-      if(t < 1) glideRaf = requestAnimationFrame(frame);
-      else { glideRaf = null; setGlide(to); if(window.__lg && window.__lg.renderAll) window.__lg.renderAll(); }
-    }
-    glideRaf = requestAnimationFrame(frame);
-  }
-  window.addEventListener('resize', function(){ glideNavLens(true); });
-  setTimeout(function(){ glideNavLens(true); }, 650);
   navItems.forEach(function(n){ n.addEventListener('click', function(){ showPage(n.getAttribute('data-page')); }); });
   if(sbNavEl) sbNavEl.addEventListener('keydown', function(e){
     if(e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
@@ -178,7 +125,6 @@
   /* Sidebar collapse */
   document.getElementById('collapseBtn').addEventListener('click', function(){
     document.getElementById('app').classList.toggle('collapsed');
-    setTimeout(function(){ glideNavLens(true); }, 290);
   });
 
   /* Generic prototype feedback */
@@ -212,7 +158,6 @@
     r.addEventListener('click', function(){
       document.querySelectorAll('.rail-item').forEach(function(x){ x.classList.remove('active'); });
       r.classList.add('active');
-      glideRailLens(false);
     });
   });
   document.querySelectorAll('.star').forEach(function(s){
@@ -576,43 +521,12 @@
   var rd = document.getElementById('revokeDismiss');
   if(rd) rd.addEventListener('click', function(){ var c = document.getElementById('revokeCard'); if(c) c.remove(); });
 
-  /* No Save button on this page: theme, glass and the desktop icon
-     apply and persist the moment they change, and nothing else here
-     has a setting to save. */
-
-  /* Appearance: theme (Light / Tokyo Night dark) + glass mode slider.
-     Both persist in localStorage; the <head> bootstrap restores them
-     before first paint, this code keeps the controls in sync and applies
-     changes live (the canvas engine is told via window.__lg). */
+  /* No Save button on this page: theme and the desktop icon apply
+     and persist the moment they change, and nothing else here has a
+     setting to save. Surfaces are always blurry glass. */
   function storePref(k, v){ try{ localStorage.setItem(k, v); }catch(e){} }
-  var GLASS_MAX_AMP = 34;
-  function glassMix(v){
-    v = Math.max(0, Math.min(100, +v||0));
-    if(v <= 0) return {label:tr('settings.glassPercentLiquid', { percent: 100 }), parts:[['Liquid',100]]};
-    if(v < 50){ var b = Math.round(v*2); return {label:tr('settings.glassPercentLiquid', { percent: 100-b }) + ' \u00b7 ' + tr('settings.glassPercentBlurry', { percent: b }), parts:[['Liquid',100-b],['Blurry',b]]}; }
-    if(v === 50) return {label:tr('settings.glassPercentBlurry', { percent: 100 }), parts:[['Blurry',100]]};
-    if(v < 100){ var m = Math.round((v-50)*2); return {label:tr('settings.glassPercentBlurry', { percent: 100-m }) + ' \u00b7 ' + tr('settings.glassPercentMinimal', { percent: m }), parts:[['Blurry',100-m],['Minimal',m]]}; }
-    return {label:tr('settings.glassPercentMinimal', { percent: 100 }), parts:[['Minimal',100]]};
-  }
-  function glassParamsFor(v){
-    v = Math.max(0, Math.min(100, +v||0));
-    if(v <= 50){ var t=v/50; return {amp: GLASS_MAX_AMP*(1-t), blur: 1+15*t, canvas: 1-t, tint: 0.34+0.18*t, solid:0, t:t, seg:0}; }
-    var t2=(v-50)/50; return {amp:0, blur:16*(1-t2), canvas:0, tint:0.52+0.48*t2, solid:t2, t:t2, seg:1};
-  }
-  function glassDescFor(v){
-    if(v===0) return tr('settings.glassDescLiquid');
-    if(v===50) return tr('settings.glassDescBlurry');
-    if(v===100) return tr('settings.glassDescMinimal');
-    return tr('settings.glassDescBlended', { mix: glassMix(v).label });
-  }
   var themeSeg = document.getElementById('themeSeg');
-  function switchFade(){
-    if(reduceMotion) return;
-    document.documentElement.classList.add('lg-switching');
-    setTimeout(function(){ document.documentElement.classList.remove('lg-switching'); }, 1000);
-  }
   function applyTheme(t, save){
-    if(save) switchFade();
     document.documentElement.setAttribute('data-theme', t);
     if(save) storePref('falcon-theme', t);
     if(themeSeg) themeSeg.querySelectorAll('[data-theme-set]').forEach(function(b){
@@ -620,250 +534,18 @@
     });
     var tt = document.getElementById('themeToggle');
     if(tt) tt.querySelector('.ms').textContent = (t === 'dark') ? 'light_mode' : 'dark_mode';
-    /* Crossfade, not snap: the .lg-switching class dips the canvas first
-       (see the CSS rule) and the chrome crossfades over 500 ms. The scene
-       repaint is a ~0.5 s synchronous pass, so it runs only after the
-       crossfade (540 ms in) instead of blocking its paints; the dip holds
-       until ~1 s, then the new wallpaper fades back up. Load-time calls
-       (save=false) repaint now. */
-    if(window.__lg && window.__lg.repaint){
-      if(save) setTimeout(function(){ window.__lg.repaint(); }, 540);
-      else window.__lg.repaint();
-    }
-    // re-apply glass solid bg for new theme if near minimal
-    var cur = parseFloat(document.documentElement.getAttribute('data-glass-value'));
-    if(!isNaN(cur) && cur > 50) applyGlassValue(cur, false);
-  }
-  function applyGlassValue(v, save){
-    v = Math.max(0, Math.min(100, Math.round(+v||0)));
-    var pr = glassParamsFor(v);
-    var mix = glassMix(v);
-    var root = document.documentElement;
-    root.setAttribute('data-glass-value', String(v));
-    root.setAttribute('data-glass', v < 25 ? 'liquid' : v > 75 ? 'minimal' : v <= 50 ? 'liquid' : 'blurry');
-    root.style.setProperty('--glass-blur', pr.blur.toFixed(2)+'px');
-    root.style.setProperty('--glass-canvas-opacity', pr.canvas.toFixed(3));
-    root.style.setProperty('--glass-amp', pr.amp.toFixed(2));
-    root.style.setProperty('--glass-solid', pr.solid.toFixed(3));
-    root.style.setProperty('--lens-milk', (pr.seg === 0 ? pr.t : 1).toFixed(3));
-    if(pr.solid > 0.02){
-      var dark = root.getAttribute('data-theme')==='dark';
-      var bg = dark ? 'rgba(36,40,59,'+(0.25+0.75*pr.solid).toFixed(3)+')' : 'rgba(248,251,255,'+(0.25+0.75*pr.solid).toFixed(3)+')';
-      root.style.setProperty('--glass-solid-bg', bg);
-    } else {
-      root.style.setProperty('--glass-solid-bg', 'transparent');
-    }
-    if(save){ storePref('falcon-glass-value', String(v)); storePref('falcon-glass-mode', v<25?'liquid':v>75?'minimal':'blurry'); }
-    var sl = document.getElementById('glassSlider');
-    if(sl && +sl.value !== v) sl.value = v;
-    var nm = document.getElementById('glassModeName');
-    if(nm) nm.textContent = mix.label;
-    var ds = document.getElementById('glassModeDesc');
-    if(ds) ds.textContent = glassDescFor(v);
-    var gp = document.getElementById('glassParams');
-    if(gp) gp.textContent = tr('settings.glassParams', { refraction: pr.amp.toFixed(1), blur: pr.blur.toFixed(1), canvas: Math.round(pr.canvas*100), tint: Math.round(pr.tint*100), value: v });
-    document.querySelectorAll('.glass-stops span').forEach(function(sp){
-      var stop = +sp.getAttribute('data-stop');
-      sp.classList.toggle('on', (v<25 && stop===0) || (v>=25 && v<=75 && stop===50) || (v>75 && stop===100));
-    });
-    if(window.__lg && window.__lg.setGlassParams) window.__lg.setGlassParams({value:v, amp:pr.amp, canvasOpacity:pr.canvas, blur:pr.blur, tint:pr.tint});
-    positionGlassLens();
-  }
-  /* Glass jumps (mode buttons, track click) interpolate instead of
-     snapping: the value animates to its target over ~260 ms, so blur,
-     tint, canvas opacity and refraction move together. Slider drags
-     stream values directly and cancel a running animation. */
-  var glassAnim = null;
-  function animateGlassValue(to){
-    to = Math.max(0, Math.min(100, Math.round(+to || 0)));
-    var from = +(document.documentElement.getAttribute('data-glass-value') || 0);
-    if(glassAnim) cancelAnimationFrame(glassAnim);
-    glassAnim = null;
-    if(reduceMotion || Math.abs(to - from) < 6){ applyGlassValue(to, true); return; }
-    var start = null, DUR = 260;
-    function frame(now){
-      if(!start) start = now;
-      var t = Math.min(1, (now - start) / DUR);
-      var e = 1 - Math.pow(1 - t, 3);
-      applyGlassValue(Math.round(from + (to - from) * e), false);
-      if(t < 1) glassAnim = requestAnimationFrame(frame);
-      else { glassAnim = null; applyGlassValue(to, true); }
-    }
-    glassAnim = requestAnimationFrame(frame);
-  }
-  function applyGlass(m, save){
-    var v = m === 'blurry' ? 50 : m === 'minimal' ? 100 : 0;
-    if(save) animateGlassValue(v);
-    else applyGlassValue(v, false);
   }
   if(themeSeg) themeSeg.querySelectorAll('[data-theme-set]').forEach(function(b){
     b.addEventListener('click', function(){ applyTheme(b.getAttribute('data-theme-set'), true); });
   });
-  window.__glass = { getValue: function(){ return +(document.documentElement.getAttribute('data-glass-value')||0); }, setValue: function(v){ applyGlassValue(v,true); }, mix: glassMix, params: glassParamsFor };
   var themeToggleBtn = document.getElementById('themeToggle');
   if(themeToggleBtn) themeToggleBtn.addEventListener('click', function(){
     applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark', true);
   });
-  var glassSlider = document.getElementById('glassSlider');
-  if(glassSlider){
-    var glassRaf = null, glassPending = null;
-    /* Drag vs track click: a drag streams values live (the thumb follows
-       the pointer), but a track click must interpolate via the change
-       handler below. The input event fires for both, so track whether the
-       pointer actually moved while down; without that, the input path
-       applies the target at once and the animation never runs. */
-    var sliderDragging = false, sliderDownX = 0;
-    glassSlider.addEventListener('pointerdown', function(e){ sliderDragging = false; sliderDownX = e.clientX; });
-    glassSlider.addEventListener('pointermove', function(e){ if(e.buttons && Math.abs(e.clientX - sliderDownX) > 4) sliderDragging = true; });
-    glassSlider.addEventListener('pointerup', function(){ sliderDragging = false; });
-    glassSlider.addEventListener('pointercancel', function(){ sliderDragging = false; });
-    glassSlider.addEventListener('input', function(){
-      /* rAF-throttled: a fast drag fires dozens of input events, each
-         used to re-render every glass surface. Coalesce to one apply
-         per frame; the value is saved live so a reload keeps it. */
-      if(glassAnim){ cancelAnimationFrame(glassAnim); glassAnim = null; }
-      glassPending = +glassSlider.value;
-      storePref('falcon-glass-value', String(glassPending));
-      if(!sliderDragging) return;
-      if(glassRaf) return;
-      glassRaf = requestAnimationFrame(function(){
-        glassRaf = null;
-        if(glassPending === null) return;
-        applyGlassValue(glassPending, false);
-        glassPending = null;
-      });
-    });
-    glassSlider.addEventListener('change', function(){ animateGlassValue(+glassSlider.value); });
-  }
-  /* The slider thumb is a glass lens: an overlay circle carrying a
-     magnified copy of the track gradient, aligned so the segment of
-     track under the thumb appears enlarged (1.7x) inside the lens. The
-     lens is pointer-events:none - the native input underneath keeps
-     drag, track-click and keyboard behaviour exactly as before. In
-     Blurry mode the lens is frosted (strip hidden by CSS); in Minimal
-     it is hidden and the plain native thumb returns. */
-  var glassLens = document.getElementById('glassLens');
-  var glassLensStrip = document.getElementById('glassLensStrip');
-  var LENS_ZOOM = 2.2, LENS_R = 20;
-  function positionGlassLens(){
-    if(!glassSlider || !glassLens) return;
-    var r = glassSlider.getBoundingClientRect();
-    if(r.width < 20) return; /* settings page hidden: rect is 0, retry on show */
-    var frac = (+glassSlider.value || 0) / 100;
-    var cx = 11 + frac * (r.width - 22); /* native thumb centre: 22px thumb */
-    glassLens.style.left = cx + 'px';
-    if(glassLensStrip){
-      glassLensStrip.style.width = Math.round(r.width * LENS_ZOOM) + 'px';
-      glassLensStrip.style.left = Math.round(LENS_R - cx * LENS_ZOOM) + 'px';
-    }
-  }
-  document.addEventListener('click', function(){ setTimeout(positionGlassLens, 90); }, true);
-  window.addEventListener('resize', positionGlassLens);
   applyTheme(document.documentElement.getAttribute('data-theme') || 'light', false);
-  (function(){ var initV = parseFloat(document.documentElement.getAttribute('data-glass-value')); if(isNaN(initV)){ try{ initV = parseFloat(localStorage.getItem('falcon-glass-value')); }catch(e){} } if(isNaN(initV)) initV = 0; applyGlassValue(initV, false); })();
 
 
-  /* Chat rail: the selected row's glass is a full-row bar (same rule
-     as the sidebar), and in Liquid mode a real element springs
-     between rows instead of the static ::after bubble. */
-  var railEl = document.querySelector('.rail');
-  var railGlide = document.createElement('span');
-  railGlide.className = 'rail-glide'; railGlide.setAttribute('aria-hidden', 'true');
-  if(railEl) railEl.appendChild(railGlide);
-  var railPos = null, railRaf = null;
-  function railGeom(item){ return { left: item.offsetLeft, top: item.offsetTop, width: item.offsetWidth, height: item.offsetHeight }; }
-  function setRailGlide(g){
-    railGlide.style.left = g.left + 'px'; railGlide.style.top = g.top + 'px';
-    railGlide.style.width = g.width + 'px'; railGlide.style.height = g.height + 'px';
-    railGlide.style.opacity = '1';
-    railPos = { left: g.left, top: g.top, width: g.width, height: g.height };
-  }
-  function glideRailLens(instant){
-    var item = document.querySelector('.rail-item.active');
-    if(!item || !railEl) return;
-    var to = railGeom(item);
-    if(instant || reduceMotion || !railPos || document.documentElement.getAttribute('data-glass') !== 'liquid'){
-      if(railRaf) cancelAnimationFrame(railRaf);
-      railRaf = null; setRailGlide(to);
-      if(window.__lg && window.__lg.renderAll) window.__lg.renderAll();
-      return;
-    }
-    if(Math.abs(to.left - railPos.left) < 0.5 && Math.abs(to.top - railPos.top) < 0.5 && Math.abs(to.width - railPos.width) < 0.5) return;
-    if(railRaf) cancelAnimationFrame(railRaf);
-    var from = { left: railPos.left, top: railPos.top, width: railPos.width, height: railPos.height };
-    var start = null, DUR = 540;
-    function frame(now){
-      if(!start) start = now;
-      var t = Math.min(1, (now - start) / DUR);
-      var c1 = 1.15, c3 = c1 + 1;
-      var e = 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-      setRailGlide({ left: from.left + (to.left - from.left) * e, top: from.top + (to.top - from.top) * e, width: from.width + (to.width - from.width) * e, height: from.height + (to.height - from.height) * e });
-      if(window.__lg && window.__lg.renderAll) window.__lg.renderAll();
-      if(t < 1) railRaf = requestAnimationFrame(frame);
-      else { railRaf = null; setRailGlide(to); if(window.__lg && window.__lg.renderAll) window.__lg.renderAll(); }
-    }
-    railRaf = requestAnimationFrame(frame);
-  }
-  window.addEventListener('resize', function(){ glideRailLens(true); });
-  setTimeout(function(){ glideRailLens(true); }, 650);
-
-  /* Segmented controls: one glass lens pill per track glides between
-     segments with the same spring as the sidebar lens,
-     live refraction each frame. Works for every .seg on the page
-     (Theme, Memory Allocation, Expiration, drawer segs). */
-  var segLenses = [];
-  function segGeom(seg, btn){ return { left: btn.offsetLeft, top: btn.offsetTop, width: btn.offsetWidth, height: btn.offsetHeight }; }
-  function positionSegLens(entry, instant){
-    var seg = entry.seg, lens = entry.lens;
-    var btn = seg.querySelector('button.active');
-    if(!btn){ lens.style.opacity = '0'; entry.pos = null; return; }
-    if(seg.offsetWidth < 20){ return; } /* hidden page: retry on next click */
-    var to = segGeom(seg, btn);
-    lens.style.opacity = '1';
-    if(instant || reduceMotion || !entry.pos || document.documentElement.getAttribute('data-glass') !== 'liquid'){
-      if(entry.raf) cancelAnimationFrame(entry.raf);
-      entry.raf = null;
-      lens.style.left = to.left + 'px'; lens.style.top = to.top + 'px';
-      lens.style.width = to.width + 'px'; lens.style.height = to.height + 'px';
-      entry.pos = { left: to.left, top: to.top, width: to.width, height: to.height };
-      if(window.__lg && window.__lg.renderAll) window.__lg.renderAll();
-      return;
-    }
-    if(Math.abs(to.left - entry.pos.left) < 0.5 && Math.abs(to.width - entry.pos.width) < 0.5) return;
-    if(entry.raf) cancelAnimationFrame(entry.raf);
-    var from = { left: entry.pos.left, top: entry.pos.top, width: entry.pos.width, height: entry.pos.height };
-    var start = null, DUR = 540;
-    function frame(now){
-      if(!start) start = now;
-      var t = Math.min(1, (now - start) / DUR);
-      var c1 = 1.15, c3 = c1 + 1;
-      var e = 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
-      var g = { left: from.left + (to.left - from.left) * e, top: from.top + (to.top - from.top) * e, width: from.width + (to.width - from.width) * e, height: from.height + (to.height - from.height) * e };
-      lens.style.left = g.left + 'px'; lens.style.top = g.top + 'px';
-      lens.style.width = g.width + 'px'; lens.style.height = g.height + 'px';
-      entry.pos = { left: g.left, top: g.top, width: g.width, height: g.height };
-      if(window.__lg && window.__lg.renderAll) window.__lg.renderAll();
-      if(t < 1) entry.raf = requestAnimationFrame(frame);
-      else { entry.raf = null; lens.style.left = to.left + 'px'; lens.style.top = to.top + 'px'; lens.style.width = to.width + 'px'; lens.style.height = to.height + 'px'; entry.pos = { left: to.left, top: to.top, width: to.width, height: to.height }; if(window.__lg && window.__lg.renderAll) window.__lg.renderAll(); }
-    }
-    entry.raf = requestAnimationFrame(frame);
-  }
-  function positionAllSegLenses(instant){ segLenses.forEach(function(en){ positionSegLens(en, instant); }); }
-  document.querySelectorAll('.seg').forEach(function(seg){
-    var lens = document.createElement('span');
-    lens.className = 'seg-lens'; lens.setAttribute('aria-hidden', 'true');
-    seg.appendChild(lens);
-    var entry = { seg: seg, lens: lens, pos: null, raf: null };
-    segLenses.push(entry);
-    seg.querySelectorAll('button').forEach(function(b){
-      b.addEventListener('click', function(){ setTimeout(function(){ positionSegLens(entry, false); }, 0); });
-    });
-  });
-  window.addEventListener('resize', function(){ positionAllSegLenses(true); });
-  document.addEventListener('click', function(){ setTimeout(function(){ positionAllSegLenses(true); }, 90); }, true);
-  setTimeout(function(){ positionAllSegLenses(true); }, 650);
-
-  /* Glass dropdowns: custom trigger plus menu. The native <select>
+  /* Dropdowns: custom trigger plus menu. The native <select>
      stays hidden inside and is kept in sync, so any code reading
      its value keeps working. The menu is portalled to <body> while
      open so no card's overflow can clip it. */
@@ -898,7 +580,6 @@
       trigger.setAttribute('aria-expanded', 'true');
       wrap.classList.add('open');
       openGlassMenu = { wrap: wrap, trigger: trigger, menu: menu };
-      if(window.__lg && window.__lg.renderAll) window.__lg.renderAll();
     });
     menu.querySelectorAll('.glass-option').forEach(function(opt){
       opt.addEventListener('click', function(){
@@ -1053,18 +734,12 @@
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
     if(window.FalconI18n) window.FalconI18n.setLocale(loc);
-    /* Direction flip moves every lens: reposition instantly. */
-    glideNavLens(true);
-    if(typeof glideRailLens === 'function') glideRailLens(true);
-    positionAllSegLenses(true);
     updateConvCounts();
     if(typeof refreshDynamicLabels === 'function') refreshDynamicLabels();
     if(typeof convData !== 'undefined' && convData && convData.length) renderConversations();
     if(typeof updateSidebarStatus === 'function') updateSidebarStatus();
     if(typeof updateModelPill === 'function') updateModelPill();
     if(typeof renderRailConversations === 'function') renderRailConversations();
-    var cur = parseFloat(document.documentElement.getAttribute('data-glass-value'));
-    if(!isNaN(cur)) applyGlassValue(cur, false);
   }
   function applySettingsToUI(){
     setGlassSelect('contextSelect', contextLabel(settings.contextTokens));
@@ -1075,7 +750,6 @@
     });
     var lbl = document.getElementById('memoryPresetLabel');
     if(lbl) lbl.textContent = MEMORY_PRESETS[settings.memoryPreset] ? tr(MEMORY_PRESETS[settings.memoryPreset]) : '';
-    positionAllSegLenses(true);
   }
   function loadAccountSettings(){
     var ctx = parseInt(readPref('contextTokens') || '', 10);
@@ -2301,12 +1975,10 @@
         b.addEventListener('click', function(){
           document.querySelectorAll('.rail-item').forEach(function(x){ x.classList.remove('active'); });
           b.classList.add('active');
-          glideRailLens(false);
-          reopenConversation(c.id, c.title || c.name || '');
+              reopenConversation(c.id, c.title || c.name || '');
         });
         list.appendChild(b);
       });
-      glideRailLens(true);
     }).catch(function(err){
       if(ep !== accountEpoch) return;
       list.innerHTML = '';
@@ -2343,115 +2015,6 @@
   updateSidebarStatus();
   updateModelPill();
   renderRailConversations();
-
-  /* Liquid glass: dynamic specular light follows the pointer per surface.
-     Cheap: one rAF-throttled listener, only writes CSS variables. */
-  var glassSel = '.glass,.glass-sm,.sidebar,.topbar,.rail,.modal-card,.drawer,.toast,.gd-pill,.btn,.input,.icon-btn,.pill-model,.model-pill,.send-btn,.nav-glide,.rail-glide,.seg,.seg-lens,.glass-select-trigger,.glass-menu,.glass-input,.glass-pill-btn,.composer';
-  var lightQueued = false, lastEvt = null;
-  document.addEventListener('pointermove', function(e){
-    lastEvt = e;
-    if(lightQueued) return;
-    lightQueued = true;
-    requestAnimationFrame(function(){
-      lightQueued = false;
-      if(!lastEvt) return;
-      var t = lastEvt.target;
-      var el = (t && t.closest) ? t.closest(glassSel) : null;
-      if(el){
-        var r = el.getBoundingClientRect();
-        el.style.setProperty('--mx', (lastEvt.clientX - r.left) + 'px');
-        el.style.setProperty('--my', (lastEvt.clientY - r.top) + 'px');
-      }
-    });
-  }, { passive: true });
-
-  /* Liquid glass demo: drag the lens pill over the striped pattern */
-  var stage = document.getElementById('gdStage');
-  var pill = document.getElementById('gdPill');
-  if(stage && pill){
-    var clonePattern = pill.querySelector('.gd-clone .gd-pattern');
-    /* The clone pattern must be exactly stage-sized: it is the striped
-       pattern as seen through the pill, positioned by the drag offset. A
-       fixed 900px width overflows the viewport on narrow screens. */
-    function sizeClonePattern(){
-      if(!clonePattern || !stage.clientWidth) return;
-      clonePattern.style.width = stage.clientWidth + 'px';
-      clonePattern.style.height = stage.clientHeight + 'px';
-    }
-    sizeClonePattern();
-    window.addEventListener('resize', sizeClonePattern);
-    /* Circular lens bubbles: each bubble clones the landscape stage-sized
-       and scales it 1.55x about the bubble centre, so the scene inside
-       the circle is visibly magnified like the mockup's Home bubbles. */
-    var bStage = document.getElementById('bubbleStage');
-    function sizeBubbleClones(){
-      if(!bStage || !bStage.clientWidth) return;
-      bStage.querySelectorAll('.lens-bubble').forEach(function(b){
-        var inner = b.querySelector('.lb-clone .lscape');
-        if(!inner) return;
-        var bl = b.offsetLeft, bt = b.offsetTop;
-        inner.style.width = bStage.clientWidth + 'px';
-        inner.style.height = bStage.clientHeight + 'px';
-        inner.style.left = (-bl) + 'px';
-        inner.style.top = (-bt) + 'px';
-        inner.style.transformOrigin = (bl + b.offsetWidth / 2) + 'px ' + (bt + b.offsetHeight / 2) + 'px';
-        inner.style.transform = 'scale(1.55)';
-      });
-    }
-    sizeBubbleClones();
-    window.addEventListener('resize', sizeBubbleClones);
-    document.addEventListener('click', function(){ setTimeout(sizeBubbleClones, 90); }, true);
-    setTimeout(sizeBubbleClones, 400);
-    document.addEventListener('click', function(){ setTimeout(sizeClonePattern, 90); }, true);
-    var drag = null, pillX = 26, pillY = 38, dragRaf = null, dragEvt = null;
-    pill.addEventListener('pointerdown', function(e){
-      var pr = pill.getBoundingClientRect();
-      var sr = stage.getBoundingClientRect();
-      drag = { dx: e.clientX - pr.left, dy: e.clientY - pr.top,
-               minX: 6, minY: 6,
-               maxX: sr.width - pr.width - 6, maxY: sr.height - pr.height - 6 };
-      pill.classList.add('dragging');
-      pill.setPointerCapture(e.pointerId);
-      e.preventDefault();
-    });
-    /* Drag is rAF-throttled and moves the pill with transform, not
-       left/top: no layout per pointermove. The SVG filter is off while
-       dragging (see .gd-pill.dragging .gd-clone), back on release. */
-    function movePill(){
-      dragRaf = null;
-      if(!drag || !dragEvt) return;
-      var e = dragEvt;
-      var sr = stage.getBoundingClientRect();
-      var x = Math.max(drag.minX, Math.min(drag.maxX, e.clientX - sr.left - drag.dx));
-      var y = Math.max(drag.minY, Math.min(drag.maxY, e.clientY - sr.top - drag.dy));
-      pillX = x; pillY = y;
-      pill.style.transform = 'translate(' + (x - 26) + 'px,' + (y - 38) + 'px)';
-      if(clonePattern) clonePattern.style.transform = 'translate(' + (-x) + 'px,' + (-y) + 'px)';
-    }
-    pill.addEventListener('pointermove', function(e){
-      if(!drag) return;
-      dragEvt = e;
-      if(dragRaf) return;
-      dragRaf = requestAnimationFrame(movePill);
-    });
-    function endDrag(){
-      var wasDragging = !!drag;
-      drag = null; pill.classList.remove('dragging');
-      /* smooth settle: a small spring scale as the lens lands; the
-         keyframes keep the drag offset so the pill does not jump back
-         to its base position while settling */
-      if(wasDragging && !reduceMotion && pill.animate){
-        var tx = (pillX - 26) + 'px', ty = (pillY - 38) + 'px';
-        pill.animate([
-          { transform: 'translate(' + tx + ',' + ty + ') scale(1.045)' },
-          { transform: 'translate(' + tx + ',' + ty + ') scale(0.995)' },
-          { transform: 'translate(' + tx + ',' + ty + ') scale(1)' }
-        ], { duration: 380, easing: 'cubic-bezier(.34,1.4,.64,1)' });
-      }
-    }
-    pill.addEventListener('pointerup', endDrag);
-    pill.addEventListener('pointercancel', endDrag);
-  }
 
   /* Models page: rendered from FalconData, empty until the data loads.
      Cards are built after load, so their buttons are wired here directly
@@ -3313,10 +2876,6 @@
       railList.innerHTML = '<div class="meta" id="railEmptyState" style="padding:10px 4px" data-i18n="chat.noConversationsYet"></div>';
       document.getElementById('railEmptyState').textContent = tr('chat.noConversationsYet');
     }
-    railPos = null;
-    if(railRaf) cancelAnimationFrame(railRaf);
-    railRaf = null;
-    railGlide.style.opacity = '0';
     if(chatScroll) chatScroll.scrollTop = 0;
     var pill = document.getElementById('modelPill');
     if(pill) pill.innerHTML = '<bdi>' + esc(tr('chat.noModelLoaded')) + '</bdi>';
@@ -3398,7 +2957,6 @@
     if(document.activeElement && document.activeElement.blur) document.activeElement.blur();
     /* Land on a clean New Chat page for whoever signs in next */
     showPage('chat');
-    positionAllSegLenses(true);
   }
   window.FalconClearAccountState = clearAccountState;
 })();

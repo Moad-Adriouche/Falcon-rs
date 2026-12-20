@@ -1,8 +1,7 @@
 /* FALCON v0.0.6 additions: password vault page, mission runtime
    strip, memory budget bar, chat delegation card and mission
    picker. Everything here builds on the variables and glass
-   surfaces in index.html, so Light, Tokyo Night Dark and the
-   Liquid, Blurry and Minimal glass modes all keep working. */
+   surfaces in app.css, so Light and Tokyo Night Dark both work. */
 
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 
@@ -70,20 +69,18 @@ html[data-theme="dark"] .budget-bar{background:#1f2335}
 .budget-legend .sw.s4{background:#5fb6e4}.budget-legend .sw.rest{background:rgba(113,131,153,0.35)}
 
 /* ---------- chat: mission picker + delegation card ---------- */
-.mission-picker{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 8px 0 12px;border-radius:999px;border:1px solid rgba(255,255,255,.68);background:linear-gradient(160deg,rgba(255,255,255,.42),rgba(255,255,255,.14) 55%,rgba(255,255,255,.28));backdrop-filter:blur(var(--glass-blur,1px)) saturate(165%);-webkit-backdrop-filter:blur(var(--glass-blur,1px)) saturate(165%);box-shadow:inset 0 1.5px 0 rgba(255,255,255,.95),inset 0 -5px 9px -5px rgba(28,64,104,.35),0 3px 8px -2px rgba(28,43,58,.18);font-size:12.5px;font-weight:600;color:var(--text)}
+.mission-picker{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 8px 0 12px;border-radius:999px;border:1px solid rgba(255,255,255,.68);background:linear-gradient(160deg,rgba(255,255,255,.42),rgba(255,255,255,.14) 55%,rgba(255,255,255,.28));backdrop-filter:blur(12px) saturate(1.12);-webkit-backdrop-filter:blur(12px) saturate(1.12);box-shadow:inset 0 1.5px 0 rgba(255,255,255,.95),inset 0 -5px 9px -5px rgba(28,64,104,.35),0 3px 8px -2px rgba(28,43,58,.18);font-size:12.5px;font-weight:600;color:var(--text)}
 .mission-picker .ms{font-size:17px;color:var(--muted)}
 .mission-picker select{border:none;outline:none;background:transparent;font:inherit;color:inherit;max-width:170px;cursor:pointer}
 .mission-picker:focus-within{box-shadow:0 0 0 2px rgba(131,181,235,0.35),inset 0 1.5px 0 rgba(255,255,255,.95)}
 html[data-theme="dark"] .mission-picker{background:linear-gradient(160deg,rgba(65,72,104,.62),rgba(36,40,59,.32) 55%,rgba(65,72,104,.5));border-color:rgba(192,202,245,.42);color:#c0caf5;box-shadow:inset 0 1.5px 0 rgba(192,202,245,.55),inset 0 -5px 9px -5px rgba(0,0,0,.55),0 3px 8px -2px rgba(0,0,0,.45)}
 html[data-theme="dark"] .mission-picker select option{background:#24283b;color:#eef0ff}
-html[data-glass="minimal"] .mission-picker{background:var(--surface);backdrop-filter:none;-webkit-backdrop-filter:none}
 .delegate-toggle{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:var(--muted);cursor:pointer;padding:6px 4px;min-height:36px}
 .delegate-toggle input{width:16px;height:16px;accent-color:var(--deep);cursor:pointer}
 .delegate-toggle:has(input:checked){color:var(--text)}
 
 .delegation-card{margin-top:12px;padding:12px 14px;border-radius:8px;border:1px solid var(--line);background:var(--glass);box-shadow:inset 0 1px 0 rgba(255,255,255,.7)}
 html[data-theme="dark"] .delegation-card{box-shadow:inset 0 1px 0 rgba(192,202,245,.18)}
-html[data-glass="minimal"] .delegation-card{background:var(--surface)}
 .delegation-card .dc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .delegation-card .dc-head .ms{color:var(--deep);font-size:18px}
 .delegation-card .dc-title{font-weight:600;font-size:12.5px}

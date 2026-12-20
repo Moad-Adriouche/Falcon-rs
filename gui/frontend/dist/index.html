@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" dir="ltr" data-theme="light" data-glass="liquid">
+<html lang="en" dir="ltr" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,6 +7,7 @@
 <script src="boot.js"></script>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="accounts.css">
+<link rel="stylesheet" href="setup.css">
 <title>FALCON</title>
 <link rel="stylesheet" href="terminal.css">
 <link rel="stylesheet" href="vault.css">
@@ -17,22 +18,10 @@
   <script src="i18n.js"></script>
   <script src="falcon-data.js"></script>
   <script src="terminal.js"></script>
+  <script src="setup.js"></script>
   <script src="accounts.js"></script>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
-  <defs>
-    <!-- Liquid glass edge-lens: displacement map is a rounded-rect lens profile,
-         neutral (128,128) in the centre so the middle stays clear, ramping to
-         full deflection at the rim so the backdrop bends/magnifies at edges.
-         Used ONLY by the draggable lens pill (.gd-clone); the large glass
-         surfaces refract via the canvas pass in the script below, not via
-         this filter. No scale-0 fallback is referenced by any element. -->
-    <filter id="liquid-glass-lg" x="-12%" y="-12%" width="124%" height="124%" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB">
-      <feImage href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAACfUlEQVR42u3dwYrCMBSG0XuTPriP7kIqSQwKUhXTcxDpDMzG6Td/uprMvGRERpT+/f6q/cXw3l5Mvzn9wfZieGV/kc3r9mU034n9vb3gC4aPffiNTH9xZXZ3vXGbPbnfXt5m+XBrbW4czkwAnDyA4kPAAoAFAAsAFgAEAAIAAcCyAVQfAhYABACOQGABwAKABQALABYALAAIAByBwAKAAEAA4BkALAAIAByBwAKAAMARCCwAWACwAGABwAKABQABgCMQWAAQAAgABAACAAGAAOCoAPyneCwACAAcgcACgAUAAYAAQADgIRgsACzD338sAAgABACeAcACgAUAAYAjEFgAEAAIAAQAAgABgABAACAAEAAIAAQAAgABgABAACAAEAAIAAQAAgABgABAACAAEAAIAAQAAgABgABAACAAEAAIAAQAAgABgABAACAAEAAIAAGAAEAAIAAQAAgABAACAAGAAEAAIAAQAAgABAACAAGAAEAAIAAQAAgABAACAAGAAEAAIAAQAAgABAACAAGAAEAAIAAQAAgABAACAAGAAEAAIAAQAAgABAACAAGAAEAAIAAEAAIAAYAAQAAgABAACAAEAAIAAYAAQAAgABAACAAEAAIAAYAAQAAgABAACAAEAAKAX9oifQhYABAAOAKBBQALAAIAAYBnALAAsFgANgALAAIAAYAAwEMwWACwACAAcAQCCwACAAGAAEAAIAAQAPxVANWHgAUAAYAjEFgAsABgAcACgAUACwACAEcgsAAgAHAEAgsAAgABgGcAsAAgAHAEAgsAFgAsAFgAsABgAUAA4AgEFgAEAAIAAcCHAvCf4rEAYAHAAoAFAAHA+q6ZxwV62lUbugAAAABJRU5ErkJggg==" x="0" y="0" width="1" height="1" preserveAspectRatio="none" result="lensmap"/>
-      <feDisplacementMap in="SourceGraphic" in2="lensmap" scale="160" xChannelSelector="R" yChannelSelector="G"/>
-    </filter>
-  </defs>
-</svg>
-<div class="ambient"><div class="dots"></div><div class="wordmark">FALCON</div><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div><div class="blob b5"></div><div class="blob b6"></div></div>
+<div class="ambient"><div class="dots"></div><div class="wordmark">FALCON</div></div>
+<div id="falcon-setup-root"></div>
 <div id="falcon-auth-root"></div>
 <div class="app" id="app">
   <aside class="sidebar">
@@ -94,31 +83,7 @@
           <div class="row">
             <span class="model-pill" id="modelPill"><bdi data-i18n="chat.noModelLoaded">No model loaded</bdi></span>
           </div>
-<div class="glass-demo">
-<!-- Glass verification stage: the refraction strip and lens bubbles below
-     are test scaffolding, not part of the Stitch design, so they stay
-     hidden on main pages. Add ?demo=glass to the URL to show them again. -->
-            <div class="glass-demo-stage" id="glassDemoStage">
-            <div class="row" style="margin-bottom:8px"><span class="ms sm" style="color:var(--deep)">lens_blur</span><b data-i18n="demo.liquidGlass">Liquid Glass</b><span class="meta" data-i18n="demo.dragHint">Drag the lens over the pattern - the stripes bend and magnify at its rim, the centre stays clear.</span></div>
-            <div class="gd-stage" id="gdStage">
-              <div class="gd-pattern"><div class="diag-stripe s1"></div><div class="diag-stripe s2"></div><div class="gd-words"><span data-i18n="demo.refraction">REFRACTION</span><span data-i18n="demo.liquidGlassCaps">LIQUID GLASS</span><span data-i18n="demo.lensing">LENSING</span></div></div>
-              <div class="gd-pill" id="gdPill" role="button" data-i18n-attr="aria-label:demo.lensLabel" aria-label="Draggable liquid glass lens"><div class="gd-clone" aria-hidden="true"><div class="gd-pattern"><div class="diag-stripe s1"></div><div class="diag-stripe s2"></div><div class="gd-words"><span data-i18n="demo.refraction">REFRACTION</span><span data-i18n="demo.liquidGlassCaps">LIQUID GLASS</span><span data-i18n="demo.lensing">LENSING</span></div></div></div><span class="gd-pill-label"><span class="ms">open_with</span> <span data-i18n="demo.liquidGlass">Liquid Glass</span></span></div>
-            </div>
-            <div class="row" style="margin-top:8px;gap:10px">
-              <span class="mono" id="lgStats" style="font-size:11.5px;color:var(--deep)" data-i18n="demo.measuring">Refraction pixel test: measuring…</span>
-              <button class="btn sm" id="lgToggleBtn" type="button" data-i18n="demo.refractionOn">Refraction: on</button>
-              <button class="btn sm" id="lgMeasureBtn" type="button" data-i18n="demo.rerun">Re-run pixel test</button>
-            </div>
-            <div class="bubble-stage" id="bubbleStage" data-i18n-attr="aria-label:demo.bubblesLabel" aria-label="Circular lens bubbles: Liquid versus Blurry finish">
-              <div class="lscape" aria-hidden="true"></div>
-              <div class="lens-bubble lb-left"><span class="lb-clone" aria-hidden="true"><span class="lscape"></span></span><span class="lb-shine" aria-hidden="true"></span><span class="lb-face"><span class="ms">home</span><b data-i18n="demo.home">Home</b></span></div>
-              <div class="lens-bubble lb-right"><span class="lb-clone" aria-hidden="true"><span class="lscape"></span></span><span class="lb-milk" aria-hidden="true"></span><span class="lb-shine" aria-hidden="true"></span><span class="lb-face"><span class="ms">home</span><b data-i18n="demo.home">Home</b></span></div>
-              <span class="lb-cap c-left" data-i18n="demo.liquidClear">LIQUID · CLEAR LENS</span><span class="lb-cap c-right" data-i18n="demo.blurryMilky">BLURRY · MILKY LENS</span>
-            </div>
-            <div class="meta" style="margin-top:6px" data-i18n="demo.bubbleNote">Circular lenses magnify the landscape inside the circle - hills and river grow 1.55× under the glass. Same lens, two finishes: clear at 100% Liquid, milky at 100% Blurry on the Settings glass slider.</div>
-            </div>
-            <script src="glass-demo.js"></script>
-          <div class="hero">
+<div class="hero">
             <div class="eyebrow" data-i18n="chat.heroEyebrow">Local Runtime Isolation</div>
             <h1 data-i18n="chat.heroTitle">Falcon Local AI</h1>
             <p class="sub" data-i18n="chat.heroSub">High-performance local inference, secure memory buffers, and private agent execution.</p>
@@ -131,7 +96,6 @@
             <button class="chip suggest" style="height:28px;padding:0 12px;cursor:pointer" data-i18n="chat.suggestAudit">Audit system security</button>
             <button class="chip suggest" style="height:28px;padding:0 12px;cursor:pointer" data-i18n="chat.suggestBenchmark">Execute benchmark run</button>
           </div>
-                    </div>
         </div>
       </div>
       <div class="composer-wrap">
@@ -506,21 +470,12 @@
     <div class="row mt"><span style="min-width:170px"><b data-i18n="settings.language">Language</b></span>
       <div class="seg" role="group" id="languageSeg" data-i18n-attr="aria-label:settings.language" aria-label="Language"><button type="button" data-lang-set="en"><span data-i18n="settings.langEn">English</span></button><button type="button" data-lang-set="ar"><span data-i18n="settings.langAr">Arabic</span></button><button type="button" data-lang-set="fr"><span data-i18n="settings.langFr">French</span></button></div>
     </div>
-    <div class="mt2">
-      <div class="row" style="justify-content:space-between">
-        <div><b data-i18n="settings.glass">Glass</b><div class="meta" data-i18n="settings.glassNote">How window surfaces render - slide to trade the liquid look for speed</div></div>
-        <span class="chip blue" id="glassModeName">100% Liquid Glass</span>
-      </div>
-      <div class="glass-slider-wrap">
-        <input type="range" class="glass-slider" id="glassSlider" min="0" max="100" step="1" value="0" data-i18n-attr="aria-label:settings.glassSliderLabel" aria-label="Glass amount: continuous slider from Liquid Glass to Blurry Glass to Minimal">
-        <span class="glass-lens" id="glassLens" aria-hidden="true"><span class="glass-lens-strip" id="glassLensStrip"></span></span>
-      </div>
-      <div class="glass-stops" aria-hidden="true"><span data-stop="0" class="on" data-i18n="settings.glassLiquid">Liquid Glass</span><span data-stop="50" data-i18n="settings.glassBlurry">Blurry Glass</span><span data-stop="100" data-i18n="settings.glassMinimal">Minimal</span></div>
-      <p class="sub" id="glassModeDesc" style="margin-top:8px" data-i18n="settings.glassDescLiquid">Full liquid glass: surface rims refract and bend the wallpaper behind them.</p>
-      <p class="mono" id="glassParams" style="margin-top:6px;font-size:11.5px;color:var(--deep)">Refraction 22.0px · Blur 1.0px · Canvas 100% · Tint 34%</p>
-    </div>
     <p class="sub" id="languageNote" style="margin-top:8px" data-i18n="settings.languageNote">Saved for this account. Arabic switches the interface to right-to-left.</p>
     <div class="row mt" style="justify-content:space-between"><div><b data-i18n="settings.startServer">Start Local API Server in Background</b><div class="meta" data-i18n="settings.startServerNote">Serve the local API as soon as Falcon launches</div></div><span class="chip green" data-i18n="common.on">On</span></div>
+  </div>
+
+  <div class="glass-sm card mt" id="setupCard">
+    <div class="top"><div class="icobox"><span class="ms">explore</span></div><div style="flex:1"><h3 data-i18n="setup.settingsTitle">First-run setup (Astrolabe)</h3><p class="sub" data-i18n="setup.settingsSub">Run the Astrolabe setup again: language, hardware check, engine and a first model.</p></div><button class="btn" id="setupReopenBtn" type="button"><span class="ms">restart_alt</span> <span data-i18n="setup.settingsOpen">Run setup again</span></button></div>
   </div>
 
   <div class="glass-sm card mt" id="desktopIconCard">
@@ -819,7 +774,6 @@
 <div class="sr-only" id="toastAlert" role="alert" aria-live="assertive"></div>
 <script src="icons.js"></script>
 <script src="app.js"></script>
-<script src="glass.js"></script>
 <script src="desktop-icon.js"></script>
 <script src="vault.js"></script>
 </body>

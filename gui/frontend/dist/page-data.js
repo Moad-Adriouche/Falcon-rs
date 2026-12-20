@@ -1048,6 +1048,21 @@
     var line = $("pullProgressLine"), bar = $("pullProgressBar");
     if(bar) bar.hidden = false;
     var fill = bar ? bar.querySelector("i") : null;
+    // Name the phase the backend is in, so a slow first
+    // connection does not read as a stuck download at 0 bytes.
+    var phase = msg.status || msg.state;
+    if(phase === "queued" || phase === "checkingDisk"){
+      if(line) line.textContent = tr("download.contacting");
+      return;
+    }
+    if(phase === "verifying"){
+      if(line) line.textContent = tr("download.verifying");
+      return;
+    }
+    if(phase === "registering"){
+      if(line) line.textContent = tr("download.registering");
+      return;
+    }
     if(downloaded != null && total){
       var percent = Math.max(0, Math.min(100, Math.round(downloaded / total * 100)));
       if(fill) fill.style.width = percent + "%";
@@ -1088,7 +1103,6 @@
       var icon = toggle.querySelector(".ms");
       if(icon) icon.textContent = resolved === "dark" ? "light_mode" : "dark_mode";
     }
-    if(window.__lg && window.__lg.repaint) window.__lg.repaint();
   }
   function markSystemThemeActive(){
     var seg = $("themeSeg");

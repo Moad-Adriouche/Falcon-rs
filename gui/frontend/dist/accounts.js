@@ -97,11 +97,22 @@
     root.classList.add("open");
   }
 
-  function unlockApp() {
+  function unlockNow() {
     document.documentElement.removeAttribute("data-auth");
     root.classList.remove("open");
     updateSidebar();
     if (window.FalconRefresh) window.FalconRefresh();
+  }
+
+  // Entering the workspace first gives the integrated Astrolabe
+  // setup its turn: engine choice, setup flag, and the optional
+  // first model download run signed in, then setup unlocks.
+  function unlockApp() {
+    if (window.FalconSetup && window.FalconSetup.beforeUnlock()) {
+      root.classList.remove("open");
+      return;
+    }
+    unlockNow();
   }
 
   // Drop every frontend cache that holds per-account content (chat,
@@ -565,6 +576,9 @@
   if (window.FalconI18n) {
     window.FalconI18n.onChange(function () {
       updateSidebar();
+      // The setup wizard owns the screen on first launch; never
+      // paint the auth form behind it on a language change.
+      if (window.FalconSetup && window.FalconSetup.isOpen()) return;
       if (!root.classList.contains("open") || state.current) return;
       var saved = {};
       var fields = root.querySelectorAll("input[id]");
@@ -577,9 +591,32 @@
     });
   }
 
+  // Hooks for the integrated setup wizard (setup.js).
+  window.FalconAuth = {
+    showForm: function (tab) {
+      state.tab = tab === "create" ? "create" : "signin";
+      lockApp();
+      renderForm();
+    },
+    unlockNow: unlockNow,
+  };
+
+  function start() {
+    // First launch: Astrolabe setup owns the screen until it
+    // hands over to the account form. Existing users (account or
+    // setup flag present) go straight to sign-in.
+    if (window.FalconSetup && window.FalconSetup.gate) {
+      window.FalconSetup.gate.then(function (wizardShown) {
+        if (!wizardShown) renderForm();
+      });
+    } else {
+      renderForm();
+    }
+  }
+
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", renderForm);
+    document.addEventListener("DOMContentLoaded", start);
   } else {
-    renderForm();
+    start();
   }
 })();

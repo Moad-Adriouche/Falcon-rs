@@ -1,0 +1,65 @@
+/* Astrolabe integrated: first-run wizard inside FALCON.
+   Same blurry minimal frost as the rest of the GUI: near-opaque
+   card, blur 18px, one accent, no liquid glass. */
+#falcon-setup-root{position:fixed;inset:0;z-index:210;display:none;overflow-y:auto}
+#falcon-setup-root.open{display:block}
+.fs-wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 20px 28px}
+.fs-card{width:100%;max-width:640px;border-radius:26px;padding:30px 32px 24px;background:rgba(255,255,255,0.90);border:1px solid rgba(255,255,255,0.6);box-shadow:0 24px 54px -12px rgba(18,49,79,0.35),inset 0 2px 0 rgba(255,255,255,0.9);backdrop-filter:blur(18px) saturate(1.12);-webkit-backdrop-filter:blur(18px) saturate(1.12);color:#0d1b31}
+.fs-head{display:flex;align-items:center;gap:14px;margin-bottom:6px}
+.fs-tile{width:52px;height:52px;flex:0 0 52px;border-radius:15px;display:flex;align-items:center;justify-content:center;background:linear-gradient(160deg,#1b2a44,#0d1b31);border:1px solid rgba(13,27,49,0.35)}
+.fs-tile img{width:38px;height:38px;object-fit:contain}
+.fs-brand b{display:block;font-size:16px;letter-spacing:0.02em}
+.fs-brand span{font-size:12px;color:#5b6b80}
+.fs-step-count{margin-inline-start:auto;font-size:12px;font-weight:600;color:#5b6b80;white-space:nowrap}
+.fs-progress{height:5px;border-radius:3px;background:rgba(13,27,49,0.12);margin:14px 0 20px;overflow:hidden}
+.fs-progress i{display:block;height:100%;border-radius:3px;background:#2bb3d6;transition:width .25s ease}
+.fs-card h2{font-size:23px;margin:0;letter-spacing:-0.01em}
+.fs-body{color:#5b6b80;font-size:13.5px;line-height:1.55;margin:8px 0 18px}
+.fs-choices{display:flex;flex-direction:column;gap:9px}
+.fs-choice{display:flex;gap:12px;align-items:flex-start;border:1px solid rgba(13,27,49,0.14);background:rgba(255,255,255,0.6);border-radius:14px;padding:12px 14px;cursor:pointer;font-size:14px}
+.fs-choice:hover{border-color:#3fd8f2}
+.fs-choice.selected{border-color:#3fd8f2;background:rgba(63,216,242,0.12);box-shadow:0 0 0 1px #3fd8f2}
+.fs-choice input{margin-top:3px;accent-color:#2bb3d6}
+.fs-choice b{display:block;font-size:14px}
+.fs-choice .fs-desc{display:block;font-size:12.5px;color:#5b6b80;line-height:1.45;margin-top:2px}
+.fs-badge{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#8a6d1a;background:rgba(251,191,36,0.22);border-radius:999px;padding:2px 8px;margin-inline-start:8px;vertical-align:2px}
+.fs-note{font-size:12.5px;color:#5b6b80;line-height:1.55;margin-top:14px}
+.fs-error{font-size:13px;color:#e0524a;line-height:1.5;margin-top:12px}
+.fs-error:empty{display:none}
+.fs-scan{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.fs-cell{border:1px solid rgba(13,27,49,0.12);background:rgba(255,255,255,0.55);border-radius:14px;padding:12px 14px}
+.fs-cell .fs-label{font-size:11px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;color:#5b6b80}
+.fs-cell .fs-value{font-size:14px;font-weight:600;margin-top:4px;overflow-wrap:anywhere}
+.fs-cell .fs-sub{font-size:12px;color:#5b6b80;margin-top:2px}
+.fs-tier{font-size:14px;margin:0 0 12px}
+.fs-privacy{margin:0;padding-inline-start:20px;display:flex;flex-direction:column;gap:10px;font-size:14px;line-height:1.5}
+.fs-consent{display:flex;gap:10px;align-items:flex-start;font-size:13px;line-height:1.5;margin-top:14px;cursor:pointer}
+.fs-consent input{margin-top:2px;accent-color:#2bb3d6}
+.fs-pull-bar{height:8px;border-radius:4px;background:rgba(13,27,49,0.12);overflow:hidden;margin:14px 0 8px}
+.fs-pull-bar i{display:block;height:100%;background:#2bb3d6;transition:width .3s ease}
+.fs-pull-status{font-size:13px;color:#5b6b80;line-height:1.5}
+.fs-foot{display:flex;align-items:center;gap:10px;margin-top:24px}
+.fs-foot .fs-spacer{flex:1}
+.fs-btn{height:44px;padding:0 20px;border:1px solid rgba(13,27,49,0.18);border-radius:13px;background:rgba(255,255,255,0.55);color:#0d1b31;font-size:14px;font-weight:600}
+.fs-btn:hover{border-color:#3fd8f2}
+.fs-btn:disabled{opacity:0.5;cursor:default}
+.fs-btn.primary{border:none;background:linear-gradient(90deg,#7ce7fb,#3fd8f2,#2bb3d6);color:#03222e;box-shadow:0 8px 20px -6px rgba(43,179,214,0.55)}
+.fs-btn.danger{color:#d92d20;border-color:rgba(217,45,32,0.45);background:rgba(255,255,255,0.55)}
+.fs-skip{border:none;background:transparent;color:#5b6b80;font-size:13px;font-weight:600;padding:8px 4px}
+.fs-skip:hover{text-decoration:underline}
+html[data-theme="dark"] .fs-card{background:rgba(36,40,59,0.93);border-color:rgba(65,72,104,0.6);color:#eef3fc}
+html[data-theme="dark"] .fs-brand span,html[data-theme="dark"] .fs-step-count,html[data-theme="dark"] .fs-body,html[data-theme="dark"] .fs-choice .fs-desc,html[data-theme="dark"] .fs-note,html[data-theme="dark"] .fs-cell .fs-label,html[data-theme="dark"] .fs-cell .fs-sub,html[data-theme="dark"] .fs-pull-status,html[data-theme="dark"] .fs-skip{color:#a9b1d6}
+html[data-theme="dark"] .fs-choice,html[data-theme="dark"] .fs-cell{background:rgba(26,27,38,0.55);border-color:rgba(65,72,104,0.6)}
+html[data-theme="dark"] .fs-tile{background:rgba(36,40,59,0.6);border-color:rgba(65,72,104,0.6)}
+html[data-theme="dark"] .fs-progress,html[data-theme="dark"] .fs-pull-bar{background:rgba(192,202,245,0.18)}
+html[data-theme="dark"] .fs-btn{background:rgba(36,40,59,0.55);border-color:rgba(65,72,104,0.7);color:#eef3fc}
+html[data-theme="dark"] .fs-btn.primary{color:#03222e;background:linear-gradient(90deg,#7ce7fb,#3fd8f2,#2bb3d6);border:none}
+html[data-theme="dark"] .fs-btn.danger{color:#ff8a7a;border-color:rgba(255,138,122,0.5)}
+@media (max-width:640px){
+  .fs-card{padding:24px 20px 20px}
+  .fs-scan{grid-template-columns:1fr}
+}
+@media (prefers-reduced-transparency:reduce){
+  .fs-card{background:#ffffff;backdrop-filter:none;-webkit-backdrop-filter:none}
+  html[data-theme="dark"] .fs-card{background:#24283b}
+}
