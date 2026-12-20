@@ -467,12 +467,7 @@ fn update_is_available(current_sha256: Option<&str>, latest_etag: Option<&str>) 
 pub async fn falcon_check_model_updates() -> Result<serde_json::Value, String> {
     let sources = crate::model_acquisition::falcon_model_source_list().await?;
     run_guarded_blocking(move |_| {
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(std::time::Duration::from_secs(20)))
-                .http_status_as_error(false)
-                .build(),
-        );
+        let agent = crate::model_acquisition::http_agent();
         let mut checked = 0usize;
         let mut updates = Vec::new();
         let mut unknown = Vec::new();

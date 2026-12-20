@@ -26,7 +26,7 @@ zeroize = "1"
 # Vault copy-to-clipboard from Rust, so secrets skip the frontend.
 tauri-plugin-clipboard-manager = "2"
 rand = "0.8"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "platform-verifier"] }
 # Shared MCP registry and per-OS paths. This crate has no native
 # inference dependency, unlike falcon-models.
 falcon-core = { path = "../../crates/falcon-core" }

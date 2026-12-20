@@ -27,6 +27,11 @@ static CURRENT_ACCOUNT: Mutex<Option<String>> = Mutex::new(None);
 // - falcon_get_status, falcon_backend_status: connection state
 //   only (running or not, server URL, token present or not). No
 //   account data, no action taken.
+// - falcon_setup_state, falcon_setup_scan: the integrated
+//   Astrolabe first-run wizard runs before any account exists.
+//   State is two booleans plus saved choices; scan reads local
+//   hardware only. Neither touches account data. Writing the
+//   setup flag (falcon_setup_complete) stays guarded.
 pub const OPEN_COMMANDS: &[&str] = &[
     "get_app_info",
     "report_frontend_event",
@@ -37,6 +42,8 @@ pub const OPEN_COMMANDS: &[&str] = &[
     "falcon_current_account",
     "falcon_get_status",
     "falcon_backend_status",
+    "falcon_setup_state",
+    "falcon_setup_scan",
 ];
 
 // Commands that require a signed-in session. Everything that
@@ -126,6 +133,7 @@ pub const GUARDED_COMMANDS: &[&str] = &[
     "vault_import",
     "vault_set_autolock",
     "vault_change_passphrase",
+    "falcon_setup_complete",
 ];
 
 pub const SIGNED_OUT_ERROR: &str = "You are signed out. Sign in first.";
@@ -286,6 +294,9 @@ mod tests {
             "vault_import",
             "vault_set_autolock",
             "vault_change_passphrase",
+            "falcon_setup_state",
+            "falcon_setup_scan",
+            "falcon_setup_complete",
         ]
         .into_iter()
         .collect();
@@ -299,8 +310,8 @@ mod tests {
         );
         assert!(open.is_disjoint(&guarded), "command in both lists");
         assert_eq!(&open | &guarded, all, "lists must cover every command");
-        assert_eq!(OPEN_COMMANDS.len(), 9);
-        assert_eq!(GUARDED_COMMANDS.len(), 82);
+        assert_eq!(OPEN_COMMANDS.len(), 11);
+        assert_eq!(GUARDED_COMMANDS.len(), 83);
     }
 
     #[test]

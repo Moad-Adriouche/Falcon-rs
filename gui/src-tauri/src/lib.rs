@@ -12,6 +12,7 @@ mod icons;
 mod library;
 mod model_acquisition;
 mod session;
+mod setup;
 mod terminal;
 mod vault;
 mod window_state;
@@ -158,7 +159,10 @@ pub fn run() {
             vault::vault_export,
             vault::vault_import,
             vault::vault_set_autolock,
-            vault::vault_change_passphrase
+            vault::vault_change_passphrase,
+            setup::falcon_setup_state,
+            setup::falcon_setup_scan,
+            setup::falcon_setup_complete
         ])
         .build(tauri::generate_context!())
         .expect("FALCON window failed to start")

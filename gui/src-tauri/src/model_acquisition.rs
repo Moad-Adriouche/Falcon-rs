@@ -1174,9 +1174,18 @@ fn load_sidecar(path: &Path) -> Option<PartMeta> {
     }
 }
 
-fn http_agent() -> ureq::Agent {
+// Same TLS setup as the CLI pull in falcon-models: trust the
+// platform certificate store, not only Mozilla roots. Without
+// this, Hugging Face fails certificate checks on machines
+// whose network or system store differs from the bundled
+// roots, and the pull never gets a first byte.
+pub(crate) fn http_agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_per_read(Some(Duration::from_secs(60)))
@@ -2757,6 +2766,78 @@ mod tests {
         assert!(text.contains("projector_origin = \"local\""), "{text}");
         // Seeded entries survived the import write.
         assert!(text.contains("hand-placed"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Real Hugging Face pull through the GUI job path: partial
+    // download, cancel, resume, cancel again. Ignored by
+    // default because it needs the network. Run with:
+    // cargo test real_hugging_face -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs network access to huggingface.co"]
+    fn real_hugging_face_pull_partial_cancel_resume() {
+        let dir = temp_dir("real-hf");
+        println!("test dir: {}", dir.display());
+        let paths = AcquisitionPaths {
+            model_dir: dir.join("models"),
+            registry_path: dir.join("registry.toml"),
+            base_url: None,
+            token: None,
+            available_bytes_override: None,
+        };
+        let store = JobStore::default();
+        let request = PullStartRequest {
+            model: PullFileSpec {
+                repo: "bartowski/Qwen2.5-3B-Instruct-GGUF".to_string(),
+                file: "Qwen2.5-3B-Instruct-Q4_K_M.gguf".to_string(),
+                revision: None,
+            },
+            projector: None,
+            force: false,
+        };
+        let wait_for = |store: &JobStore, id: &str, want: &dyn Fn(&PullJobSnapshot) -> bool| {
+            let start = std::time::Instant::now();
+            loop {
+                let snap = get_job(store, "owner", id).unwrap();
+                if want(&snap) {
+                    return snap;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "timed out waiting, last state {} downloaded {} total {:?} error {:?}",
+                    snap.state, snap.downloaded_bytes, snap.total_bytes, snap.error
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        };
+        let job = start_job(&store, paths, "owner", request).unwrap();
+        let snap = wait_for(&store, &job.id, &|s| {
+            s.downloaded_bytes > 4_000_000 || s.is_terminal()
+        });
+        println!(
+            "first leg: state={} downloaded={} total={:?} error={:?}",
+            snap.state, snap.downloaded_bytes, snap.total_bytes, snap.error
+        );
+        assert_eq!(snap.state, "downloading");
+        assert!(snap.total_bytes.unwrap_or(0) > 1_000_000_000);
+        let first_bytes = snap.downloaded_bytes;
+        cancel_job(&store, "owner", &job.id).unwrap();
+        let snap = wait_for(&store, &job.id, &|s| s.is_terminal());
+        println!("cancelled: state={} downloaded={}", snap.state, snap.downloaded_bytes);
+        assert_eq!(snap.state, "cancelled");
+        resume_job(&store, "owner", &job.id).unwrap();
+        let snap = wait_for(&store, &job.id, &|s| {
+            s.downloaded_bytes > first_bytes + 2_000_000 || s.is_terminal()
+        });
+        println!(
+            "resumed leg: state={} downloaded={} total={:?} resumed_from={}",
+            snap.state, snap.downloaded_bytes, snap.total_bytes, snap.resumed_from_bytes
+        );
+        assert_eq!(snap.state, "downloading");
+        assert!(snap.resumed_from_bytes > 0);
+        cancel_job(&store, "owner", &job.id).unwrap();
+        let snap = wait_for(&store, &job.id, &|s| s.is_terminal());
+        assert_eq!(snap.state, "cancelled");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
